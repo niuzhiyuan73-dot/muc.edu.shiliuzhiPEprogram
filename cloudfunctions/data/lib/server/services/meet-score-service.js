@@ -341,20 +341,34 @@ async function getMeetSessionScores(payload = {}, ctx) {
 
   // 本场已选裁判（姓名版）：录分页要能看到这场有谁执裁。
   // 名单已经按本场次下推过，这里只需按人去重后点读姓名。
-  const judgeIds = [...new Set(activeJudgeIdsOf(session, sessionAssignments))];
-  const judgeUsers = judgeIds.length ? await ctx.repo.users.listByIds(judgeIds) : [];
+  const activeIds = [...new Set(activeJudgeIdsOf(session, sessionAssignments))];
+  const revokedIds = isAdmin
+    ? [...new Set(sessionAssignments
+      .filter((doc) => doc.sessionKey === sessionKey && doc.status === 'revoked'
+        && isCurrentJudgeAssignment(session, doc) && !activeIds.includes(doc.judgeId))
+      .map((doc) => doc.judgeId))]
+    : [];
+  const allJudgeIds = [...activeIds, ...revokedIds];
+  const judgeUsers = allJudgeIds.length ? await ctx.repo.users.listByIds(allJudgeIds) : [];
   const judgeNameById = new Map(
     judgeUsers.map(user => [user._id, user.realName || user.nickName || user._id]),
   );
-  const judges = judgeIds.map(judgeId => ({
-    judgeId, name: judgeNameById.get(judgeId) || judgeId,
-  }));
+  const judges = [
+    ...activeIds.map(judgeId => ({
+      judgeId, name: judgeNameById.get(judgeId) || judgeId,
+    })),
+    ...revokedIds.map(judgeId => ({
+      judgeId, name: `${judgeNameById.get(judgeId) || judgeId}（已撤换）`, revoked: true,
+    })),
+  ];
+  const selfJudgeId = (isCurrentJudgeAssignment(session, assignment) && assignment.status === 'active')
+    ? ctx.actorId : '';
 
   return ok({
     session: {
       sessionKey, eventKey: session.eventKey, round: session.round,
-      startAt: session.startAt, venue: session.venue, judgeCount: judges.length,
-      judges,
+      startAt: session.startAt, venue: session.venue, judgeCount: activeIds.length,
+      judges, selfJudgeId,
     },
     items: own,
     canEnter: isAdmin || (isCurrentJudgeAssignment(session, assignment) && assignment.status === 'active'),
@@ -697,8 +711,8 @@ async function publishMeetResults(payload = {}, ctx) {
     }
   }
 
-  // `all` 是「整项目一条成绩」的发布键段：循环赛与多枪决赛都用它
-  const sessionKey = session ? session._id : 'all';
+  // `all` 是「整项目一条成绩」的发布键段：胜负项目与多枪决赛都用它
+  const sessionKey = (isVersus || aggregateFinal) ? 'all' : session._id;
   const official = isVersus ? true : (aggregateFinal ? true : session.round === 'final');
 
   let approved;
@@ -823,6 +837,9 @@ async function publishMeetResults(payload = {}, ctx) {
 
   const publicationKey = meetPublicationKey(ctx.meetId, eventKey, sessionKey);
   const current = publications.find((doc) => doc._id === publicationKey);
+  const legacyOfficial = isVersus
+    ? publications.filter((doc) => doc._id !== publicationKey && doc.status === 'published' && doc.official !== false)
+    : [];
   const rowDigest = rows.map((row) => ({
     entryKey: row.entryKey,
     collegeId: row.collegeId,
@@ -832,7 +849,10 @@ async function publishMeetResults(payload = {}, ctx) {
     points: row.points,
     status: row.status,
   }));
-  const oldRows = Array.isArray(current && current.rows) ? current.rows : [];
+  const oldRows = [
+    ...(Array.isArray(current && current.rows) ? current.rows : []),
+    ...legacyOfficial.flatMap((doc) => (Array.isArray(doc.rows) ? doc.rows : [])),
+  ];
   const changedColleges = changedStandingCollegeCount(oldRows, rowDigest);
   if (official && changedColleges > PUBLISH_STANDING_COLLEGE_MAX) {
     return refused(`本次发布需要更新 ${changedColleges} 个学院总榜，超过单次处理上限，请联系技术支持处理`);
@@ -853,9 +873,21 @@ async function publishMeetResults(payload = {}, ctx) {
     if ((latest ? latest.version : null) !== (current ? current.version : null)) {
       return refused('发布状态已变化，请刷新后重试');
     }
+    const legacyLatest = [];
+    for (const legacy of legacyOfficial) {
+      const doc = await tx.sportsMeetPublications.getById(legacy._id);
+      if (!doc || doc.version !== legacy.version || doc.status !== legacy.status) {
+        return refused('发布状态已变化，请刷新后重试');
+      }
+      legacyLatest.push(doc);
+    }
     await touchEvent(tx, eventKey, { bumpMeet: true });
     const now = toIso(fresh.now);
-    const version = (latest ? Number(latest.version) || 0 : 0) + 1;
+    const maxPrevVersion = Math.max(
+      latest ? Number(latest.version) || 0 : 0,
+      ...legacyLatest.map((doc) => Number(doc.version) || 0),
+    );
+    const version = maxPrevVersion + 1;
     const rules = {
       personalPoints: [...(event.personalPoints || PERSONAL_POINTS)],
       teamMultiplier: TEAM_MULTIPLIER,
@@ -882,6 +914,14 @@ async function publishMeetResults(payload = {}, ctx) {
       publishedBy: fresh.actorId, publishedAt: now,
       reason: String(payload.reason || '').slice(0, 100),
     });
+    for (const legacyDoc of legacyLatest) {
+      await tx.sportsMeetPublications.set(legacyDoc._id, {
+        ...legacyDoc,
+        status: 'superseded',
+        official: false,
+        updatedAt: now,
+      });
+    }
 
     // 学院总分与个人荣誉：**只在正式成绩发布时**更新。
     // 预赛的名次是组内排名，不是奖牌名次，计进去会让总榜出现一批假金牌。
@@ -1112,29 +1152,36 @@ async function getPublishedResults(payload = {}, ctx) {
 async function listMeetPublishedResults(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
   const scope = scopeOf(ctx);
+  const metadataOnly = Boolean(payload.metadataOnly);
 
   const [meet, events, publications, rows, sessions, scopeRows] = await Promise.all([
     ctx.repo.sportsMeets.getById(ctx.meetId),
     listAliveEvents(ctx.repo.forMeet(scope).sportsMeetEvents),
     ctx.repo.forMeet(scope).sportsMeetPublications.list(),
-    ctx.repo.forMeet(scope).sportsMeetResultRows.list(),
-    ctx.repo.forMeet(scope).sportsMeetSessions.list(),
-    ctx.repo.forMeet(scope).sportsMeetColleges.list(),
+    metadataOnly ? Promise.resolve([]) : ctx.repo.forMeet(scope).sportsMeetResultRows.list(),
+    metadataOnly ? Promise.resolve([]) : ctx.repo.forMeet(scope).sportsMeetSessions.list(),
+    metadataOnly ? Promise.resolve([]) : ctx.repo.forMeet(scope).sportsMeetColleges.list(),
   ]);
   if (!isAlive(meet) || meet.schoolId !== ctx.schoolId || (meet.status === 'draft' && !canManageMeet(ctx))) return refused('运动会不存在或尚未发布');
 
   const byEvent = new Map();
   for (const doc of publications) {
+    if (doc.status !== 'published') continue;
     const list = byEvent.get(doc.eventKey) || [];
     list.push(doc);
     byEvent.set(doc.eventKey, list);
   }
-  if (byEvent.size === 0) return ok({ meetId: ctx.meetId, meetName: meet.name || '', published: false, items: [] });
-
   const publishedEvents = events.filter(event => byEvent.has(event._id));
+  if (publishedEvents.length === 0) {
+    return ok({
+      meetId: ctx.meetId, meetName: meet.name || '', published: false,
+      total: 0, offset: 0, limit: 0, hasMore: false, items: [],
+    });
+  }
+
   const offset = Math.max(0, Math.trunc(Number(payload.offset) || 0));
   const limit = Math.min(20, Math.max(1, Math.trunc(Number(payload.limit) || 10)));
-  const selectedEvents = payload.metadataOnly ? publishedEvents : publishedEvents.slice(offset, offset + limit);
+  const selectedEvents = metadataOnly ? publishedEvents : publishedEvents.slice(offset, offset + limit);
   const selectedKeys = new Set(selectedEvents.map(event => event._id));
   const currentVersions = new Map(publications.map(doc => [doc._id, doc.version]));
   const selectedRows = payload.metadataOnly ? [] : rows.filter(row => selectedKeys.has(row.eventKey) && currentVersions.get(row.publicationKey) === row.version);

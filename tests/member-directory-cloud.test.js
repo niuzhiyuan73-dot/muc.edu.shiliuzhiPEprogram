@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { readMemberPage } = require('../cloudfunctions/data/src/adapters/member-page');
-const { memoryDirectoryPage, accountDirectoryFields } = require('../src/server/services/account-directory');
+const { readMemberPage, readMemberCount } = require('../cloudfunctions/data/src/adapters/member-page');
+const { memoryDirectoryPage, memoryDirectoryCount, accountDirectoryFields } = require('../src/server/services/account-directory');
 const scope = { schoolId: 'muc', association: 'pkb' };
 const { directoryDatabase } = require('../tools/audit-directory-database.cjs');
 
@@ -46,6 +46,7 @@ test('云端目录查询与原搜索一致：NFKC、前缀优先、同名、特�
     }
     const expected = memoryDirectoryPage(tables.school_members, tables.users, scope, { keyword, limit: 100 }).members;
     assert.deepEqual(actual, expected);
+    assert.doesNotMatch(JSON.stringify(db.traces), /"\$(or|gte|gt)"/);
   }
 });
 
@@ -70,4 +71,18 @@ test('历史搜索字段缺失：目录与计数都不算未回填账号，不�
   const page = await readMemberPage(db, db.command, scope, { limit: 20 });
   assert.deepEqual(page, { members: [], hasMore: false, keyword: '', nextCursor: '' });
   // 计数与分页共用 memberQuery 的同一段 match，因此也自动排除未回填账号。
+});
+
+test('readMemberCount 使用精简投影并与 memoryDirectoryCount 一致，且脏非字符串字段不崩溃', async () => {
+  const tables = fixture(['甲', '乙', '张丙']);
+  tables.users[0].directoryNickName = 12345;
+  const db = directoryDatabase(tables);
+  const countAll = await readMemberCount(db, db.command, scope, {});
+  const countKeyword = await readMemberCount(db, db.command, scope, { keyword: '张' });
+  assert.equal(countAll, memoryDirectoryCount(tables.school_members, tables.users, scope, {}));
+  assert.equal(countKeyword, memoryDirectoryCount(tables.school_members, tables.users, scope, { keyword: '张' }));
+  const countProj = db.traces[0].find(([kind]) => kind === 'project')[1];
+  assert.equal('sortNick' in countProj, false, '计数投影不应包含排序键');
+  assert.equal('avatarUrl' in countProj, false, '计数投影不应包含头像或姓名字段');
+  assert.equal('searchNick' in countProj, false, '无关键词计数投影不应包含检索串');
 });

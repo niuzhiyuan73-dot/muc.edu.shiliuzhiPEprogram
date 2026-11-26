@@ -72,6 +72,36 @@ function matchListWhere(scope, filter, cursor) {
   return and.length === 1 ? where : { $and: and };
 }
 
+/** 使用 wx-server-sdk db.command 与 _.expr 构造比赛列表聚合匹配条件（无原生 $ 键）。 */
+function matchListCommandFilter(scope, filter = {}, cursor, cmd) {
+  const $ = cmd && cmd.aggregate;
+  if (!cmd || !$) throw new Error('比赛列表聚合查询需要 db.command 与 db.command.aggregate');
+  const base = { schoolId: scope.schoolId, association: scope.association };
+  for (const key of ['pool', 'eventId', 'status']) {
+    if (filter[key] !== undefined) base[key] = filter[key];
+  }
+  const parts = [
+    base,
+    { matchTime: cmd.exists(true) },
+    { matchTime: cmd.nin(['', null, false, 0]) },
+  ];
+  if (filter.userId) parts.push(cmd.or([{ teamA: filter.userId }, { teamB: filter.userId }]));
+  if (cursor) {
+    parts.push(cmd.or([
+      { matchTime: cmd.lt(cursor.matchTime) },
+      { matchTime: cursor.matchTime, _id: cmd.lt(cursor.id) },
+    ]));
+  }
+  // BSON 类型比较序中只有数值落在该闭区间内，等价排除数组 [0] 与非数值脏状态且不依赖 $type。
+  const typeGuard = cmd.expr($.and([
+    $.isArray('$teamA'),
+    $.isArray('$teamB'),
+    $.gte(['$status', -Number.MAX_SAFE_INTEGER]),
+    $.lte(['$status', Number.MAX_SAFE_INTEGER]),
+  ]));
+  return { where: cmd.and(parts), typeGuard };
+}
+
 function memoryMatchPage(docs, scope, { filter = {}, limit = 20, offset = 0, cursor = null, skipCount = false }) {
   const raw = limit === undefined || limit === null ? 20 : Number(limit);
   // 内存端夹到 100；云端 listPage 因「多取 1 条判 hasMore」夹到 99。
@@ -93,5 +123,5 @@ function memoryMatchPage(docs, scope, { filter = {}, limit = 20, offset = 0, cur
 }
 
 module.exports = {
-  isListMatch, listFilter, matchListWhere, memoryMatchPage, encodeMatchCursor, decodeMatchCursor,
+  isListMatch, listFilter, matchListWhere, matchListCommandFilter, memoryMatchPage, encodeMatchCursor, decodeMatchCursor,
 };

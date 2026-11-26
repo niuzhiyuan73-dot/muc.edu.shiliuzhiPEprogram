@@ -30,7 +30,7 @@ const {
 const {
   readRatingPage, readRatingByUser, readPointsPage, readPointsPosition,
 } = require('./rank-page.js');
-const { matchListWhere } = require('../../lib/server/services/match-list-query.js');
+const { matchListCommandFilter } = require('../../lib/server/services/match-list-query.js');
 const { applyPatch } = require('../../lib/server/services/patch-utils.js');
 const { runTransactionWithRetry } = require('../../lib/server/services/tx-retry.js');
 const { recordTxMetrics } = require('../core/observability.js');
@@ -40,7 +40,7 @@ const { MATCH_STATUS } = require('../../lib/shared/utils/constants.js');
 const PAGE_SIZE = 100;
 
 /** 列表只返回一页文档；总数在数据库聚合，不能为了数字把台账翻回应用层。 */
-async function readMatchPage(scope, schoolScope, options) {
+async function readMatchPage(scope, schoolScope, options, cmd) {
   const { filter = {}, limit, offset = 0, cursor = null } = options;
   // 【为什么夹到 PAGE_SIZE − 1】（第十八轮审查 P2）
   // 下面要多取 1 条判 hasMore，而云开发单次查询上限就是 PAGE_SIZE（100 条，见
@@ -53,23 +53,38 @@ async function readMatchPage(scope, schoolScope, options) {
     : 20;
   const collection = () => scope.collection(COLLECTIONS.matches).aggregate();
   const rowsOf = result => result.list || result.data || [];
-  const count = async where => {
-    const rows = rowsOf(await collection().match(where).count('total').end());
+  const applyMatch = (agg, spec) => agg.match(spec.where).match(spec.typeGuard);
+  const count = async spec => {
+    const rows = rowsOf(await applyMatch(collection(), spec).count('total').end());
     return rows.length ? rows[0].total : 0;
   };
-  const where = matchListWhere(schoolScope, filter);
-  const pageWhere = cursor ? matchListWhere(schoolScope, filter, cursor) : where;
-  // 续页翻页（已带 cursor 或显式 skipCount）且非 offset 越界探测时，跳过 2 次冗余 count 聚合
+  const baseSpec = matchListCommandFilter(schoolScope, filter, null, cmd);
+  const pageSpec = cursor ? matchListCommandFilter(schoolScope, filter, cursor, cmd) : baseSpec;
+  // 续页翻页（已带 cursor 或显式 skipCount）且非 offset 越界探测时，跳过冗余计数聚合
   const needCounts = size === 0 || (!cursor && offset > 0) || options.skipCount !== true;
-  const pendingFilter = { ...filter, status: MATCH_STATUS.PENDING };
-  const pendingPromise = needCounts ? count(matchListWhere(schoolScope, pendingFilter)) : Promise.resolve(null);
-  const totalPromise = !needCounts
-    ? Promise.resolve(null)
-    : (filter.status === MATCH_STATUS.PENDING ? pendingPromise : count(where));
+  const countsPromise = !needCounts
+    ? Promise.resolve({ total: null, pendingCount: null })
+    : filter.status === MATCH_STATUS.PENDING
+      ? count(baseSpec).then(total => ({ total, pendingCount: total }))
+      : filter.status !== undefined
+        ? Promise.all([
+            count(baseSpec),
+            count(matchListCommandFilter(schoolScope, { ...filter, status: MATCH_STATUS.PENDING }, null, cmd)),
+          ]).then(([total, pendingCount]) => ({ total, pendingCount }))
+        : (async () => {
+            const $ = cmd.aggregate;
+            const rows = rowsOf(await applyMatch(collection(), baseSpec).group({
+              _id: null,
+              total: $.sum(1),
+              pendingCount: $.sum($.cond({ if: $.eq(['$status', MATCH_STATUS.PENDING]), then: 1, else: 0 })),
+            }).end());
+            const row = rows[0] || {};
+            return { total: Number(row.total) || 0, pendingCount: Number(row.pendingCount) || 0 };
+          })();
   const pagePromise = size === 0 ? Promise.resolve([]) : (async () => {
     // 兼容任意非负 offset；超出结果集直接返回，避免把巨大的 skip 传给数据库。
-    if (!cursor && offset > 0 && offset >= await totalPromise) return [];
-    let query = collection().match(pageWhere).sort({ matchTime: -1, _id: -1 });
+    if (!cursor && offset > 0 && offset >= (await countsPromise).total) return [];
+    let query = applyMatch(collection(), pageSpec).sort({ matchTime: -1, _id: -1 });
     // offset 兼容既有调用；持续翻页优先传游标，避免深 skip 扫描和插入漂移。
     if (!cursor && offset) query = query.skip(offset);
     // 多取一条判 hasMore（2026-10-26 第四轮审查 P-8）：原来靠再一次 `count(游标条件)`
@@ -77,7 +92,8 @@ async function readMatchPage(scope, schoolScope, options) {
     // 「多取 1 条」是分页的标准做法，一页的边界本来就由这一条决定。
     return rowsOf(await query.limit(size + 1).end());
   })();
-  const [fetched, total, pendingCount] = await Promise.all([pagePromise, totalPromise, pendingPromise]);
+  const [fetched, counts] = await Promise.all([pagePromise, countsPromise]);
+  const { total, pendingCount } = counts;
   const rows = fetched.slice(0, size);
   // size=0 是「只要计数」的调用（首页数量），此时没有「多取的那条」可判，
   // 退回用总数判断，行为与改造前一致。
@@ -339,10 +355,17 @@ async function readAll(scope, name, cmd) {
  * @param {*} value 任意文档 / 补丁 / 审计条目
  * @returns {*} 规格化后的深拷贝
  */
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (value instanceof Date) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 function stripForStorage(value) {
   if (value instanceof Date) return value.toISOString();
   if (Array.isArray(value)) return value.map(stripForStorage);
-  if (value && typeof value === 'object') {
+  if (isPlainObject(value)) {
     const out = {};
     for (const [key, item] of Object.entries(value)) {
       if (item === undefined) continue;
@@ -359,11 +382,24 @@ function withoutId(doc) {
   // 浅拷贝足够——随后就交给数据库序列化了（2026-10-21 审查 P2-11）。
   // 比赛结算这类"读整条、改一处、整条写回"的路径每次都要拷一遍文档，
   // 大文档上这是纯 CPU 开销。
-  const plain = doc && typeof doc === 'object' && Object.values(doc)
+  const plain = isPlainObject(doc) && Object.values(doc)
     .every((value) => value === null || (typeof value !== 'object' && value !== undefined));
   const copy = plain ? { ...doc } : stripForStorage(doc);
-  delete copy._id;
+  if (copy && typeof copy === 'object') delete copy._id;
   return copy;
+}
+
+/**
+ * 真云 `doc.update()` 对纯对象值执行递归局部合并，而内存仓储 `applyPatch` 执行整字段替换；
+ * 用 `cmd.set(obj)` 包装所有纯对象值（含点路径下的纯对象），消除双端局部更新语义分叉。
+ */
+function wrapPlainObjectsWithSet(patch, cmd) {
+  if (!isPlainObject(patch) || !cmd || typeof cmd.set !== 'function') return patch;
+  const out = {};
+  for (const [key, value] of Object.entries(patch)) {
+    out[key] = isPlainObject(value) ? cmd.set(value) : value;
+  }
+  return out;
 }
 
 /**
@@ -415,6 +451,12 @@ function buildCollections(scope, inTx, cmd) {
     return readAll(scope, COLLECTIONS[key], cmd);
   };
 
+  const updateDoc = (key, id, patch) => {
+    const clean = withoutId(patch);
+    const data = inTx ? clean : wrapPlainObjectsWithSet(clean, cmd);
+    return col(key).doc(id).update({ data });
+  };
+
   const repo = {
     inTx: Boolean(inTx),
     users: {
@@ -451,7 +493,7 @@ function buildCollections(scope, inTx, cmd) {
         const out = [];
         for (let i = 0; i < uniq.length; i += PAGE_SIZE) {
           const chunk = uniq.slice(i, i + PAGE_SIZE);
-          const res = await col('users').where({ _id: cmd.in(chunk) }).get();
+          const res = await col('users').where({ _id: cmd.in(chunk) }).limit(PAGE_SIZE).get();
           for (const doc of (res && res.data) || []) out.push(doc);
         }
         return out;
@@ -462,6 +504,7 @@ function buildCollections(scope, inTx, cmd) {
       // 没有我」，且不可复现。这里与 readAll / readWhere 同一理由，按 _id 升序
       // 取定：结果变成确定的、可测试的。真正把两套编号合一见 idempotency.js。
       getByOpenId: async (openId) => {
+        if (inTx) throw new Error('事务内不允许条件读取（users），请改用 getById');
         if (!openId) return null;
         const res = await col('users')
           .where({ openId })
@@ -483,14 +526,14 @@ function buildCollections(scope, inTx, cmd) {
       },
       getById: (id) => readDoc(scope, COLLECTIONS.matches, id),
       insert: (doc) => col('matches').doc(doc._id).set({ data: withoutId(doc) }),
-      update: (id, patch) => col('matches').doc(id).update({ data: withoutId(patch) }),
+      update: (id, patch) => updateDoc('matches', id, patch),
     },
 
     events: {
       list: () => list('events'),
       getById: (id) => readDoc(scope, COLLECTIONS.events, id),
       insert: (doc) => col('events').doc(doc._id).set({ data: withoutId(doc) }),
-      update: (id, patch) => col('events').doc(id).update({ data: withoutId(patch) }),
+      update: (id, patch) => updateDoc('events', id, patch),
     },
 
     eventSignups: {
@@ -503,14 +546,14 @@ function buildCollections(scope, inTx, cmd) {
       },
       getById: (id) => readDoc(scope, COLLECTIONS.eventSignups, id),
       insert: (doc) => col('eventSignups').doc(doc._id).set({ data: withoutId(doc) }),
-      update: (id, patch) => col('eventSignups').doc(id).update({ data: withoutId(patch) }),
+      update: (id, patch) => updateDoc('eventSignups', id, patch),
     },
 
     collegeEvents: {
       list: () => list('collegeEvents'),
       getById: (id) => readDoc(scope, COLLECTIONS.collegeEvents, id),
       insert: (doc) => col('collegeEvents').doc(doc._id).set({ data: withoutId(doc) }),
-      update: (id, patch) => col('collegeEvents').doc(id).update({ data: withoutId(patch) }),
+      update: (id, patch) => updateDoc('collegeEvents', id, patch),
     },
 
     collegeEntries: {
@@ -522,7 +565,7 @@ function buildCollections(scope, inTx, cmd) {
       },
       getById: (id) => readDoc(scope, COLLECTIONS.collegeEntries, id),
       insert: (doc) => col('collegeEntries').doc(doc._id).set({ data: withoutId(doc) }),
-      update: (id, patch) => col('collegeEntries').doc(id).update({ data: withoutId(patch) }),
+      update: (id, patch) => updateDoc('collegeEntries', id, patch),
     },
 
     ties: {
@@ -534,7 +577,7 @@ function buildCollections(scope, inTx, cmd) {
       },
       getById: (id) => readDoc(scope, COLLECTIONS.ties, id),
       insert: (doc) => col('ties').doc(doc._id).set({ data: withoutId(doc) }),
-      update: (id, patch) => col('ties').doc(id).update({ data: withoutId(patch) }),
+      update: (id, patch) => updateDoc('ties', id, patch),
     },
 
     lineups: {
@@ -545,7 +588,7 @@ function buildCollections(scope, inTx, cmd) {
       },
       getById: (id) => readDoc(scope, COLLECTIONS.lineups, id),
       insert: (doc) => col('lineups').doc(doc._id).set({ data: withoutId(doc) }),
-      update: (id, patch) => col('lineups').doc(id).update({ data: withoutId(patch) }),
+      update: (id, patch) => updateDoc('lineups', id, patch),
     },
 
     // 实时比分：一场一条，_id = 'ls_' + matchId。轮询按编号逐条读。
@@ -560,27 +603,29 @@ function buildCollections(scope, inTx, cmd) {
        * 点读就是 50 个 RTT，分批并发也要 5 轮；一次 `_.in` 只花 1 个 RTT。
        * 调用方仍须逐条判归属（编号是客户端给的）。
        */
-      listByIds: async (ids) => {
+      listByIds: async (ids, scopeFields = null) => {
+        if (inTx) throw new Error('事务内不允许条件读取（liveScores），请改用 getById');
         const uniq = [...new Set((Array.isArray(ids) ? ids : [])
           .filter(id => typeof id === 'string' && id))];
         if (uniq.length === 0) return [];
+        const scopeCond = scopeFields && typeof scopeFields === 'object' ? scopeFields : {};
         const out = [];
         for (let i = 0; i < uniq.length; i += PAGE_SIZE) {
           const chunk = uniq.slice(i, i + PAGE_SIZE);
-          const res = await col('liveScores').where({ _id: cmd.in(chunk) }).get();
+          const res = await col('liveScores').where({ ...scopeCond, _id: cmd.in(chunk) }).limit(PAGE_SIZE).get();
           for (const doc of (res && res.data) || []) out.push(doc);
         }
         return out;
       },
       insert: (doc) => col('liveScores').doc(doc._id).set({ data: withoutId(doc) }),
-      update: (id, patch) => col('liveScores').doc(id).update({ data: withoutId(patch) }),
+      update: (id, patch) => updateDoc('liveScores', id, patch),
     },
 
     announcements: {
       list: () => list('announcements'),
       getById: (id) => readDoc(scope, COLLECTIONS.announcements, id),
       insert: (doc) => col('announcements').doc(doc._id).set({ data: withoutId(doc) }),
-      update: (id, patch) => col('announcements').doc(id).update({ data: withoutId(patch) }),
+      update: (id, patch) => updateDoc('announcements', id, patch),
     },
 
     // 按协会的高配角色行（无行 = 普通会员，见施工方案 §3.2）。只在任免
@@ -602,7 +647,7 @@ function buildCollections(scope, inTx, cmd) {
       // 赛季文档的局部更新：积分物化只写 `pointsSettledVersion` 一个字段
       // （2026-10-29 第十三轮，见 lib/services/season-points.js）。整份 set 会把
       // 「读到的 version」一并写回，把并发写推高的代际覆盖成旧值。
-      update: (id, patch) => col('seasons').doc(id).update({ data: withoutId(patch) }),
+      update: (id, patch) => updateDoc('seasons', id, patch),
     },
 
 
@@ -691,26 +736,27 @@ function buildCollections(scope, inTx, cmd) {
     },
     meetParticipantCounts: (meetScope) => {
       if (inTx) throw new Error('事务内不允许统计运动会参赛人数');
-      return readMeetParticipantCounts(scope, meetScope);
+      return readMeetParticipantCounts(scope, meetScope, cmd);
     },
     meetAwardeeCounts: (meetScope) => {
       if (inTx) throw new Error('事务内不允许统计运动会获奖人数');
-      return readMeetAwardeeCounts(scope, meetScope);
+      return readMeetAwardeeCounts(scope, meetScope, cmd);
     },
     meetOfficialCount: (meetScope) => {
       if (inTx) throw new Error('事务内不允许统计运动会正式成绩');
-      return readMeetOfficialCount(scope, meetScope);
+      return readMeetOfficialCount(scope, meetScope, cmd);
     },
     matchPage: (schoolScope, options) => {
       if (inTx) throw new Error('事务内不允许条件读取（matches），请改用 getById');
-      return readMatchPage(scope, schoolScope, options);
+      return readMatchPage(scope, schoolScope, options, cmd);
     },
     read: (key, id) => readDoc(scope, COLLECTIONS[key], id),
     set: (key, id, doc) => col(key).doc(id).set({ data: withoutId(doc) }),
     update: (key, id, patch, fallbackFullDoc) => {
       const ref = col(key).doc(id);
       if (typeof ref.update === 'function') {
-        return ref.update({ data: withoutId(patch) });
+        const clean = withoutId(patch);
+        return ref.update({ data: inTx ? clean : wrapPlainObjectsWithSet(clean, cmd) });
       }
       const full = fallbackFullDoc || patch;
       return ref.set({ data: withoutId(full) });
@@ -744,7 +790,7 @@ function buildCollections(scope, inTx, cmd) {
       const out = [];
       for (let i = 0; i < uniq.length; i += PAGE_SIZE) {
         const chunk = uniq.slice(i, i + PAGE_SIZE);
-        const res = await col(key).where({ ...scopeFields, _id: cmd.in(chunk) }).get();
+        const res = await col(key).where({ ...scopeFields, _id: cmd.in(chunk) }).limit(PAGE_SIZE).get();
         for (const doc of (res && res.data) || []) out.push(doc);
       }
       return out;
@@ -818,7 +864,7 @@ function buildCollections(scope, inTx, cmd) {
   // 用「请求开头读到的那份行」整行写回，会把并发发生的学籍变更抹掉。
   // 【为什么必须写在这里】attachSchoolRepository 会用 `{getById,set,list}`
   // **重建** SCHOOL_COLLECTIONS 里每个集合对象，写在它前面会被整个盖掉。
-  repo.schoolMembers.update = (id, patch) => col('schoolMembers').doc(id).update({ data: withoutId(patch) });
+  repo.schoolMembers.update = (id, patch) => updateDoc('schoolMembers', id, patch);
 
   return repo;
 }
@@ -843,9 +889,10 @@ function buildCollections(scope, inTx, cmd) {
  * 计数只包事务路径；非事务的 db 直读直写不经过这里，不计入。
  *
  * @param {Object} transaction db.runTransaction 回调收到的事务对象
+ * @param {Object} [cmd] db.command
  * @returns {{stats:{writes:number,reads:number}, transaction:Object}}
  */
-function instrumentTransaction(transaction) {
+function instrumentTransaction(transaction, cmd) {
   const stats = { writes: 0, reads: 0 };
   const reads = new Map();
   const budgetGuard = () => {
@@ -863,7 +910,15 @@ function instrumentTransaction(transaction) {
         get: async () => {
           if (!reads.has(key)) {
             stats.reads += 1; budgetGuard();
-            reads.set(key, Promise.resolve().then(() => ref.get()));
+            reads.set(key, Promise.resolve().then(async () => {
+              try {
+                return await ref.get();
+              } catch (err) {
+                if (isMissingDoc(err)) return { data: null };
+                reads.delete(key);
+                throw err;
+              }
+            }));
           }
           // 事务内的同一条数据只点读一次，归属复查也复用同一快照；不给调用方可变缓存。
           return stripForStorage(await reads.get(key));
@@ -877,12 +932,14 @@ function instrumentTransaction(transaction) {
         ...(typeof ref.update === 'function' ? {
           update: async (arg) => {
             stats.writes += 1; budgetGuard();
-            const result = await ref.update(arg);
+            const plainData = stripForStorage((arg && arg.data) || {});
+            const wireData = wrapPlainObjectsWithSet(plainData, cmd);
+            const result = await ref.update({ ...(arg || {}), data: wireData });
             if (reads.has(key)) {
               const prev = await reads.get(key);
               const prevDoc = prev && prev.data ? prev.data : null;
               if (prevDoc) {
-                const merged = applyPatch(prevDoc, stripForStorage((arg && arg.data) || {}));
+                const merged = applyPatch(prevDoc, plainData);
                 reads.set(key, Promise.resolve({ data: { ...merged, _id: id } }));
               } else {
                 reads.delete(key);
@@ -925,7 +982,7 @@ function createRepo(db) {
     let lastStats = { reads: 0, writes: 0 };
     const { result, retries } = await runTransactionWithRetry(
       () => db.runTransaction(async (transaction) => {
-        const instrumented = instrumentTransaction(transaction);
+        const instrumented = instrumentTransaction(transaction, db.command);
         lastStats = instrumented.stats;
         try {
           return await fn(buildCollections(instrumented.transaction, true, db.command));

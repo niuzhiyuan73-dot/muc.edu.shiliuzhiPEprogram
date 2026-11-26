@@ -25,7 +25,7 @@
 const meet = require('../services/meet.js');
 const { updateMeetPage } = require('../utils/meet-ui.js');
 const session = require('../../services/school-session.js');
-const { meetEventKey } = require('../../shared/utils/meet-scope.js');
+const { meetEventKey, MEET_ENTRY_MAX_MEMBERS } = require('../../shared/utils/meet-scope.js');
 
 const GROUP_LABEL = { male: '男子', female: '女子', mixed: '混合' };
 const GROUP_ORDER = ['male', 'female', 'mixed'];
@@ -416,7 +416,7 @@ Page({
     const value = Number(event.detail.value);
     const row = this.data.picked[index];
     if (!row || !Number.isFinite(value) || row.fixedMembers) return;
-    const members = Math.max(0, Math.min(200, Math.trunc(value)));
+    const members = Math.max(0, Math.min(MEET_ENTRY_MAX_MEMBERS, Math.trunc(value)));
     this.applyChange(index, { members, membersUnlimited: members === 0 }, { debounce: true });
   },
 
@@ -472,7 +472,7 @@ Page({
     const next = Number(row[field]) + Number(delta);
     if (field === 'members') {
       if (row.fixedMembers || row.entryForm === 'single') return;
-      if (next < 0 || next > 200) return;
+      if (next < 0 || next > MEET_ENTRY_MAX_MEMBERS) return;
     }
     if (field === 'limit' && (next < 0 || next > 20)) return;
     if (field === 'advanceCount' && (next < 1 || next > 50)) return;

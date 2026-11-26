@@ -97,8 +97,11 @@ function queryPlan(source, auth, query = {}) {
     stages.push(...join('sportsMeetSessions', source === 'meetSchedule' ? 'eventKey' : 'sessionKey', 'hubSession', false, source === 'meetSchedule' ? 'eventKey' : '_id'));
     meetParents();
     const sameJudgeRevision = field => eq(fallback(field, 0), fallback('$hubSession.judgeAssignmentRevision', 0));
-    if (source === 'meetSchedule') stages.push(['match', expr(or(oneOf('$_id', fallback('$hubSession.entryKeys', [])),
-      and(eq({ $size: fallback('$hubSession.entryKeys', []) }, 0), { $ne: ['$hubEvent.rounds', 'heat_final'] })))]);
+    if (source === 'meetSchedule') {
+      const safeEntryKeys = { $cond: { if: { $isArray: '$hubSession.entryKeys' }, then: '$hubSession.entryKeys', else: [] } };
+      stages.push(['match', expr(or(oneOf('$_id', safeEntryKeys),
+        and(eq({ $size: safeEntryKeys }, 0), { $ne: ['$hubEvent.rounds', 'heat_final'] })))]);
+    }
     if (source === 'meetJudge') stages.push(['match', expr(sameJudgeRevision('$judgeAssignmentRevision'))]);
     if (source === 'judgeDraft') {
       stages.push(...join('sportsMeetJudgeAssignments', 'sessionKey', 'hubAssignment', false, 'sessionKey'));
@@ -162,13 +165,17 @@ function queryPlan(source, auth, query = {}) {
     if (running) time = { $cond: { if: running, then: '', else: time } };
   }
   stages.push(['addFields', { __hubTime: fallback(time, ''), __hubId: id }]);
-  // 同一场可能由多个报名关系命中，在限量前去重，游标始终对应真实场次。
-  stages.push(['group', { _id: '$__hubId', document: { $first: '$$ROOT' } }], ['replaceRoot', { newRoot: '$document' }]);
   const direction = DIRECTIONS[section];
   if (query.cursor) stages.push(['match', { $or: [
     { __hubTime: { [direction > 0 ? '$gt' : '$lt']: query.cursor.time } },
     { __hubTime: query.cursor.time, __hubId: { [direction > 0 ? '$gt' : '$lt']: query.cursor.id } },
   ] }]);
+  // 先排序再按 __hubId 取 $first 去重，确保同一场多次命中时选行确定，并尽量缩小进 $group 的数据量。
+  stages.push(
+    ['sort', { __hubTime: direction, __hubId: direction, _id: 1 }],
+    ['group', { _id: '$__hubId', document: { $first: '$$ROOT' } }],
+    ['replaceRoot', { newRoot: '$document' }],
+  );
   const limit = Number.isInteger(query.limit) ? Math.max(1, Math.min(query.limit, PAGE_MAX)) : 20;
   stages.push(['sort', { __hubTime: direction, __hubId: direction }], ['limit', limit + 1]);
   const fields = ['_id', 'schoolId', 'association', 'eventId', 'collegeEventId', 'tieId', 'collegeId', 'teamId', 'teamA', 'teamB',
@@ -200,6 +207,7 @@ function evaluate(value, row) {
   if (op === '$gte') return args[0] != null && args[0] >= args[1];
   if (op === '$lte') return args[0] != null && args[0] <= args[1];
   if (op === '$size') return Array.isArray(args) ? args.length : 0;
+  if (op === '$isArray') return Array.isArray(args);
   if (op === '$cond') return args.if ? args.then : args.else;
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, evaluate(item, row)]));
 }
@@ -232,7 +240,13 @@ function memoryPersonalPage(list, source, auth, query) {
         : spec.preserveNullAndEmptyArrays ? [{ ...row, [field]: null }] : []);
     }
     if (kind === 'addFields') rows = rows.map(row => ({ ...row, ...Object.fromEntries(Object.entries(spec).map(([key, val]) => [key, evaluate(val, row)])) }));
-    if (kind === 'group') rows = [...new Map(rows.map(row => [row.__hubId, { document: row }])).values()];
+    if (kind === 'group') {
+      const grouped = new Map();
+      for (const row of rows) {
+        if (!grouped.has(row.__hubId)) grouped.set(row.__hubId, { document: row });
+      }
+      rows = [...grouped.values()];
+    }
     if (kind === 'replaceRoot') rows = rows.map(row => row.document);
     if (kind === 'sort') rows.sort((a, b) => { for (const [field, dir] of Object.entries(spec)) if (a[field] !== b[field]) return (a[field] < b[field] ? -1 : 1) * dir; return 0; });
     if (kind === 'limit') rows = rows.slice(0, spec);

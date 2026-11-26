@@ -101,8 +101,9 @@ Page(withDetailExperience({
       const canManage = Boolean(result.permissions && result.permissions.canManage);
       // 报名期 = 届次在报名中 **且** 时间窗口还开着；只判状态会让截止后仍显示报名按钮
       const windowState = result.meet.registration || null;
-      const inWindow = windowState ? Boolean(windowState.open) : true;
-      const isRegistration = result.meet.status === 'registration' && inWindow;
+      const inWindow = windowState ? Boolean(windowState.open) : false;
+      const isLate = Boolean(windowState && windowState.late);
+      const isRegistration = (result.meet.status === 'registration' || isLate) && inWindow;
       const registrationClosed = result.meet.status === 'registration' && !inWindow;
       this.update({
         loading: false,
@@ -114,7 +115,11 @@ Page(withDetailExperience({
         registrationClosed,
         canLeadCollege: Boolean(result.permissions && result.permissions.canLeadCollege),
       });
-      if (isRegistration) await this.loadParticipation();
+      if (isRegistration) {
+        await this.loadParticipation();
+      } else if (canManage && result.meet.status !== 'draft' && result.meet.status !== 'finished') {
+        await this.loadPendingEntries();
+      }
       if (result.meet.status !== 'draft') await this.loadResultIndex();
     } catch (err) {
       this.update({ loading: false, error: (err && err.message) || '加载失败' });
@@ -266,6 +271,10 @@ Page(withDetailExperience({
       this.update({ interests: [], myEntries: [] });
     }
     if (!this.data.canManage) return;
+    await this.loadPendingEntries();
+  },
+
+  async loadPendingEntries() {
     try {
       const all = await this.client().listMeetEntries({});
       this.update({ pendingEntries: all.items.filter((row) => row.status === 'pending_review') });

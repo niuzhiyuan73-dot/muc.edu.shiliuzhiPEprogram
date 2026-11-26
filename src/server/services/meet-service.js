@@ -1,5 +1,7 @@
 const { parseMeetTime, isCalendarDate } = require('./meet-time.js');
-const { unchanged, unchangedEvent, scheduleRevisionOf, touchScheduleRevision } = require('./meet-consistency.js');
+const {
+  unchanged, unchangedEvent, liveMeet, scheduleRevisionOf, touchScheduleRevision, updateMeetStandings,
+} = require('./meet-consistency.js');
 /**
  * 运动会：草稿、项目运行时配置与报名发布（B4）
  * ============================================================
@@ -28,7 +30,7 @@ const { unchanged, unchangedEvent, scheduleRevisionOf, touchScheduleRevision } =
 
 const {
   MEET_STATUS, MEET_EVENT_STATUS, MEET_ENTRY_STATUS, MEET_ENTRY_MAX_MEMBERS,
-  meetEventKey, meetCollegeKey, newMeetId, meetRequestScope, listAliveEvents,
+  meetEventKey, meetCollegeKey, newMeetId, meetRequestScope, listAliveEvents, isEventAlive,
 } = require('../../shared/utils/meet-scope.js');
 const {
   TEMPLATES, getTemplate, searchTemplates, CATEGORY_LABEL, CATEGORY_ORDER,
@@ -37,7 +39,6 @@ const {
 const { ADVANCE_MODE, MEET_FORMAT, FORMAT_LABEL } = require('./meet-advance.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const { schoolMemberKey } = require('../../shared/utils/school.js');
-const { updateMeetStandings } = require('./meet-consistency.js');
 const { countsTowardPersonalQuota } = require('../../shared/services/meet-measure.js');
 const { registrationWindow } = require('./meet-registration-service.js');
 const { meetReadable, canManageMeet, canPublishMeetResult, isActiveMeetLead } = require('./meet-permission.js');
@@ -318,14 +319,14 @@ async function setMeetEventProcedure(payload = {}, ctx) {
   if (!eventKey) return refused('请指定项目组别');
   const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
 
-  const [event, sessions, publications] = await Promise.all([
-    ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey),
+  const event = await ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey);
+  const [sessions, publications] = await Promise.all([
     // 改赛制只看本项目（2026-10-26 第五轮 B）：原来读一届全部场次与快照，
     // 只为判断「这个项目有没有排过场次 / 发布过成绩」。
     ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetPublications.listByProject(eventKey),
   ]);
-  if (!event || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
+  if (!isEventAlive(event) || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
   const template = getTemplate(event.templateId);
   if (!template) return refused('项目模板不存在');
 
@@ -366,7 +367,7 @@ async function setMeetEventProcedure(payload = {}, ctx) {
     const meet = await tx.sportsMeets.getById(fresh.meetId);
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
     const current = await tx.sportsMeetEvents.getById(eventKey);
-    if (!current || current.meetId !== fresh.meetId) return refused('项目组别不存在或不属于本届运动会');
+    if (!isEventAlive(current) || current.meetId !== fresh.meetId) return refused('项目组别不存在或不属于本届运动会');
 
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
     const next = {
@@ -462,6 +463,7 @@ async function removeMeetEvent(payload = {}, ctx) {
  */
 async function listMeetColleges(payload = {}, ctx) {
   if (!meetReadable(ctx)) return refused('请先登录');
+  if (ctx.meetId && !liveMeet(ctx)) return refused('运动会不存在或已删除');
   if (!canPublishMeetResult(ctx)) return refused('只有校级管理员及以上或本届总裁判可以代报其他学院');
 
   const keyword = String(payload.keyword || '').trim();
@@ -975,7 +977,7 @@ async function finishSportsMeet(payload = {}, ctx) {
     scoped.sportsMeetEntries.list(),
   ]);
   const official = new Set(
-    publications.filter((doc) => doc.official !== false).map((doc) => doc.eventKey),
+    publications.filter((doc) => doc.status !== 'superseded' && doc.official !== false).map((doc) => doc.eventKey),
   );
   const participating = new Set(entries.filter(row => row.status === 'approved' || row.status === 'pending_review').map(row => row.eventKey));
   const missing = events.filter((doc) => participating.has(doc._id) && !official.has(doc._id)).map((doc) => doc.name);
@@ -1055,10 +1057,14 @@ async function appointMeetChiefJudge(payload = {}, ctx) {
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以任命总裁判');
     const meet = await tx.sportsMeets.getById(fresh.meetId);
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
-    if (meet.status === MEET_STATUS.FINISHED) return refused('运动会已结束，不能再任命总裁判');
+    if (meet.status === MEET_STATUS.FINISHED || meet.status === MEET_STATUS.ARCHIVED) {
+      return refused('运动会已结束，不能再任命总裁判');
+    }
 
     const user = await tx.users.getById(userId);
-    if (!user || user.platformStatus !== 'active') return refused('该账号不可用');
+    if (!user || user.platformStatus !== 'active' || user.primarySchoolId !== fresh.schoolId) {
+      return refused('该账号不可用或不属于本校');
+    }
     const member = await tx.schoolMembers.getById(schoolMemberKey(userId, fresh.schoolId));
     if (!member || member.status !== 'active') return refused('对方没有本校有效身份');
 

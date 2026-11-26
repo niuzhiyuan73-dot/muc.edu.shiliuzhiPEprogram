@@ -137,8 +137,11 @@ describe('2. readMatchPage 续页翻页跳过冗余 count', () => {
           skip(n) { stages.push(['skip', n]); return pipe; },
           limit(n) { stages.push(['limit', n]); return pipe; },
           count(f) { stages.push(['count', f]); return pipe; },
+          group(g) { stages.push(['group', g]); return pipe; },
           async end() {
             aggCalls.push(stages);
+            const hasGroup = stages.some(([k]) => k === 'group');
+            if (hasGroup) return { list: [{ total: docs.length, pendingCount: docs.length }] };
             const hasCount = stages.some(([k]) => k === 'count');
             if (hasCount) return { list: [{ total: docs.length }] };
             return { list: docs.slice(0, 3) };
@@ -147,8 +150,25 @@ describe('2. readMatchPage 续页翻页跳过冗余 count', () => {
         return pipe;
       },
     };
+    const command = {
+      and: list => ({ cmd: 'and', args: list }),
+      or: list => ({ cmd: 'or', args: list }),
+      lt: arg => ({ cmd: 'lt', args: arg }),
+      exists: arg => ({ cmd: 'exists', args: arg }),
+      nin: list => ({ cmd: 'nin', args: list }),
+      expr: arg => ({ cmd: 'expr', args: arg }),
+      aggregate: {
+        and: list => ({ agg: 'and', args: list }),
+        isArray: arg => ({ agg: 'isArray', args: arg }),
+        gte: list => ({ agg: 'gte', args: list }),
+        lte: list => ({ agg: 'lte', args: list }),
+        eq: list => ({ agg: 'eq', args: list }),
+        sum: arg => ({ agg: 'sum', args: arg }),
+        cond: arg => ({ agg: 'cond', args: arg }),
+      },
+    };
     const db = {
-      command: {},
+      command,
       collection(name) {
         assert.equal(name, 'matches');
         return matchesCol;
@@ -157,8 +177,10 @@ describe('2. readMatchPage 续页翻页跳过冗余 count', () => {
 
     const query = createRepo(db).forScope(SCOPE).matches;
     const first = await query.listPage({ filter: {}, limit: 2 });
-    assert.equal(aggCalls.length, 3, '首屏应执行 1 次分页 + 2 次 count');
+    assert.equal(aggCalls.length, 2, '首屏应执行 1 次分页 + 1 次合并计数 $group');
     assert.equal(first.total, 10);
+    assert.equal(first.pendingCount, 10);
+    assert.doesNotMatch(JSON.stringify(aggCalls), /"\$(type|not|nin|exists|and|or|lt)"/);
 
     aggCalls.length = 0;
     const second = await query.listPage({
@@ -168,6 +190,7 @@ describe('2. readMatchPage 续页翻页跳过冗余 count', () => {
       skipCount: true,
     });
     assert.equal(aggCalls.length, 1, '带 cursor + skipCount 续页只应执行 1 次分页聚合');
+    assert.doesNotMatch(JSON.stringify(aggCalls), /"\$(type|not|nin|exists|and|or|lt)"/);
     assert.equal(second.total, null);
     assert.equal(second.pendingCount, null);
     assert.equal(second.hasMore, true);

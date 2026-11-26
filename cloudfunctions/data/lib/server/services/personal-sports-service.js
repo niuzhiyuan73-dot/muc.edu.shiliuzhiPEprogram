@@ -182,7 +182,26 @@ async function hydrate(items, ctx) {
     return result;
   });
 }
-async function pageFor(section, payload, auth, ctx) {
+const SOURCE_CONCURRENCY = 4;
+
+async function mapWithConcurrency(items, concurrency, fn) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+  const width = Math.max(1, Math.min(Number(concurrency) || 1, list.length));
+  const out = new Array(list.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < list.length) {
+      const index = cursor;
+      cursor += 1;
+      out[index] = await fn(list[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: width }, () => worker()));
+  return out;
+}
+
+async function pageFor(section, payload, auth, ctx, concurrency = SOURCE_CONCURRENCY) {
   const project = typeof payload.project === 'string' ? payload.project : '';
   if (project && project !== 'meet' && !allAssociations().some(row => row.id === project)) throw new Error('项目筛选无效');
   const scoped = project && project !== 'meet' ? { ...auth, associations: auth.associations.filter(id => id === project),
@@ -191,8 +210,8 @@ async function pageFor(section, payload, auth, ctx) {
   const limit = Number.isInteger(payload.limit) && payload.limit > 0 ? Math.min(payload.limit, PAGE_MAX) : 20;
   const key = fingerprint(scoped, section, project);
   const cursor = decodeCursor(payload.cursor, key, sources, ctx.now);
-  const pages = await Promise.all(sources.map(async source => ({ source, ...await ctx.repo.personalSports.readPage(source, scoped,
-    { limit, asOf: cursor.asOf, cursor: cursor.positions[source] }) })));
+  const pages = await mapWithConcurrency(sources, concurrency, async source => ({ source, ...await ctx.repo.personalSports.readPage(source, scoped,
+    { limit, asOf: cursor.asOf, cursor: cursor.positions[source] }) }));
   const candidates = [], positions = { ...cursor.positions };
   for (const page of pages) {
     let valid = 0;
@@ -230,7 +249,10 @@ async function getMySportsDashboard(payload = {}, ctx) {
   try {
     const auth = await authority(ctx);
     if (section === 'overview') {
-      const [schedule, tasks] = await Promise.all([pageFor('schedule', { limit: 1 }, auth, ctx), pageFor('tasks', { limit: 3 }, auth, ctx)]);
+      const [schedule, tasks] = await Promise.all([
+        pageFor('schedule', { limit: 1 }, auth, ctx, 2),
+        pageFor('tasks', { limit: 3 }, auth, ctx, 2),
+      ]);
       return ok({ ok: true, schedule, tasks });
     }
     return ok({ ok: true, section, ...await pageFor(section, payload, auth, ctx) });

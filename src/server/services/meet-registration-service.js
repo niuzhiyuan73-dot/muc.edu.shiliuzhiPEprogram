@@ -86,7 +86,7 @@ const SLOT_PROBE_MAX = 50;
  */
 const APPLICANT_POOL_MAX = 500;
 
-const { touchEvent } = require('./meet-consistency.js');
+const { touchEvent, liveMeet } = require('./meet-consistency.js');
 
 const isActiveInterest = (doc) => Boolean(doc && doc.status === MEET_INTEREST_STATUS.PENDING);
 /**
@@ -140,20 +140,26 @@ async function leadOf(ctx, collegeId) {
   return ctx.repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(ctx.schoolId, collegeId));
 }
 
-/** 当前操作者在某届运动会里负责的学院：部长取授权学院，管理员可代报指定学院（D13）。 */
-async function resolveCollege(ctx, payload) {
+/** 当前操作者在某届运动会里负责的学院：部长取授权学院，管理员或总裁判可代报指定学院（D13）。 */
+async function resolveCollege(ctx, payload = {}) {
+  const requested = String((payload && payload.collegeId) || '').trim();
   const member = ctx.schoolMember;
   const ownCollege = member && member.collegeId ? member.collegeId : '';
+  let isOwnLead = false;
   if (ownCollege) {
     const lead = await leadOf(ctx, ownCollege);
-    if (isActiveMeetLead(lead) && lead.userId === ctx.actorId) {
-      return { ok: true, collegeId: ownCollege, byAdmin: false };
-    }
+    isOwnLead = Boolean(isActiveMeetLead(lead) && lead.userId === ctx.actorId);
   }
-  if (canPublishMeetResult(ctx)) {
-    const target = String(payload.collegeId || '').trim();
-    if (!target) return { ok: false, message: '请指定要代报的学院' };
-    return { ok: true, collegeId: target, byAdmin: true };
+  const canProxy = canPublishMeetResult(ctx);
+  if (requested && canProxy && (!isOwnLead || requested !== ownCollege)) {
+    return { ok: true, collegeId: requested, byAdmin: true };
+  }
+  if (isOwnLead) {
+    return { ok: true, collegeId: ownCollege, byAdmin: false };
+  }
+  if (canProxy) {
+    if (!requested) return { ok: false, message: '请指定要代报的学院' };
+    return { ok: true, collegeId: requested, byAdmin: true };
   }
   return { ok: false, message: '只有学院部长可以提交正式报名' };
 }
@@ -418,6 +424,7 @@ async function withdrawMeetInterest(payload = {}, ctx) {
 /** 我的参与情况：意向状态 + 正式名单状态（页面区分「待选拔/已入选/已报名」） */
 async function getMyMeetParticipation(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId || !ctx.actorId) return refused('请先登录');
+  if (!liveMeet(ctx)) return refused('运动会不存在或已删除');
 
   const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
   const scoped = ctx.repo.forMeet(scope);
@@ -465,6 +472,8 @@ async function getMyMeetParticipation(payload = {}, ctx) {
  */
 async function listMeetCollegeEvents(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
+  if (!liveMeet(ctx)) return refused('运动会不存在或已删除');
+  if (ctx.meet.status === MEET_STATUS.DRAFT && !canManageMeet(ctx)) return refused('运动会尚未发布');
   const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
 
   const resolved = await resolveCollege(ctx, payload);
@@ -497,12 +506,14 @@ async function listMeetCollegeEvents(payload = {}, ctx) {
     };
   });
 
-  return ok({ collegeId, byAdmin: resolved.byAdmin, items: rows });
+  return ok({ collegeId, byAdmin: resolved.byAdmin, canProxy: canPublishMeetResult(ctx), items: rows });
 }
 
 /** 某项目组别的申请人（D14：只能从这里选人） */
 async function getMeetApplicantPool(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
+  if (!liveMeet(ctx)) return refused('运动会不存在或已删除');
+  if (ctx.meet.status === MEET_STATUS.DRAFT && !canManageMeet(ctx)) return refused('运动会尚未发布');
   const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
 
   const event = await loadEvent(ctx.repo.forMeet(scope), ctx, payload.eventKey);
@@ -930,12 +941,11 @@ async function listMeetEntries(payload = {}, ctx) {
   const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
   if (ctx.meet?.status === 'deleted') return refused('运动会已删除');
   const isAdmin = canManageMeet(ctx);
-  if (!isAdmin && canPublishMeetResult(ctx) && !payload.collegeId) {
-    return refused('请指定要查看的学院');
-  }
   if (!isAdmin) {
     const resolved = await resolveCollege(ctx, payload);
-    if (!resolved.ok) return refused(resolved.message);
+    if (!resolved.ok) {
+      return refused(canPublishMeetResult(ctx) && !payload.collegeId ? '请指定要查看的学院' : resolved.message);
+    }
     payload = { ...payload, collegeId: resolved.collegeId };
   }
   const collegeId = isAdmin ? String(payload.collegeId || '').trim() : payload.collegeId;

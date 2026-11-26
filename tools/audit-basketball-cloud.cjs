@@ -18,7 +18,7 @@ const clone = value => value == null ? value : JSON.parse(JSON.stringify(value))
  * `db.command` 的最小子集：游标分页（`_id > 上一页末条`）与批读（`_.in`）要用。
  * 只有操作符对象带 CMD 标记，普通值仍按严格相等比较。
  */
-const CMD = Symbol('db.command');
+const CMD = Symbol.for('db.command');
 const command = {
   gt: value => ({ [CMD]: 'gt', value }),
   gte: value => ({ [CMD]: 'gte', value }),

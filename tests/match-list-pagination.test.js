@@ -15,7 +15,48 @@ const match = (id, extra = {}) => ({ _id: id, ...SCOPE, teamA: ['a'], teamB: ['b
   matchTime: TIME, scoreA: [], scoreB: [], ...extra });
 
 // 独立模拟 SDK 聚合管道：检查真实适配器的 match/sort/skip/limit/count，不借用产品筛选器。
+const CMD = Symbol.for('db.command');
+const aggCommand = {
+  and: list => ({ agg: 'and', args: list }),
+  isArray: arg => ({ agg: 'isArray', args: arg }),
+  gte: list => ({ agg: 'gte', args: list }),
+  lte: list => ({ agg: 'lte', args: list }),
+  eq: list => ({ agg: 'eq', args: list }),
+  sum: arg => ({ agg: 'sum', args: arg }),
+  cond: arg => ({ agg: 'cond', args: arg }),
+};
+const cloudCommand = {
+  and: list => ({ [CMD]: 'and', value: list }),
+  or: list => ({ [CMD]: 'or', value: list }),
+  lt: value => ({ [CMD]: 'lt', value }),
+  exists: value => ({ [CMD]: 'exists', value }),
+  nin: value => ({ [CMD]: 'nin', value }),
+  expr: value => ({ [CMD]: 'expr', value }),
+  aggregate: aggCommand,
+};
+function evalAggExpr(doc, expr) {
+  if (typeof expr === 'string' && expr.startsWith('$')) return doc[expr.slice(1)];
+  if (!expr || typeof expr !== 'object' || !expr.agg) return expr;
+  if (expr.agg === 'isArray') return Array.isArray(evalAggExpr(doc, expr.args));
+  if (expr.agg === 'and') return expr.args.every(item => Boolean(evalAggExpr(doc, item)));
+  if (expr.agg === 'eq') return evalAggExpr(doc, expr.args[0]) === evalAggExpr(doc, expr.args[1]);
+  if (expr.agg === 'cond') return evalAggExpr(doc, expr.args.if) ? evalAggExpr(doc, expr.args.then) : evalAggExpr(doc, expr.args.else);
+  if (expr.agg === 'gte' || expr.agg === 'lte') {
+    const a = evalAggExpr(doc, expr.args[0]);
+    const b = evalAggExpr(doc, expr.args[1]);
+    if (typeof a !== typeof b || (typeof a !== 'number' && typeof a !== 'string')) return false;
+    return expr.agg === 'gte' ? a >= b : a <= b;
+  }
+  throw Error(`Unsupported aggregate operator ${expr.agg}`);
+}
 function fieldMatches(value, condition) {
+  if (condition && condition[CMD]) {
+    const op = condition[CMD];
+    if (op === 'exists') return (value !== undefined) === condition.value;
+    if (op === 'nin') return !condition.value.includes(value);
+    if (op === 'lt') return value < condition.value;
+    throw Error(`Unsupported command operator ${op}`);
+  }
   if (condition && typeof condition === 'object') return Object.entries(condition).every(([op, operand]) => {
     if (op === '$type') return operand === 'array' ? Array.isArray(value) :
       typeof value === 'number' || (Array.isArray(value) && value.some(item => typeof item === 'number'));
@@ -28,6 +69,12 @@ function fieldMatches(value, condition) {
   return Array.isArray(value) ? value.includes(condition) : value === condition;
 }
 function matches(doc, where) {
+  if (where && where[CMD]) {
+    if (where[CMD] === 'and') return where.value.every(part => matches(doc, part));
+    if (where[CMD] === 'or') return where.value.some(part => matches(doc, part));
+    if (where[CMD] === 'expr') return Boolean(evalAggExpr(doc, where.value));
+    throw Error(`Unsupported top command ${where[CMD]}`);
+  }
   return Object.entries(where).every(([key, condition]) => {
     if (key === '$and') return condition.every(part => matches(doc, part));
     if (key === '$or') return condition.some(part => matches(doc, part));
@@ -42,7 +89,9 @@ function cloudDatabase(docs) {
     skip: n => pipeline([...stages, ['skip', n]]),
     limit: n => pipeline([...stages, ['limit', n]]),
     count: field => pipeline([...stages, ['count', field]]),
+    group: spec => pipeline([...stages, ['group', spec]]),
     end: async () => {
+      assert.doesNotMatch(JSON.stringify(stages), /"\$(type|not|nin|exists|and|or|lt)"/);
       let rows = docs.slice();
       for (const [stage, value] of stages) {
         if (stage === 'match') rows = rows.filter(doc => matches(doc, value));
@@ -55,12 +104,22 @@ function cloudDatabase(docs) {
         if (stage === 'skip') rows = rows.slice(value);
         if (stage === 'limit') rows = rows.slice(0, value);
         if (stage === 'count') rows = rows.length ? [{ [value]: rows.length }] : [];
+        if (stage === 'group') {
+          const out = {};
+          for (const [field, acc] of Object.entries(value)) {
+            if (field === '_id') { out._id = acc; continue; }
+            if (acc && acc.agg === 'sum') {
+              out[field] = rows.reduce((sum, doc) => sum + Number(evalAggExpr(doc, acc.args) || 0), 0);
+            }
+          }
+          rows = rows.length ? [out] : [];
+        }
       }
       calls.push({ stages, returned: rows.length });
       return { list: rows };
     },
   });
-  return { calls, command: {}, collection: name => {
+  return { calls, command: cloudCommand, collection: name => {
     assert.equal(name, 'matches');
     return { aggregate: () => pipeline([]) };
   } };
@@ -121,9 +180,9 @@ test('云端一万场比赛只回传本页文档及计数，不逐页读取历�
   // 单页夹到 99：多取 1 条判 hasMore，101 会越过平台单次查询上限（第十八轮审查 P2）。
   assert.equal(page.rows.length, 99);
   assert.equal(page.hasMore, true);
-  assert.equal(db.calls.length, 3, '一页查询 + 两个 count，次数不随台账增长');
-  // 一页查询多取 1 条判 hasMore（2026-10-26 第四轮审查 P-8），另两个 count 各回 1 条。
-  assert.equal(db.calls.reduce((sum, call) => sum + call.returned, 0), 102);
+  assert.equal(db.calls.length, 2, '一页查询 + 1 次合并计数 $group，次数不随台账增长');
+  // 一页查询多取 1 条判 hasMore（2026-10-26 第四轮审查 P-8），合并计数返回 1 条。
+  assert.equal(db.calls.reduce((sum, call) => sum + call.returned, 0), 101);
   const data = db.calls.find(call => call.stages.some(([stage]) => stage === 'limit'));
   assert.deepEqual(data.stages.find(([stage]) => stage === 'sort')[1], { matchTime: -1, _id: -1 });
   assert.equal(data.stages.find(([stage]) => stage === 'limit')[1], 100,

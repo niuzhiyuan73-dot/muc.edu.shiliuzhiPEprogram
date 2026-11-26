@@ -11,7 +11,7 @@
     <view class="meet-college">
       {{byAdmin ? '代报学院' : '本院'}}：{{collegeName || collegeId || '未选择学院'}}
     </view>
-    <view wx:if="{{byAdmin && collegeId && !needCollege}}" class="meet-link" bindtap="onChangeCollege">切换学院</view>
+    <view wx:if="{{canProxy && collegeId && !needCollege}}" class="meet-link" bindtap="onChangeCollege">切换学院</view>
     <view class="meet-link" bindtap="onOpenDetail">查看运动会详情</view>
   </view>
 
@@ -43,7 +43,7 @@
   <view wx:if="{{loading}}" class="loading">正在加载…</view>
 
   <block wx:elif="{{!needCollege}}">
-    <view wx:if="{{byAdmin}}" class="card meet-row">
+    <view wx:if="{{canManage}}" class="card meet-row">
       <view class="meet-row-head">
         <view class="meet-row-main">
           <view class="meet-row-name">{{collegeName || collegeId}} · 学院部长</view>

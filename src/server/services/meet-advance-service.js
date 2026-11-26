@@ -527,8 +527,8 @@ async function drawMeetBracket(payload = {}, ctx) {
   if (!eventKey) return refused('请指定项目组别');
   const scope = scopeOf(ctx);
 
-  const [event, entries, sessions] = await Promise.all([
-    ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey),
+  const event = await ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey);
+  const [entries, sessions] = await Promise.all([
     ctx.repo.forMeet(scope).sportsMeetEntries.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
   ]);
@@ -754,11 +754,12 @@ async function setMeetMatchWinner(payload = {}, ctx) {
   if (!canPublishMeetResult(ctx)) return refused('只有校级管理员及以上或本届总裁判可以判定胜负');
   const scope = scopeOf(ctx);
 
-  const [session, events] = await Promise.all([
-    ctx.repo.forMeet(scope).sportsMeetSessions.getById(sessionKey),
-    listAliveEvents(ctx.repo.forMeet(scope).sportsMeetEvents),
-  ]);
+  const session = await ctx.repo.forMeet(scope).sportsMeetSessions.getById(sessionKey);
   if (!session || session.meetId !== ctx.meetId) return refused('场次不存在或不属于本届运动会');
+  const event = await ctx.repo.forMeet(scope).sportsMeetEvents.getById(session.eventKey);
+  if (!event || event.status === 'deleted' || event.scoreType !== MEET_SCORE_TYPE.VERSUS) {
+    return refused('该场次不是胜负项目的对阵');
+  }
   // 签表只在**同一项目**内推演（2026-10-26 第五轮 B）：原来读一届全部场次，
   // 只为算出本项目那几场的前后手。eventKey 来自刚点读的场次，不信任入参。
   const sessions = await ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(session.eventKey);
@@ -768,9 +769,6 @@ async function setMeetMatchWinner(payload = {}, ctx) {
   const winner = String(payload.winnerEntryKey || '').trim();
   if (winner && session.entryKeys.filter(Boolean).length < 2) return refused('该场次还没有对阵双方');
   if (winner && !session.entryKeys.includes(winner)) return refused('胜者必须是本场的参赛方');
-
-  const event = events.find((row) => row._id === session.eventKey);
-  if (!event || event.status === 'deleted' || event.scoreType !== MEET_SCORE_TYPE.VERSUS) return refused('该场次不是胜负项目的对阵');
   const bracket = event.bracket || null;
   const format = (bracket && bracket.format) || event.format || MEET_FORMAT.SINGLE_ELIM;
   let totalRounds = bracket ? Number(bracket.totalRounds) || 1 : 1;
@@ -878,6 +876,7 @@ async function setMeetMatchWinner(payload = {}, ctx) {
  */
 async function getMeetBracket(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
+  if (!liveMeet(ctx)) return refused('运动会不存在或已删除');
   const eventKey = String(payload.eventKey || '').trim();
   if (!eventKey) return refused('请指定项目组别');
   if (ctx.meet && ctx.meet.status === MEET_STATUS.DRAFT && !canManageMeet(ctx)) {
@@ -885,8 +884,8 @@ async function getMeetBracket(payload = {}, ctx) {
   }
   const scope = scopeOf(ctx);
 
-  const [event, entries, sessions] = await Promise.all([
-    ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey),
+  const event = await ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey);
+  const [entries, sessions] = await Promise.all([
     ctx.repo.forMeet(scope).sportsMeetEntries.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
   ]);
@@ -986,9 +985,11 @@ async function resetMeetDraw(payload = {}, ctx) {
   if (!eventKey) return refused('请指定项目组别');
   const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
 
-  const [meet, event, sessions, publications, scores] = await Promise.all([
+  const [meet, event] = await Promise.all([
     ctx.repo.forMeet(scope).sportsMeets.getById(ctx.meetId),
     ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey),
+  ]);
+  const [sessions, publications, scores] = await Promise.all([
     // 重抽前的「有没有分过组 / 录过分」只看本项目（2026-10-26 第五轮 B）
     ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetPublications.listByProject(eventKey),

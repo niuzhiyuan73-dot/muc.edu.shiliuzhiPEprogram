@@ -121,3 +121,33 @@ test('事务内无法探测时宁可抛错，也不猜「不存在」', async ()
   // 事务内的 where 被适配器拦下，所以不会真的发出 count
   assert.equal(db.calls.filter((call) => call.kind === 'count').length, 0);
 });
+
+test('P2-4：users.getByOpenId / liveScores.listByIds 事务内被拦，批读显式带 limit(100) 且透传 scopeFields', async () => {
+  const limits = [];
+  const wheres = [];
+  const CMD = Symbol('cmd');
+  const db = {
+    command: { in: (v) => ({ [CMD]: 'in', v }) },
+    collection: (name) => ({
+      doc: () => ({ get: async () => ({ data: null }), set: async () => {}, update: async () => {}, remove: async () => {} }),
+      where: (w) => {
+        wheres.push({ name, w });
+        const q = {
+          limit: (n) => { limits.push({ name, n }); return q; },
+          get: async () => ({ data: [{ _id: 'ls_1', schoolId: 'muc', association: 'pkb' }] }),
+        };
+        return q;
+      },
+    }),
+    runTransaction: async (fn) => fn({ collection: () => ({ doc: () => ({ get: async () => ({ data: null }) }) }) }),
+  };
+  const repo = createRepo(db);
+  await repo.users.listByIds(['u1']);
+  await repo.forScope({ schoolId: 'muc', association: 'pkb' }).liveScores.listByIds(['ls_1']);
+  assert.deepEqual(limits, [{ name: 'users', n: 100 }, { name: 'live_scores', n: 100 }]);
+  assert.equal(wheres[1].w.schoolId, 'muc');
+  assert.equal(wheres[1].w.association, 'pkb');
+
+  await assert.rejects(() => repo.transaction(tx => tx.users.getByOpenId('o1')), /事务内不允许条件读取/);
+  await assert.rejects(() => repo.transaction(tx => tx.liveScores.listByIds(['ls_1'])), /事务内不允许条件读取/);
+});

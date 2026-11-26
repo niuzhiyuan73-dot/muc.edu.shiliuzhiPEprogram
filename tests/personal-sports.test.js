@@ -204,17 +204,56 @@ test('学校管理员待办只返回通用审核提醒，普通会员不读取�
 
 test('云数据库聚合契约：每个来源先限定学校/本人或授权，再关联；去重、限量和字段投影在数据库执行', async () => {
   const auth = { schoolId: 'muc', userId: 'u', associations: ['pkb', 'bk'], managedAssociations: ['bk'], collegeScopes: [{ association: 'pkb', collegeId: 'B' }], canReviewMembers: true };
+  const unaryAgg = new Set(['size', 'first', 'isArray']);
+  const arrayAgg = new Set(['eq', 'neq', 'in', 'and', 'or', 'ifNull', 'gte', 'lte', 'concat']);
+  const RAW_KEYS = new Set(['$eq', '$ne', '$neq', '$in', '$nin', '$exists', '$gt', '$gte', '$lt', '$lte', '$or', '$and', '$expr', '$size', '$cond', '$first', '$concat', '$ifNull']);
+  const assertNoRawKeys = (node) => {
+    if (Array.isArray(node)) return node.forEach(assertNoRawKeys);
+    if (!node || typeof node !== 'object') return;
+    for (const [k, v] of Object.entries(node)) {
+      assert.ok(!RAW_KEYS.has(k), `不应出现裸 Mongo 操作符 ${k}`);
+      assertNoRawKeys(v);
+    }
+  };
+  const hasSchoolScope = (cond) => {
+    if (!cond || typeof cond !== 'object') return false;
+    if (cond.schoolId === 'muc') return true;
+    if (cond.cmd === 'and' && Array.isArray(cond.args)) return cond.args.some(hasSchoolScope);
+    return false;
+  };
+  const aggregate = new Proxy({}, {
+    get: (_obj, op) => (arg, ...rest) => {
+      assert.equal(rest.length, 0);
+      if (unaryAgg.has(op)) assert.ok(!Array.isArray(arg), `${String(op)} 不能传数组`);
+      else if (arrayAgg.has(op)) assert.ok(Array.isArray(arg), `${String(op)} 必须传数组`);
+      else if (op === 'cond') assert.ok(arg && typeof arg === 'object' && !Array.isArray(arg));
+      else throw new Error(`未登记算子 ${String(op)}`);
+      return { agg: op, args: arg };
+    },
+  });
+  const command = {
+    aggregate,
+    and: list => { assert.ok(Array.isArray(list)); return { cmd: 'and', args: list }; },
+    or: list => { assert.ok(Array.isArray(list)); return { cmd: 'or', args: list }; },
+    in: list => { assert.ok(Array.isArray(list)); return { cmd: 'in', args: list }; },
+    nin: list => { assert.ok(Array.isArray(list)); return { cmd: 'nin', args: list }; },
+    expr: arg => ({ cmd: 'expr', args: arg }),
+    neq: arg => ({ cmd: 'neq', args: arg }),
+    exists: arg => ({ cmd: 'exists', args: arg }),
+    gt: arg => ({ cmd: 'gt', args: arg }),
+    gte: arg => ({ cmd: 'gte', args: arg }),
+    lt: arg => ({ cmd: 'lt', args: arg }),
+    lte: arg => ({ cmd: 'lte', args: arg }),
+  };
   for (const source of Object.values(SOURCES).flat()) {
     const trace = [];
-    const supported = new Set(['eq', 'neq', 'in', 'and', 'or', 'ifNull', 'gte', 'lte', 'size', 'cond', 'first', 'concat']);
-    const aggregate = new Proxy({}, { get: (_obj, op) => supported.has(op)
-      ? args => ({ [`$${String(op)}`]: args }) : undefined });
     const api = new Proxy({}, { get: (_obj, method) => method === 'end' ? async () => ({ list: [{ _id: 'one' }, { _id: 'two' }] }) : value => { trace.push([method, value]); return api; } });
     const db = { collection: name => { assert.ok(name); return { aggregate: () => api }; } };
-    const result = await readPersonalSportsPage(db, { aggregate }, source, auth, { asOf: NOW.toISOString(), limit: 1 });
+    const result = await readPersonalSportsPage(db, command, source, auth, { asOf: NOW.toISOString(), limit: 1 });
     assert.equal(trace[0][0], 'match');
     if (source === 'meetResult') assert.deepEqual(trace[0][1], { status: 'published', 'rows.userIds': 'u' });
-    else assert.equal(trace[0][1].schoolId, 'muc', source);
+    else assert.ok(hasSchoolScope(trace[0][1]), source);
+    assertNoRawKeys(trace);
     assert.equal(result.rows.length, 1); assert.equal(result.hasMore, true);
     assert.ok(trace.findIndex(row => row[0] === 'group') < trace.findIndex(row => row[0] === 'limit'));
     assert.equal(trace.find(row => row[0] === 'limit')[1], 2);
@@ -278,4 +317,20 @@ test('转校后护照只继续显示本人旧校正式成绩，并使用当届�
   assert.ok(page.items.every(item => item.honor === true && /当届原校.*原学院/.test(item.subtitle)));
   await patch(f.repo.sportsMeets, scopes.meetId, { status: 'deleted' });
   assert.equal((await f.call({ section: 'passport', project: 'meet' })).items.length, 0);
+});
+
+test('meetSchedule 对非数组 entryKeys 脏数据不崩溃，游标前置与并发度受控', async () => {
+  const docs = meetDocs();
+  docs.sportsMeetSessions[0].entryKeys = 'bad_non_array';
+  docs.sportsMeetEvents[0].rounds = 'prelim';
+  const f = fixture(docs);
+  const res = await f.call({ section: 'schedule', project: 'meet' });
+  assert.equal(res.ok, true);
+  assert.equal(res.items.length, 1);
+
+  const planWithCursor = queryPlan('personalSchedule', { schoolId: 'muc', userId: 'u', associations: ['pkb'] },
+    { asOf: NOW.toISOString(), cursor: { time: AT, id: 'm0' }, limit: 10 });
+  const cursorMatchIdx = planWithCursor.stages.findIndex(([k, spec]) => k === 'match' && spec.$or && JSON.stringify(spec).includes('__hubTime'));
+  const groupIdx = planWithCursor.stages.findIndex(([k]) => k === 'group');
+  assert.ok(cursorMatchIdx > 0 && cursorMatchIdx < groupIdx, '游标应在 $group 去重前先过滤');
 });

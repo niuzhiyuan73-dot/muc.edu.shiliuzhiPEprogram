@@ -1,21 +1,23 @@
 /**
  * 云侧榜单/运动会计数适配器的下推契约。
  *
- * 这些适配器只在云端执行，内存仓储测试覆盖不到；这里用「只记录阶段、不执行」
- * 的假聚合器钉住三件最容易静默出错的事：
+ * 这些适配器只在云端执行，内存仓储测试覆盖不到；这里用严格校验算子签名、
+ * 拒绝裸 MongoDB `$` 操作符的假聚合器钉住最容易在真云静默出错的事：
  *   1. 聚合 sort 只能下推 1/-1（云开发不接受 'asc'/'desc'）；
  *   2. 首屏无名次歧义时不再跑条件聚合，总数用 count；
- *   3. 获奖人数只统计正式发布快照（published 且 official !== false）。
+ *   3. 获奖人数只统计正式发布快照（published 且 official !== false），且显式带 limit(1000)；
+ *   4. `strLenCP`/`toLower`/`size` 等单目算子绝不能错传数组；
+ *   5. 全阶段禁止裸 `$gt`/`$or`/`$expr`/`$sum` 等原生 MongoDB 操作符键混入 SDK 管道。
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 
 const {
-  readRatingPage, readPointsPage,
+  readRatingPage, readRatingByUser, readPointsPage, readPointsPosition,
 } = require('../cloudfunctions/data/src/adapters/rank-page.js');
 const {
-  readMeetAwardeeCounts, readMeetParticipantCounts,
+  COLLEGE_COUNT_LIMIT, readMeetAwardeeCounts, readMeetParticipantCounts, readMeetOfficialCount,
 } = require('../cloudfunctions/data/src/adapters/meet-standing-counts.js');
 const {
   memoryMeetAwardeeCounts, memoryMeetParticipantCounts,
@@ -24,29 +26,98 @@ const {
 const scope = { schoolId: 'muc', association: 'pkb' };
 const meetScope = { schoolId: 'muc', meetId: 'meet-1' };
 
-/** 表达式构造器：只保留操作名与参数，供适配器静默构建管道。 */
-function aggregateCommand() {
+const UNARY_AGG_OPS = new Set(['strLenCP', 'toLower', 'size', 'sum', 'addToSet', 'first', 'isArray', 'trunc']);
+const ANY_SINGLE_AGG_OPS = new Set(['literal']);
+const ARRAY_AGG_OPS = new Set([
+  'eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'and', 'or', 'not', 'in',
+  'ifNull', 'add', 'subtract', 'multiply', 'divide', 'concat', 'indexOfCP', 'substrCP', 'arrayElemAt',
+]);
+const OBJECT_AGG_OPS = new Set(['cond', 'switch', 'dateFromString']);
+const RAW_MONGO_KEYS = new Set([
+  '$gt', '$lt', '$gte', '$lte', '$ne', '$in', '$nin', '$exists',
+  '$or', '$and', '$expr', '$sum', '$cond', '$addToSet', '$size', '$type', '$not',
+]);
+
+/** 严格模拟 wx-server-sdk 的 db.command 与 db.command.aggregate，校验参数签名。 */
+function strictCommand() {
   const makePipeline = () => {
     const stages = [];
     const pipe = new Proxy({}, {
       get(_target, method) {
         if (method === 'done') return () => stages;
-        return (...args) => { stages.push([method, args]); return pipe; };
+        return (...args) => { stages.push([method, ...args]); return pipe; };
       },
     });
     return pipe;
   };
-  return new Proxy({}, {
+  const aggregate = new Proxy({}, {
     get(_target, key) {
       if (key === 'pipeline') return () => makePipeline();
-      return (...args) => ({ op: key, args });
+      return (arg, ...rest) => {
+        if (rest.length > 0) throw new Error(`聚合算子 ${String(key)} 只接受单个参数`);
+        if (ANY_SINGLE_AGG_OPS.has(key)) {
+          return { op: key, args: [arg] };
+        }
+        if (UNARY_AGG_OPS.has(key)) {
+          if (Array.isArray(arg)) throw new Error(`单目聚合算子 ${String(key)} 禁止传入数组`);
+          return { op: key, args: [arg] };
+        }
+        if (ARRAY_AGG_OPS.has(key)) {
+          if (!Array.isArray(arg)) throw new Error(`聚合算子 ${String(key)} 必须传入数组参数`);
+          return { op: key, args: arg };
+        }
+        if (OBJECT_AGG_OPS.has(key)) {
+          if (!arg || typeof arg !== 'object' || Array.isArray(arg)) {
+            throw new Error(`聚合算子 ${String(key)} 必须传入对象参数`);
+          }
+          return { op: key, args: [arg] };
+        }
+        throw new Error(`未登记的聚合算子：${String(key)}`);
+      };
     },
   });
+  const command = {
+    aggregate,
+    and: (list) => {
+      if (!Array.isArray(list)) throw new Error('command.and 必须传入数组');
+      return { cmd: 'and', args: list };
+    },
+    or: (list) => {
+      if (!Array.isArray(list)) throw new Error('command.or 必须传入数组');
+      return { cmd: 'or', args: list };
+    },
+    in: (list) => {
+      if (!Array.isArray(list)) throw new Error('command.in 必须传入数组');
+      return { cmd: 'in', args: list };
+    },
+    nin: (list) => {
+      if (!Array.isArray(list)) throw new Error('command.nin 必须传入数组');
+      return { cmd: 'nin', args: list };
+    },
+  };
+  for (const op of ['expr', 'gt', 'gte', 'lt', 'lte', 'neq', 'exists']) {
+    command[op] = (arg) => ({ cmd: op, args: [arg] });
+  }
+  return command;
+}
+
+/** 递归断言任何聚合阶段与子管道都不包含裸 MongoDB `$` 操作符键。 */
+function assertNoRawMongoOperators(node, path = 'root') {
+  if (Array.isArray(node)) {
+    node.forEach((item, index) => assertNoRawMongoOperators(item, `${path}[${index}]`));
+    return;
+  }
+  if (!node || typeof node !== 'object') return;
+  for (const [key, value] of Object.entries(node)) {
+    assert.ok(!RAW_MONGO_KEYS.has(key), `发现裸 MongoDB 操作符 ${key} 于 ${path}`);
+    assertNoRawMongoOperators(value, `${path}.${key}`);
+  }
 }
 
 /** 只记录阶段的聚合链：end 永远返回空页，不执行表达式。 */
 function recordingDb() {
   const calls = [];
+  const command = strictCommand();
   const makeChain = () => {
     const chain = new Proxy({}, {
       get(_target, method) {
@@ -56,12 +127,13 @@ function recordingDb() {
     });
     return chain;
   };
-  return { calls, db: { collection: () => ({ aggregate: () => makeChain() }) } };
+  return { calls, command, db: { command, collection: () => ({ aggregate: () => makeChain() }) } };
 }
 
-test('等级榜首屏：sort 只下推 1/-1，且不再跑条件聚合', async () => {
-  const { db, calls } = recordingDb();
-  const result = await readRatingPage(db, { aggregate: aggregateCommand() }, scope, { pool: 'singles', limit: 20 });
+test('等级榜首屏：sort 只下推 1/-1，非空页用 count 算总数且不再跑条件聚合', async () => {
+  const row = { userId: 'u1', elo: 1800, wins: 2, losses: 1, sortLast: '2026-01-01T00:00:00.000Z' };
+  const { db, calls } = queuedDb([[row], [{ total: 1 }]]);
+  const result = await readRatingPage(db, strictCommand(), scope, { pool: 'singles', limit: 20 });
 
   const sortCall = calls.find(call => call[0] === 'sort');
   assert.ok(sortCall, '必须下推排序');
@@ -71,42 +143,62 @@ test('等级榜首屏：sort 只下推 1/-1，且不再跑条件聚合', async (
   }
   assert.ok(!calls.some(call => call[0] === 'group'), '首屏名次即页内序号，不应再跑条件聚合');
   assert.ok(calls.some(call => call[0] === 'count'), '首屏总数用 count');
-  assert.equal(result.total, 0);
-  assert.deepEqual(result.rows, []);
+  assertNoRawMongoOperators(calls);
+  assert.equal(result.total, 1);
+  assert.equal(result.rows[0].rank, 1);
 });
 
-test('等级榜关键词搜索：关键词下推 $expr，并保留原名次计数', async () => {
-  const { db, calls } = recordingDb();
-  await readRatingPage(db, { aggregate: aggregateCommand() }, scope, { pool: 'singles', keyword: '张', limit: 20 });
+test('等级榜关键词搜索：关键词下推 _.expr，非空页保留原名次计数（无裸 $ 操作符）', async () => {
+  const row = { userId: 'u1', elo: 1800, wins: 2, losses: 1, sortLast: '2026-01-01T00:00:00.000Z' };
+  const { db, calls } = queuedDb([[row], [{ total: 1, r0: 0 }]]);
+  const result = await readRatingPage(db, strictCommand(), scope, { pool: 'singles', keyword: '张', limit: 20 });
 
-  assert.ok(calls.some(call => call[0] === 'match' && call[1] && call[1].$expr), '关键词必须下推为 $expr');
-  assert.ok(calls.some(call => call[0] === 'group'), '搜索页需要条件计数给出原榜名次');
+  assert.ok(calls.some(call => call[0] === 'match' && call[1] && call[1].cmd === 'expr'), '关键词必须通过 command.expr 下推');
+  assert.ok(calls.some(call => call[0] === 'group'), '搜索非空页需要条件计数给出原榜名次');
+  assert.equal(result.rows[0].rank, 1);
+  assertNoRawMongoOperators(calls);
 });
 
-test('积分榜排序：points 降序、userId 升序，均使用数字方向', async () => {
-  const { db, calls } = recordingDb();
-  await readPointsPage(db, { aggregate: aggregateCommand() }, scope, { limit: 20 });
+test('积分榜排序：points 降序、userId 升序，均使用数字方向且无裸 $ 操作符', async () => {
+  const { db, command, calls } = recordingDb();
+  await readPointsPage(db, command, scope, { limit: 20 });
 
   const sortCall = calls.find(call => call[0] === 'sort');
   assert.deepEqual(sortCall[1], { points: -1, userId: 1 });
   assert.ok(!calls.some(call => call[0] === 'group'), '首屏不应再跑条件聚合');
+  assertNoRawMongoOperators(calls);
 });
 
-test('运动会获奖人数：只统计正式发布快照', async () => {
-  const { db, calls } = recordingDb();
-  await readMeetAwardeeCounts(db, meetScope);
+test('运动会获奖人数：只统计正式发布快照，显式 limit(1000) 且无裸 $ 操作符', async () => {
+  const { db, command, calls } = recordingDb();
+  await readMeetAwardeeCounts(db, meetScope, command);
 
   const firstMatch = calls.find(call => call[0] === 'match');
   assert.equal(firstMatch[1].status, 'published');
-  assert.deepEqual(firstMatch[1].official, { $ne: false });
+  assert.deepEqual(firstMatch[1].official, { cmd: 'neq', args: [false] });
+  const limitCall = calls.find(call => call[0] === 'limit');
+  assert.deepEqual(limitCall, ['limit', COLLEGE_COUNT_LIMIT]);
+  assert.equal(COLLEGE_COUNT_LIMIT, 1000);
+  assertNoRawMongoOperators(calls);
 });
 
-test('运动会参赛人数：只统计通过审核的报名', async () => {
-  const { db, calls } = recordingDb();
-  await readMeetParticipantCounts(db, meetScope);
+test('运动会参赛人数：只统计通过审核的报名，显式 limit(1000) 且无裸 $ 操作符', async () => {
+  const { db, command, calls } = recordingDb();
+  await readMeetParticipantCounts(db, meetScope, command);
 
   const firstMatch = calls.find(call => call[0] === 'match');
-  assert.equal(firstMatch[1].status, 'approved');
+  assert.equal(firstMatch[1].cmd, 'and');
+  assert.equal(firstMatch[1].args[0].status, 'approved');
+  const limitCall = calls.find(call => call[0] === 'limit');
+  assert.deepEqual(limitCall, ['limit', COLLEGE_COUNT_LIMIT]);
+  assertNoRawMongoOperators(calls);
+});
+
+test('运动会正式成绩计数：使用 command.neq 且无裸 $ 操作符', async () => {
+  const { db, command, calls } = recordingDb();
+  await readMeetOfficialCount(db, meetScope, command);
+  assert.ok(calls.some(call => call[0] === 'count'));
+  assertNoRawMongoOperators(calls);
 });
 
 test('内存获奖人数与云端同口径：草稿与非正式快照不计入', () => {
@@ -131,13 +223,14 @@ test('内存获奖人数与云端同口径：草稿与非正式快照不计入',
 /** 按调用次序返回预设页，用来走到「游标边界校验」这条只在真实翻页时触发的分支。 */
 function queuedDb(responses) {
   let index = 0;
+  const calls = [];
   const chain = new Proxy({}, {
     get(_target, method) {
       if (method === 'end') return async () => ({ list: responses[index++] || [] });
-      return () => chain;
+      return (...args) => { calls.push([method, ...args]); return chain; };
     },
   });
-  return { db: { collection: () => ({ aggregate: () => chain }) } };
+  return { calls, db: { collection: () => ({ aggregate: () => chain }) } };
 }
 
 function boundaryCursor(sig, key, row) {
@@ -146,37 +239,51 @@ function boundaryCursor(sig, key, row) {
   return encodeURIComponent(JSON.stringify({ v: 1, q: sig, k: key, b }));
 }
 
-test('等级榜带游标翻页：边界键校验不引用未定义变量', async () => {
+test('等级榜带游标翻页：边界键校验不引用未定义变量且无裸 $ 操作符', async () => {
   const boundary = {
     userId: 'u1', nickName: '张三', realName: '张三',
     elo: 1800, wins: 1, losses: 1, sortLast: '2026-01-01T00:00:00.000Z',
   };
   const cursor = boundaryCursor(
     JSON.stringify([scope.schoolId, scope.association, 'singles', '', '']),
-    [1800, 0.5, 1, '2026-01-01T00:00:00.000Z', 'u1'], boundary,
+    [1800, 5e11, 1, '2026-01-01T00:00:00.000Z', 'u1'], boundary,
   );
-  const { db } = queuedDb([[boundary], [], []]);
-  const result = await readRatingPage(db, { aggregate: aggregateCommand() }, scope,
+  const { db, calls } = queuedDb([[boundary], [boundary], []]);
+  const result = await readRatingPage(db, strictCommand(), scope,
     { pool: 'singles', cursor, limit: 20 });
   assert.ok(!result.invalidCursor && !result.resetRequired, JSON.stringify(result));
+  assert.equal(result.rows.length, 1);
+  // 无关键词仅带游标翻页走 2 路聚合，不再展开 51 路条件 group。
+  const groupCall = calls.find(call => call[0] === 'group');
+  assert.ok(groupCall, '续页需要 2 路条件聚合给出起始名次与总数');
+  assert.deepEqual(Object.keys(groupCall[1]).sort(), ['_id', 'before', 'total']);
+  assertNoRawMongoOperators(calls);
 });
 
-test('积分榜带游标翻页：边界键校验不引用未定义变量', async () => {
+test('积分榜带游标翻页：边界键校验、2 路续页计数与空页短路均无裸 $ 操作符', async () => {
   const boundary = { userId: 'u1', points: 100, nickName: '张三', realName: '张三' };
   const cursor = boundaryCursor(
     JSON.stringify([scope.schoolId, scope.association, '', 0, -1, '']),
     [100, 'u1'], boundary,
   );
-  const { db } = queuedDb([[boundary], [], []]);
-  const result = await readPointsPage(db, { aggregate: aggregateCommand() }, scope,
+  const { db, calls } = queuedDb([[boundary], [boundary], [{ total: 10, before: 5 }]]);
+  const result = await readPointsPage(db, strictCommand(), scope,
     { cursor, limit: 20 });
   assert.ok(!result.invalidCursor && !result.resetRequired, JSON.stringify(result));
+  assert.equal(result.rows[0].rank, 6);
+  const groupCall = calls.find(call => call[0] === 'group');
+  assert.deepEqual(Object.keys(groupCall[1]).sort(), ['_id', 'before', 'total']);
+  assertNoRawMongoOperators(calls);
+
+  const empty = recordingDb();
+  const emptyRes = await readRatingPage(empty.db, empty.command, scope, { pool: 'singles', keyword: '不存在' });
+  assert.deepEqual(emptyRes, { rows: [], total: 0, hasMore: false, nextCursor: '' });
+  assert.equal(empty.calls.some(call => call[0] === 'group'), false, '空页短路不跑二次聚合');
 });
 
 test('云端仓储 forScope 与 forMeet 的七个新适配器方法均传入合法数据库句柄并可执行', async () => {
   const { createRepo } = require('../cloudfunctions/data/src/adapters/cloud-repo.js');
-  const { calls, db } = recordingDb();
-  db.command = { aggregate: aggregateCommand(), in: v => v, gt: v => v, gte: v => v, and: v => v, exists: v => v };
+  const { db, command, calls } = recordingDb();
   const repo = createRepo(db);
   const scoped = repo.forScope(scope);
   const meetScoped = repo.forMeet(meetScope);
@@ -189,13 +296,14 @@ test('云端仓储 forScope 与 forMeet 的七个新适配器方法均传入合�
   await meetScoped.sportsMeetPublications.awardeeCountsByCollege();
   await meetScoped.sportsMeetPublications.countOfficial();
   assert.ok(calls.length > 0);
+  assertNoRawMongoOperators(calls);
+  assert.equal(command.aggregate.size('$x').args[0], '$x');
 });
 
-test('等级榜表达式：directory 字段带 $ 前缀，空 viewerId 不绕过脱敏，sortLast 回退空串', async () => {
-  const { readRatingByUser } = require('../cloudfunctions/data/src/adapters/rank-page.js');
-  const { db, calls } = recordingDb();
-  await readRatingPage(db, { aggregate: aggregateCommand() }, scope,
-    { pool: 'singles', viewerId: '', limit: 10 });
+test('等级榜表达式：仅关键词时投影脱敏检索串，schoolMembers 走 scoped pipeline，sortWinRate 整数化', async () => {
+  const { db, command, calls } = recordingDb();
+  await readRatingPage(db, command, scope,
+    { pool: 'singles', viewerId: '', keyword: '张', limit: 10 });
   const projectCall = calls.find(call => call[0] === 'project' && call[1] && call[1].searchNick);
   assert.ok(projectCall);
   const serialized = JSON.stringify(projectCall[1]);
@@ -203,54 +311,87 @@ test('等级榜表达式：directory 字段带 $ 前缀，空 viewerId 不绕过
   assert.match(serialized, /"\$account\.directoryNickName"/);
   assert.doesNotMatch(serialized, /"account\.directoryVersion"/);
   assert.match(JSON.stringify(projectCall[1].sortLast), /9999-12-31T23:59:59\.999Z/);
+  assert.match(JSON.stringify(projectCall[1].sortWinRate), /"op":"trunc"/);
   assert.doesNotMatch(JSON.stringify(projectCall[1].searchReal), /"op":"or","args":\[\{"op":"literal","args":\[false\]\},""\]/);
   assert.match(JSON.stringify(projectCall[1].searchReal), /"op":"literal","args":\[false\]/);
+  assert.doesNotMatch(JSON.stringify(projectCall[1].searchNick), /"op":"not"/);
+  const memberLookup = calls.find(call => call[0] === 'lookup' && call[1] && call[1].from === 'school_members');
+  assert.ok(memberLookup && Array.isArray(memberLookup[1].pipeline), 'schoolMembers 联表应走带学校与状态过滤的 pipeline');
+  assertNoRawMongoOperators(calls);
+
+  const noKeyword = recordingDb();
+  await readRatingPage(noKeyword.db, noKeyword.command, scope, { pool: 'singles', limit: 10 });
+  const noKwProject = noKeyword.calls.find(call => call[0] === 'project' && call[1] && call[1].sortWinRate);
+  assert.equal('searchNick' in noKwProject[1], false, '无关键词时不计算脱敏搜索字段');
 
   const single = recordingDb();
-  await readRatingByUser(single.db, { aggregate: aggregateCommand() }, scope, { pool: 'singles', userId: 'u1' });
+  await readRatingByUser(single.db, single.command, scope, { pool: 'singles', userId: 'u1' });
   const firstMatch = single.calls.find(call => call[0] === 'match');
   assert.equal(firstMatch[1].userId, 'u1', '单人名次查询应在首阶段 match 限定 userId');
+  assertNoRawMongoOperators(single.calls);
 });
 
-test('积分榜表达式：缺省 association 回落 scope，赛事用 startTime，训练带范围守卫，空 anchor 用 $nin', async () => {
-  const { readPointsPosition } = require('../cloudfunctions/data/src/adapters/rank-page.js');
-  const { db, calls } = recordingDb();
-  await readPointsPage(db, { aggregate: aggregateCommand() }, scope, {
+test('积分榜表达式：物化检查限定在册、未物化用 dateFromString 与 $unwind 前过滤、兼容字符串名次并排除小数名次', async () => {
+  const { db, command, calls } = recordingDb();
+  await readPointsPage(db, command, scope, {
     season: { version: 2, pointsSettledVersion: 2, pointsSchemaVersion: 3, resetTime: '' },
     limit: 10,
   });
   const serialized = JSON.stringify(calls);
   assert.doesNotMatch(serialized, /undefined/, '缺省 options.association 不得拼出 undefined');
-  const freshnessMatch = calls.find(call => call[0] === 'match' && call[1] && call[1].$or);
-  assert.deepEqual(freshnessMatch[1].$or[1]['seasonPointsByAssociation.pkb'], { $gt: 0 });
-  assert.deepEqual(freshnessMatch[1].$or[1]['pointsAnchorByAssociation.pkb'], { $exists: true, $nin: ['', null] });
+  const freshnessMatch = calls.find(call => call[0] === 'match' && call[1] && call[1].cmd === 'and');
+  assert.ok(freshnessMatch, '物化检查应使用 command.and + command.or');
+  assert.deepEqual(freshnessMatch[1].args[0], { schoolId: 'muc', status: 'active' });
+  assertNoRawMongoOperators(calls);
 
   const unmaterialized = recordingDb();
-  await readPointsPage(unmaterialized.db, { aggregate: aggregateCommand() }, scope, {
+  await readPointsPage(unmaterialized.db, unmaterialized.command, scope, {
     season: { version: 2, pointsSettledVersion: 1, resetTime: '2026-01-01T00:00:00.000Z' },
+    keyword: '张',
     limit: 10,
   });
   const unmatText = JSON.stringify(unmaterialized.calls);
   assert.match(unmatText, /"\$startTime"/);
   assert.doesNotMatch(unmatText, /"\$startAt"/);
-  assert.match(unmatText, /"training\.schoolId":"muc"/);
-  assert.match(unmatText, /"training\.association":"pkb"/);
+  assert.match(unmatText, /"dateFromString"/);
+  assert.match(unmatText, /9999-12-31T23:59:59\.999Z/);
+  assert.match(unmatText, /\[5,6,7,8,"5","6","7","8"\]/);
+  const eventsLookup = unmaterialized.calls.find(call => call[0] === 'lookup' && call[1] && call[1].from === 'events');
+  const firstEventUnwindIdx = eventsLookup[1].pipeline.findIndex(st => st[0] === 'unwind');
+  const firstEventFilterIdx = eventsLookup[1].pipeline.findIndex(st => st[0] === 'match' && st[1] && st[1].cmd === 'expr');
+  assert.ok(firstEventFilterIdx > 0 && firstEventFilterIdx < firstEventUnwindIdx, 'events 应在 $unwind 前先按 resetTime 与参与人过滤');
+  // 特别钉住 $.size('$trainingFacts') 必须传字符串路径而非 ['$trainingFacts']
+  const addPoints = unmaterialized.calls.find(call => call[0] === 'addFields' && call[1] && call[1].points);
+  assert.deepEqual(addPoints[1].points.args[1], { op: 'size', args: ['$trainingFacts'] });
+  assertNoRawMongoOperators(unmaterialized.calls);
 
   const single = recordingDb();
-  await readPointsPosition(single.db, { aggregate: aggregateCommand() }, scope, {
+  await readPointsPosition(single.db, single.command, scope, {
     season: { version: 0 }, userId: 'u1',
   });
   const firstMatch = single.calls.find(call => call[0] === 'match' && call[1] && call[1].status === 'active');
   assert.equal(firstMatch[1].userId, 'u1');
+  assertNoRawMongoOperators(single.calls);
 });
 
 test('运动会参赛与获奖聚合排除 null 与空学院编号', async () => {
   const participant = recordingDb();
-  await readMeetParticipantCounts(participant.db, meetScope);
-  assert.deepEqual(participant.calls[0][1].collegeId, { $exists: true, $nin: ['', null] });
+  await readMeetParticipantCounts(participant.db, meetScope, participant.command);
+  assert.equal(participant.calls[0][1].cmd, 'and');
+  assert.deepEqual(participant.calls[0][1].args[1], { collegeId: { cmd: 'exists', args: [true] } });
+  assert.deepEqual(participant.calls[0][1].args[2], { collegeId: { cmd: 'nin', args: ['', null] } });
 
   const awardee = recordingDb();
-  await readMeetAwardeeCounts(awardee.db, meetScope);
-  const collegeMatch = awardee.calls.find(call => call[0] === 'match' && call[1] && call[1]['rows.collegeId']);
-  assert.deepEqual(collegeMatch[1]['rows.collegeId'], { $exists: true, $nin: ['', null] });
+  await readMeetAwardeeCounts(awardee.db, meetScope, awardee.command);
+  const collegeMatch = awardee.calls.find(call => call[0] === 'match' && call[1] && call[1].cmd === 'and'
+    && call[1].args.some(part => part['rows.collegeId']));
+  assert.ok(collegeMatch, '获奖聚合应使用 command.and 排除空学院编号');
+  assert.deepEqual(collegeMatch[1].args[0], { 'rows.collegeId': { cmd: 'exists', args: [true] } });
+  assert.deepEqual(collegeMatch[1].args[1], { 'rows.collegeId': { cmd: 'nin', args: ['', null] } });
+  const rankMatch = awardee.calls.find(call => call[0] === 'match' && call[1] && call[1]['rows.rank']);
+  assert.deepEqual(rankMatch && rankMatch[1]['rows.rank'], {
+    cmd: 'in',
+    args: [1, 2, 3, 4, 5, 6, 7, 8, '1', '2', '3', '4', '5', '6', '7', '8'],
+  });
+  assertNoRawMongoOperators(awardee.calls);
 });

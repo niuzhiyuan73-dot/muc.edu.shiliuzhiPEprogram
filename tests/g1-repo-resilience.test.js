@@ -67,9 +67,11 @@ describe('1. patch-utils 字段级局部更新与安全校验', () => {
 });
 
 describe('2. tx-retry 事务冲突分类与有界抖动退避重试', () => {
-  test('准确识别瞬态事务冲突码与文案，排除业务/预算/写后读/缺失集合错误', () => {
+  test('准确识别瞬态事务冲突码与文案，排除泛化 -502001 及业务/预算/写后读/缺失集合错误', () => {
     assert.equal(isRetryableTxConflict({ errCode: 112 }), true);
-    assert.equal(isRetryableTxConflict({ errCode: -502001 }), true);
+    assert.equal(isRetryableTxConflict({ errCode: -502001, errMsg: 'Write conflict' }), true);
+    assert.equal(isRetryableTxConflict({ errCode: -502001, errMsg: 'invalid parameter' }), false);
+    assert.equal(isRetryableTxConflict({ errCode: -502001 }), false);
     assert.equal(isRetryableTxConflict({ code: 'WRITE_CONFLICT' }), true);
     assert.equal(isRetryableTxConflict(new Error('Transaction aborted due to lock timeout')), true);
 
@@ -221,6 +223,70 @@ describe('3. 统一内存仓储与云端适配器局部 update / 冲突重试', 
     }, { baseDelayMs: 0 });
     assert.equal(txRuns, 2);
     assert.equal(docs.get('e1').count, 1);
+  });
+
+  test('cloud-repo update 顶层嵌套纯对象自动包裹 cmd.set，点路径保留合并，reads 不残留 rejected Promise', async () => {
+    const wireUpdates = [];
+    let failGet = true;
+    const docs = new Map([['e1', { _id: 'e1', schoolId: 'muc', association: 'pkb', meta: { a: 1, b: 2 } }]]);
+    const CMD = Symbol('cmd');
+    const command = {
+      set: (value) => ({ [CMD]: 'set', value }),
+    };
+    const db = {
+      command,
+      collection: () => ({
+        doc: (id) => ({
+          get: async () => ({ data: docs.get(id) || null }),
+          set: async ({ data }) => { docs.set(id, { ...data, _id: id }); },
+          update: async ({ data }) => { wireUpdates.push(data); },
+        }),
+      }),
+      runTransaction: async (fn) => fn({
+        collection: () => ({
+          doc: (id) => ({
+            get: async () => {
+              if (id === 'flaky' && failGet) {
+                failGet = false;
+                throw Object.assign(new Error('transient timeout'), { errCode: -1 });
+              }
+              return { data: docs.get(id) || null };
+            },
+            set: async ({ data }) => { docs.set(id, { ...data, _id: id }); },
+            update: async ({ data }) => {
+              wireUpdates.push(data);
+              const cur = docs.get(id);
+              const next = { ...cur };
+              for (const [k, v] of Object.entries(data)) {
+                if (v && v[CMD] === 'set') next[k] = v.value;
+                else Object.assign(next, applyPatch(next, { [k]: v }));
+              }
+              docs.set(id, next);
+            },
+          }),
+        }),
+      }),
+    };
+    const repo = createRepo(db);
+    await repo.events.update('e1', { meta: { a: 9 }, 'extra.k': 1, 'nested.obj': { x: 1 }, emptyObj: {} });
+    assert.equal(wireUpdates[0].meta[CMD], 'set');
+    assert.deepEqual(wireUpdates[0].meta.value, { a: 9 });
+    assert.equal(wireUpdates[0]['nested.obj'][CMD], 'set');
+    assert.deepEqual(wireUpdates[0]['nested.obj'].value, { x: 1 });
+    assert.equal(wireUpdates[0].emptyObj[CMD], 'set');
+    assert.deepEqual(wireUpdates[0].emptyObj.value, {});
+    assert.equal(wireUpdates[0]['extra.k'], 1);
+
+    const txAfter = await repo.forScope(SCOPE).transaction(async (tx) => {
+      await assert.rejects(tx.events.getById('flaky'), /transient timeout/);
+      // 上一次读失败已从 reads 清理，重试同一主键可以重新发起物理读。
+      const recovered = await tx.events.getById('flaky');
+      assert.equal(recovered, null);
+      await tx.events.update('e1', { meta: { onlyNew: true } });
+      return tx.events.getById('e1');
+    });
+    assert.equal(wireUpdates[1].meta[CMD], 'set');
+    assert.deepEqual(txAfter.meta, { onlyNew: true });
   });
 });
 

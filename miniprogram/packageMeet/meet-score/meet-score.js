@@ -170,6 +170,7 @@ Page(withScoreDraftExperience({
       this.update({
         events: schedule.items.map((row) => this.decorateEvent(row)),
         canManage: Boolean(schedule.canManage),
+        canPublish: Boolean(schedule.canPublish),
       });
       return schedule.items;
     } catch (err) {
@@ -193,8 +194,13 @@ Page(withScoreDraftExperience({
       let result = await this.client().getMeetSessionScores({ sessionKey, judgeId });
       const judges = (result.session && result.session.judges) || [];
       if (this.data.canPublish && !judgeId && judges.length) {
-        judgeId = judges[0].judgeId;
-        result = await this.client().getMeetSessionScores({ sessionKey, judgeId });
+        const selfId = result.session && result.session.selfJudgeId;
+        if (selfId && judges.some(row => row.judgeId === selfId)) {
+          judgeId = selfId;
+        } else {
+          judgeId = judges[0].judgeId;
+          result = await this.client().getMeetSessionScores({ sessionKey, judgeId });
+        }
       }
       this.update({
         busy: false,
@@ -447,7 +453,10 @@ Page(withScoreDraftExperience({
         eventKey: this.data.activeEventKey,
       });
       await this.refreshEvents();
-      this.update({ busy: false, bracket: this.decorateBracket(bracket), notice: changed.expanded ? '同分出线已扩充签表，请到赛程页安排新增场次的时间、场地和裁判' : '胜负已记录' });
+      const expandNotice = this.data.canManage
+        ? '同分出线已扩充签表，请到赛程页安排新增场次的时间、场地和裁判'
+        : '同分出线已扩充签表，请联系校级管理员在赛程页安排新增场次的时间、场地和裁判';
+      this.update({ busy: false, bracket: this.decorateBracket(bracket), notice: changed.expanded ? expandNotice : '胜负已记录' });
     } catch (err) {
       this.update({ busy: false, error: (err && err.message) || '判定失败' });
     }

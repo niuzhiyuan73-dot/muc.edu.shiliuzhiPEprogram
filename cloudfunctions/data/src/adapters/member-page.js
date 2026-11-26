@@ -2,35 +2,45 @@ const { COLLECTIONS } = require('../repository.js');
 const { normalizeKeyword, decodeCursor, encodeCursor, sortKey } = require('../../lib/server/services/association-member.js');
 const { directorySortText } = require('../../lib/server/services/account-directory.js');
 
+function safeString($, expr) {
+  return $.cond({
+    if: $.and([$.gte([expr, '']), $.lt([expr, $.literal({})])]),
+    then: expr,
+    else: '',
+  });
+}
+
+function memberBase(db, scope, query = {}) {
+  return db.collection(COLLECTIONS.schoolMembers).aggregate()
+    .match({ schoolId: scope.schoolId, status: 'active',
+      ...(typeof query.collegeId === 'string' && query.collegeId ? { collegeId: query.collegeId } : {}) })
+    .lookup({ from: COLLECTIONS.users, localField: 'userId', foreignField: '_id', as: 'account' })
+    .unwind('$account')
+    .match({ 'account.platformStatus': 'active', 'account.primarySchoolId': scope.schoolId });
+}
+
+function memberReadyExpr($) {
+  return $.and([$.eq(['$account.directoryVersion', 1]), ...[
+    'directoryNickName', 'directoryRealName', 'directoryNickSort', 'directoryRealSort',
+  ].map(field => $.neq([$.ifNull([`$account.${field}`, null]), null]))]);
+}
+
 /**
- * 「本校在册会员 + 账号」的聚合查询骨架，分页与计数共用。
- *
- * 【为什么抽出来】会员总数（首页概况、身份页名录）与分页列表必须是同一套过滤：
- * 学籍 active × 账号 active × 账号归属本校 × 可选学院 × 可选关键词。先前总数走
- * `countByStatus`（只看学籍状态），与列表行数对不上——首页显示 1200 人，名录却
- * 只翻得到 1150 条（2026-10-29 第十一轮审计 P2-9）。
+ * 「本校在册会员 + 账号」的聚合分页查询骨架。
+ * 学籍 active × 账号 active × 账号归属本校 × 可选学院 × 可选关键词。
  */
 function memberQuery(db, command, scope, query = {}) {
   const $ = command.aggregate;
   const keyword = normalizeKeyword(query.keyword);
   const cursor = decodeCursor(query.cursor);
   const after = cursor && [cursor[0], directorySortText(cursor[1]), directorySortText(cursor[2]), cursor[3]];
-  const base = () => db.collection(COLLECTIONS.schoolMembers).aggregate()
-    .match({ schoolId: scope.schoolId, status: 'active',
-      ...(typeof query.collegeId === 'string' && query.collegeId ? { collegeId: query.collegeId } : {}) })
-    .lookup({ from: COLLECTIONS.users, localField: 'userId', foreignField: '_id', as: 'account' })
-    .unwind('$account')
-    .match({ 'account.platformStatus': 'active', 'account.primarySchoolId': scope.schoolId });
-  // Bring an invalid legacy row to the front of the SAME query; no second full-school join.
-  const ready = $.and([$.eq(['$account.directoryVersion', 1]), ...[
-    'directoryNickName', 'directoryRealName', 'directoryNickSort', 'directoryRealSort',
-  ].map(field => $.neq([$.ifNull([`$account.${field}`, null]), null]))]);
-  let page = base().project({ _id: 0, userId: 1, collegeId: $.ifNull(['$collegeId', '']),
+  const ready = memberReadyExpr($);
+  let page = memberBase(db, scope, query).project({ _id: 0, userId: 1, collegeId: $.ifNull(['$collegeId', '']),
     nickName: $.ifNull(['$account.nickName', '']), realName: $.ifNull(['$account.realName', '']),
     avatarUrl: $.ifNull(['$account.avatarUrl', '']),
     invalid: $.cond({ if: ready, then: 0, else: 1 }),
-    searchNick: $.ifNull(['$account.directoryNickName', '']), searchReal: $.ifNull(['$account.directoryRealName', '']),
-    sortNick: $.ifNull(['$account.directoryNickSort', '']), sortReal: $.ifNull(['$account.directoryRealSort', '']) })
+    searchNick: safeString($, '$account.directoryNickName'), searchReal: safeString($, '$account.directoryRealName'),
+    sortNick: safeString($, '$account.directoryNickSort'), sortReal: safeString($, '$account.directoryRealSort') })
     // 目录字段未回填的账号不参与排序与检索：它们没有 sortNick/sortReal，
     // 放进来会永远排在最前，且任意关键词都能命中。这里与计数共用同一段过滤，
     // 首页「会员数」才等于名录真正能翻到的行数；回填由账号目录迁移脚本负责。
@@ -38,13 +48,13 @@ function memberQuery(db, command, scope, query = {}) {
   if (keyword) {
     page = page.addFields({ nickIndex: $.indexOfCP(['$searchNick', $.literal(keyword)]),
       realIndex: $.indexOfCP(['$searchReal', $.literal(keyword)]) })
-      .match({ $or: [{ nickIndex: { $gte: 0 } }, { realIndex: { $gte: 0 } }] })
+      .match(command.or([{ nickIndex: command.gte(0) }, { realIndex: command.gte(0) }]))
       .addFields({ prefixRank: $.cond({ if: $.or([$.eq(['$nickIndex', 0]), $.eq(['$realIndex', 0])]), then: 0, else: 1 }) });
   } else page = page.addFields({ prefixRank: $.literal(0) });
   const fields = ['prefixRank', 'sortNick', 'sortReal', 'userId'];
-  if (after) page = page.match({ $or: fields.map((field, index) => Object.fromEntries([
-    ...fields.slice(0, index).map((earlier, i) => [earlier, after[i]]), [field, { $gt: after[index] }],
-  ])) });
+  if (after) page = page.match(command.or(fields.map((field, index) => Object.fromEntries([
+    ...fields.slice(0, index).map((earlier, i) => [earlier, after[i]]), [field, command.gt(after[index])],
+  ]))));
   return { page, keyword };
 }
 
@@ -64,14 +74,29 @@ async function readMemberPage(db, command, scope, query = {}) {
 }
 
 /**
- * 同一套过滤条件下的**总数**（聚合计数，不把文档读出来）。
+ * 同一套过滤条件下的**总数**（聚合计数，精简投影且不把文档读出来）。
  *
- * 与 `readMemberPage` 逐字同一段 match —— 这是「首页会员数 = 名录可翻到的行数」
- * 的前提。游标在计数里一律忽略：它只决定从哪一行开始翻。
+ * 与 `readMemberPage` 使用同一段联表与目录准入过滤，但不投影昵称/头像/十六进制排序键。
  */
 async function readMemberCount(db, command, scope, query = {}) {
-  const { page } = memberQuery(db, command, scope, { ...query, cursor: '' });
-  const rows = rowsOf(await page.count('total').end());
+  const $ = command.aggregate;
+  const keyword = normalizeKeyword(query.keyword);
+  const ready = memberReadyExpr($);
+  let counted = memberBase(db, scope, query).project({
+    _id: 0,
+    invalid: $.cond({ if: ready, then: 0, else: 1 }),
+    ...(keyword ? {
+      searchNick: safeString($, '$account.directoryNickName'),
+      searchReal: safeString($, '$account.directoryRealName'),
+    } : {}),
+  }).match({ invalid: 0 });
+  if (keyword) {
+    counted = counted.addFields({
+      nickIndex: $.indexOfCP(['$searchNick', $.literal(keyword)]),
+      realIndex: $.indexOfCP(['$searchReal', $.literal(keyword)]),
+    }).match(command.or([{ nickIndex: command.gte(0) }, { realIndex: command.gte(0) }]));
+  }
+  const rows = rowsOf(await counted.count('total').end());
   return Number(rows.length ? rows[0].total : 0) || 0;
 }
 

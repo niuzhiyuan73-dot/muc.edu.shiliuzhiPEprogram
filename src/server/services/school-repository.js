@@ -146,7 +146,7 @@ function buildScoped(repo, io, inTx, options) {
       result[key].listByIds = async (ids) => {
         if (inTx) throw new Error(`事务内不允许条件读取（${key}），请改用 getById`);
         if (key === 'liveScores' && repo[key] && typeof repo[key].listByIds === 'function') {
-          const rows = await repo[key].listByIds(ids);
+          const rows = await repo[key].listByIds(ids, scopeFields);
           return (rows || []).filter((doc) => owns(doc));
         }
         return io.byIds(key, ids, scopeFields);

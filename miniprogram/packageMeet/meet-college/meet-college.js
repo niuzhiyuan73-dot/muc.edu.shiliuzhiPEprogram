@@ -21,9 +21,10 @@
 const meet = require('../services/meet.js');
 const { updateMeetPage } = require('../utils/meet-ui.js');
 const session = require('../../services/school-session.js');
+const { MEET_ENTRY_MAX_MEMBERS } = require('../../shared/utils/meet-scope.js');
 
-/** 人数不限时选人面板的硬上限，纯前端保护，避免一次勾几百人 */
-const OPEN_MEMBER_CAP = 60;
+/** 人数不限时选人面板的硬上限，与服务端单条名单预算上限共用一处 */
+const OPEN_MEMBER_CAP = MEET_ENTRY_MAX_MEMBERS;
 
 Page({
   data: {
@@ -36,6 +37,8 @@ Page({
     collegeId: '',
     collegeName: '',
     byAdmin: false,
+    canManage: false,
+    canProxy: false,
     rows: [],
     // 管理员：学院选择
     colleges: [],
@@ -96,14 +99,18 @@ Page({
   async reload() {
     this.update({ loading: true, error: '' });
     try {
-      const [board, entries, meet, leads] = await Promise.all([
+      const [board, entries, meetDetail] = await Promise.all([
         this.client().listMeetCollegeEvents(this.scopePayload()),
         this.client().listMeetEntries(this.scopePayload()),
         // 报名窗口状态：截止之后页面不能再写「可报名」，点了才被拒
         this.client().getSportsMeet({ meetId: this.data.meetId }),
-        // 部长名单只有管理员能取；非管理员这里会失败，按空处理
-        this.client().listMeetCollegeLeads({}).catch(() => ({ items: [] })),
       ]);
+      const canManage = Boolean(meetDetail && meetDetail.permissions && meetDetail.permissions.canManage);
+      const canProxy = Boolean(board.canProxy || board.byAdmin || canManage);
+      // 部长名单只有校级管理员能取；非管理员（含总裁判）不再发无权请求
+      const leads = canManage
+        ? await this.client().listMeetCollegeLeads({}).catch(() => ({ items: [] }))
+        : { items: [] };
       const boardCollegeId = board.collegeId;
       const leadRows = leads.items || [];
       this.update({
@@ -112,24 +119,33 @@ Page({
         collegeId: boardCollegeId,
         collegeName: this.nameOfCollege(boardCollegeId) || this.data.collegeName,
         byAdmin: Boolean(board.byAdmin),
+        canManage,
+        canProxy,
         rows: board.items,
         entries: entries.items,
-        registrationClosed: Boolean(meet.meet && meet.meet.registration && !meet.meet.registration.open
-          && meet.meet.status !== 'draft'),
+        registrationClosed: Boolean(meetDetail.meet && meetDetail.meet.registration && !meetDetail.meet.registration.open
+          && meetDetail.meet.status !== 'draft'),
         leads: leadRows,
         currentLead: leadRows.find((row) => row.collegeId === boardCollegeId) || null,
       });
     } catch (err) {
-      // 校管理员尚未指定学院时，服务端会要求先选学院；此时给出学院列表
+      // 仅在尚未选院且服务端明确要求指定学院时，才弹出学院选择页；
+      // 运动会已删除/未发布/网络错误等直接提示错误，不陷入选院死循环。
       const message = (err && err.message) || '加载失败';
-      const colleges = await this.loadColleges();
-      this.update({
-        loading: false,
-        colleges,
-        filteredColleges: this.filterColleges(colleges, this.data.collegeKeyword),
-        needCollege: colleges.length > 0,
-        error: colleges.length > 0 ? '' : message,
-      });
+      if (!this.data.collegeId && /请指定/.test(message)) {
+        const colleges = await this.loadColleges();
+        if (colleges.length > 0) {
+          this.update({
+            loading: false,
+            colleges,
+            filteredColleges: this.filterColleges(colleges, this.data.collegeKeyword),
+            needCollege: true,
+            error: '',
+          });
+          return;
+        }
+      }
+      this.update({ loading: false, needCollege: false, rows: [], entries: [], error: message });
     }
   },
 
@@ -303,7 +319,7 @@ Page({
    * 不用 wx.showActionSheet：它最多 6 项，本校成员一多就选不到人。
    */
   async onAppointLead() {
-    if (this.data.busy || !this.data.byAdmin) return undefined;
+    if (this.data.busy || !this.data.canManage) return undefined;
     if (!this.data.collegeId) {
       this.update({ error: '请先选择学院' });
       return undefined;
@@ -367,7 +383,7 @@ Page({
   },
 
   async onRevokeLead() {
-    if (this.data.busy || !this.data.currentLead) return undefined;
+    if (this.data.busy || !this.data.canManage || !this.data.currentLead) return undefined;
     this.update({ busy: true, error: '', notice: '' });
     try {
       await this.client().revokeMeetCollegeLead({ collegeId: this.data.currentLead.collegeId });

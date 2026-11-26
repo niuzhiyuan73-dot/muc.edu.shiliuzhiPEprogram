@@ -159,6 +159,9 @@ async function saveMeetSession(payload = {}, ctx) {
     const eventKey = String(payload.eventKey || '').trim();
     const event = await tx.sportsMeetEvents.getById(eventKey);
     if (!event || event.status === 'deleted' || event.meetId !== fresh.meetId) return refused('项目组别不存在或不属于本届运动会');
+    if (event.rounds === 'heat_final' && round === 'final' && index > 1) {
+      return refused('预赛+决赛项目只允许设置一个决赛场次（第 1 场）');
+    }
 
     const key = meetSessionKey(fresh.meetId, eventKey, round, index);
     const current = await tx.sportsMeetSessions.getById(key);
@@ -222,10 +225,10 @@ async function saveMeetSession(payload = {}, ctx) {
 async function publishMeetSchedule(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
 
-  const [events, sessions, snapshotMeet] = await Promise.all([
+  const snapshotMeet = await ctx.repo.sportsMeets.getById(ctx.meetId);
+  const [events, sessions] = await Promise.all([
     listAliveEvents(ctx.repo.forMeet(scopeOf(ctx)).sportsMeetEvents),
     listSessions(ctx.repo, ctx),
-    ctx.repo.sportsMeets.getById(ctx.meetId),
   ]);
   if (events.length === 0) return refused('本届还没有项目，无法发布赛程');
 
@@ -376,8 +379,8 @@ async function assignMeetJudges(payload = {}, ctx) {
   let targets = [];
   if (Array.isArray(payload.sessionKeys) && payload.sessionKeys.length > 0) {
     const wanted = new Set(payload.sessionKeys.map((key) => String(key).trim()).filter(Boolean));
-    targets = sessions.filter((doc) => wanted.has(doc._id));
-    if (targets.length === 0) return refused('勾选的场次不存在');
+    targets = sessions.filter((doc) => wanted.has(doc._id) && eventKeys.has(doc.eventKey));
+    if (targets.length === 0) return refused('勾选的场次不存在或对应项目已取消');
   } else if (payload.eventKey) {
     const eventKey = String(payload.eventKey).trim();
     if (!eventKeys.has(eventKey)) return refused('项目组别不存在');
@@ -596,6 +599,7 @@ async function listMeetEventSessions(payload = {}, ctx) {
 /** 移除裁判：保留记录（status=revoked），B7 会据此判断「已提交分数的裁判不可撤换」 */
 async function removeMeetJudge(payload = {}, ctx) {
   if (!ctx.meetId) return refused('请指定运动会');
+  if (!canManageMeet(ctx)) return refused('只有校级管理员及以上可以撤销指派');
 
   // 先查「这个裁判在本场次交没交成绩」：没交就不许撤（见下方 N4 说明）
   const submittedJudge = String(payload.judgeId || '').trim();
@@ -623,6 +627,8 @@ async function removeMeetJudge(payload = {}, ctx) {
     const session = await tx.sportsMeetSessions.getById(sessionKey);
     const current = await tx.sportsMeetJudgeAssignments.getById(key);
     if (!isCurrentJudgeAssignment(session, current) || current.status !== 'active') return refused('该裁判没有在任指派');
+    const event = await tx.sportsMeetEvents.getById(session.eventKey);
+    if (!event || event.status === 'deleted') return refused('该项目已取消');
 
     // N4（已裁决）：只允许撤换**已提交成绩**的裁判。
     //
@@ -661,7 +667,9 @@ async function startMeetEvent(payload = {}, ctx) {
     if (!session || session.voidedAt || session.meetId !== fresh.meetId) return refused('场次不存在或不属于本届运动会');
     const event = await tx.sportsMeetEvents.getById(session.eventKey);
     if (!event || event.status === 'deleted') return refused('该项目已取消');
-    if (fresh.meet.status === MEET_STATUS.FINISHED) return refused('运动会已结束，不能重新开赛');
+    if (fresh.meet.status === MEET_STATUS.FINISHED || fresh.meet.status === MEET_STATUS.ARCHIVED) {
+      return refused('运动会已结束，不能重新开赛');
+    }
     if (!session.startAt || !session.venue) return refused('该场次还没配齐时间与场地');
 
     // 判「有没有裁判」只能点读场次文档——事务内不能查指派表。
@@ -669,6 +677,7 @@ async function startMeetEvent(payload = {}, ctx) {
     const judgeIds = Array.isArray(session.judgeIds) ? session.judgeIds : null;
     const judgeCount = judgeIds ? judgeIds.length : Number(session.judgeCount || 0);
     if (!(judgeCount > 0)) return refused('该场次还没有指派裁判，不能开赛');
+    if (fresh.meet.status === MEET_STATUS.DRAFT) return refused('请先发布报名，再开始比赛');
 
     const now = toIso(fresh.now);
     await tx.sportsMeetSessions.set(sessionKey, {

@@ -97,7 +97,9 @@ async function grantMeetCollegeLead(payload = {}, ctx) {
     }
 
     const account = await tx.users.getById(user.value);
-    if (!account || account.platformStatus !== PLATFORM_STATUS.ACTIVE) return refused('该账号不可用');
+    if (!account || account.platformStatus !== PLATFORM_STATUS.ACTIVE || account.primarySchoolId !== fresh.schoolId) {
+      return refused('该账号不可用或不属于本校');
+    }
 
     const key = meetCollegeLeadKey(fresh.schoolId, college.value);
     const current = await tx.sportsMeetCollegeLeads.getById(key);

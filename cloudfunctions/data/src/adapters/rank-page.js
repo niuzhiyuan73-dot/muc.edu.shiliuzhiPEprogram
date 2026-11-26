@@ -4,7 +4,7 @@
  * 有效评级与积分资格都在数据库内联表过滤；应用层只拿到当前页（多取一条）、
  * 总数和名次计数。游标携带完整排序键与边界姓名快照，边界改名或失效时要求重置。
  */
-const { createHash } = require('node:crypto');
+const { createHash } = require('crypto');
 const { COLLECTIONS } = require('../repository.js');
 const { isSettled, seasonVersionOf, anchorOf } = require('../../lib/server/services/season-points.js');
 const {
@@ -13,6 +13,7 @@ const {
 const { ATTENDANCE_STATUS } = require('../../lib/server/services/training-points.js');
 
 const LAST_MATCH_SENTINEL = '9999-12-31T23:59:59.999Z';
+const WIN_RATE_SCALE = 1e12;
 const RATING_FIELDS = [
   { field: 'sortElo', direction: 'desc' },
   { field: 'sortWinRate', direction: 'desc' },
@@ -86,7 +87,8 @@ function ratingKey(row) {
   const wins = num(row.wins);
   const losses = num(row.losses);
   const played = wins + losses;
-  return [num(row.elo), played > 0 ? wins / played : 0, wins, row.sortLast || LAST_MATCH_SENTINEL, String(row.userId || '')];
+  const winRate = played > 0 ? Math.trunc((wins / played) * WIN_RATE_SCALE) : 0;
+  return [num(row.elo), winRate, wins, row.sortLast || LAST_MATCH_SENTINEL, String(row.userId || '')];
 }
 
 function pointsKey(row) {
@@ -104,14 +106,16 @@ function compareQueryKey(key, cursorKey, fields) {
 }
 
 /** 生成字典序游标条件；前序字段严格相等，当前字段按排序方向比较。 */
-function keysetQuery(key, fields, before) {
+function keysetQuery(command, key, fields, before) {
+  const _ = command;
   const conditions = fields.map(({ field, direction }, index) => {
     const condition = {};
     for (let earlier = 0; earlier < index; earlier += 1) condition[fields[earlier].field] = key[earlier];
-    condition[field] = { [before === (direction === 'desc') ? '$gt' : '$lt']: key[index] };
+    const isGt = before === (direction === 'desc');
+    condition[field] = isGt ? _.gt(key[index]) : _.lt(key[index]);
     return condition;
   });
-  return { $or: conditions };
+  return _.or(conditions);
 }
 
 function compileKeysetExpression($, key, fields, before) {
@@ -141,20 +145,50 @@ function nonEmpty($, ...values) {
   }, fallback);
 }
 
+function safeString($, expr) {
+  return $.cond({
+    if: $.and([$.gte([expr, '']), $.lt([expr, $.literal({})])]),
+    then: expr,
+    else: '',
+  });
+}
+
+function afterResetExpr($, expr, resetTime) {
+  const resetDate = $.dateFromString({ dateString: $.literal(resetTime) });
+  const maxDate = $.dateFromString({ dateString: $.literal(LAST_MATCH_SENTINEL) });
+  const directDateOk = $.and([$.gte([expr, resetDate]), $.lte([expr, maxDate])]);
+  const rawStr = safeString($, expr);
+  const parsed = $.cond({
+    if: $.eq([rawStr, '']),
+    then: null,
+    else: $.dateFromString({
+      dateString: rawStr,
+      onError: null,
+      onNull: null,
+    }),
+  });
+  return $.or([
+    directDateOk,
+    $.and([$.neq([parsed, null]), $.gte([parsed, resetDate])]),
+  ]);
+}
+
 function normalizedName($, userPath, rawField, derivedField) {
+  const rawSafe = safeString($, '$' + userPath + '.' + rawField);
+  const derivedSafe = safeString($, '$' + userPath + '.' + derivedField);
   const ready = $.and([
     $.eq(['$' + userPath + '.directoryVersion', 1]),
     $.neq([$.ifNull(['$' + userPath + '.' + derivedField, null]), null]),
   ]);
   return $.cond({
     if: ready,
-    then: $.ifNull(['$' + userPath + '.' + derivedField, '']),
-    else: $.toLower([$.ifNull(['$' + userPath + '.' + rawField, ''])]),
+    then: derivedSafe,
+    else: $.toLower(rawSafe),
   });
 }
 
 function maskRealExpression($, value, full) {
-  const length = $.strLenCP([value]);
+  const length = $.strLenCP(value);
   const unchanged = $.or([
     $.eq([value, '']),
     $.gte([$.indexOfCP([value, '*']), 0]),
@@ -182,8 +216,8 @@ function searchNameExpressions($, options) {
   const full = (options.privacyMaskEnabled === false || options.canSeeAllRealNames === true)
     ? $.literal(true)
     : (options.viewerId ? $.eq(['$userId', $.literal(String(options.viewerId))]) : $.literal(false));
-  const nickLength = $.strLenCP([nick]);
-  const realLength = $.strLenCP([real]);
+  const nickLength = $.strLenCP(nick);
+  const realLength = $.strLenCP(real);
   const sameName = $.or([
     $.eq([nick, real]),
     $.and([
@@ -193,55 +227,70 @@ function searchNameExpressions($, options) {
     ]),
   ]);
   const searchNick = $.cond({
-    if: $.or([full, $.eq([real, '']), $.not([sameName])]),
-    then: nick,
-    else: maskRealExpression($, nick, full),
+    if: $.and([$.neq([real, '']), sameName]),
+    then: maskRealExpression($, nick, full),
+    else: nick,
   });
   const searchReal = maskRealExpression($, real, full);
   return { searchNick, searchReal };
 }
 
-function ratingBase(db, $, scope, options) {
+function ratingBase(db, command, scope, options) {
+  const _ = command;
+  const $ = command.aggregate;
   const match = {
     schoolId: scope.schoolId,
     association: scope.association,
     pool: options.pool,
     memberStatus: 'active',
-    matchCount: { $gt: 0 },
+    matchCount: _.gt(0),
   };
   if (options.gender) match.gender = options.gender;
   if (options.onlyUserId) match.userId = options.onlyUserId;
   const wins = $.ifNull(['$wins', 0]);
   const losses = $.ifNull(['$losses', 0]);
   const played = $.add([wins, losses]);
-  const names = searchNameExpressions($, options);
+  const memberMatch = { schoolId: scope.schoolId, status: 'active' };
+  if (options.onlyUserId) memberMatch.userId = options.onlyUserId;
+  let memberPipe = $.pipeline().match(memberMatch);
+  if (!options.onlyUserId) memberPipe = memberPipe.match(_.expr($.eq(['$userId', '$$uid'])));
+  memberPipe = memberPipe.limit(1).project({ _id: 1 });
+  const names = options.keyword ? searchNameExpressions($, options) : null;
+  const projectSpec = {
+    _id: 0,
+    userId: 1,
+    pool: 1,
+    gender: nonEmpty($, '$gender', '$account.gender', ''),
+    elo: $.ifNull(['$elo', 0]),
+    wins,
+    losses,
+    matchCount: 1,
+    lastMatchTime: 1,
+    nickName: $.ifNull(['$account.nickName', '']),
+    realName: $.ifNull(['$account.realName', '']),
+    avatarUrl: $.ifNull(['$account.avatarUrl', '']),
+    ...(names ? { searchNick: names.searchNick, searchReal: names.searchReal } : {}),
+    sortWinRate: $.cond({
+      if: $.gt([played, 0]),
+      then: $.trunc($.multiply([$.divide([wins, played]), WIN_RATE_SCALE])),
+      else: 0,
+    }),
+    sortWins: wins,
+    sortLast: nonEmpty($, '$lastMatchTime', LAST_MATCH_SENTINEL),
+  };
   return db.collection(COLLECTIONS.memberRatings).aggregate()
     .match(match)
     .lookup({ from: COLLECTIONS.users, localField: 'userId', foreignField: '_id', as: 'account' })
     .unwind('$account')
     .match({ 'account.platformStatus': 'active', 'account.primarySchoolId': scope.schoolId })
-    .lookup({ from: COLLECTIONS.schoolMembers, localField: 'userId', foreignField: 'userId', as: 'memberships' })
-    .unwind('$memberships')
-    .match({ 'memberships.schoolId': scope.schoolId, 'memberships.status': 'active' })
-    .project({
-      _id: 0,
-      userId: 1,
-      pool: 1,
-      gender: nonEmpty($, '$gender', '$account.gender', ''),
-      elo: $.ifNull(['$elo', 0]),
-      wins,
-      losses,
-      matchCount: 1,
-      lastMatchTime: 1,
-      nickName: $.ifNull(['$account.nickName', '']),
-      realName: $.ifNull(['$account.realName', '']),
-      avatarUrl: $.ifNull(['$account.avatarUrl', '']),
-      searchNick: names.searchNick,
-      searchReal: names.searchReal,
-      sortWinRate: $.cond({ if: $.gt([played, 0]), then: $.divide([wins, played]), else: 0 }),
-      sortWins: wins,
-      sortLast: nonEmpty($, '$lastMatchTime', LAST_MATCH_SENTINEL),
+    .lookup({
+      from: COLLECTIONS.schoolMembers,
+      let: { uid: '$userId' },
+      pipeline: memberPipe.done(),
+      as: 'memberships',
     })
+    .unwind('$memberships')
+    .project(projectSpec)
     .addFields({ sortElo: $.ifNull(['$elo', 0]) });
 }
 
@@ -252,7 +301,7 @@ const RATING_OUTPUT = {
 
 async function readRatingByUser(db, command, scope, options = {}) {
   const query = { ...options, keyword: '', onlyUserId: options.userId };
-  const rows = rowsOf(await ratingBase(db, command.aggregate, scope, query)
+  const rows = rowsOf(await ratingBase(db, command, scope, query)
     .match({ userId: options.userId }).limit(1).project(RATING_OUTPUT).end());
   const row = rows[0];
   if (!row) return null;
@@ -267,15 +316,15 @@ async function readRatingCountBefore(db, command, scope, options = {}) {
   if (options.cursor && !cursor) return 0;
   const key = cursor ? cursor.k : options.key;
   if (!Array.isArray(key) || key.length !== RATING_FIELDS.length) return 0;
-  const rows = rowsOf(await ratingBase(db, command.aggregate, scope, query)
-    .match(keysetQuery(key, RATING_FIELDS, true)).count('total').end());
+  const rows = rowsOf(await ratingBase(db, command, scope, query)
+    .match(keysetQuery(command, key, RATING_FIELDS, true)).count('total').end());
   return num(rows.length ? rows[0].total : 0);
 }
 
 function ratingRankGroup($, rows, keyword) {
-  const spec = { _id: null, total: { $sum: { $cond: { if: keywordExpression($, keyword), then: 1, else: 0 } } } };
+  const spec = { _id: null, total: $.sum($.cond({ if: keywordExpression($, keyword), then: 1, else: 0 })) };
   rows.forEach((row, index) => {
-    spec['r' + index] = { $sum: { $cond: { if: compileKeysetExpression($, ratingKey(row), RATING_FIELDS, true), then: 1, else: 0 } } };
+    spec['r' + index] = $.sum($.cond({ if: compileKeysetExpression($, ratingKey(row), RATING_FIELDS, true), then: 1, else: 0 }));
   });
   return spec;
 }
@@ -286,7 +335,7 @@ async function readRatingPage(db, command, scope, options = {}) {
   const cursor = query.cursor ? decodeCursor(query.cursor, sig, RATING_FIELDS.length, [3, 4]) : null;
   if (query.cursor && !cursor) return { invalidCursor: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
   if (cursor) {
-    const boundaryRows = rowsOf(await ratingBase(db, command.aggregate, scope,
+    const boundaryRows = rowsOf(await ratingBase(db, command, scope,
       { ...query, onlyUserId: cursor.k[cursor.k.length - 1] })
       .match({ userId: cursor.k[cursor.k.length - 1] }).limit(1).project(RATING_OUTPUT).end());
     const boundary = boundaryRows[0];
@@ -295,9 +344,9 @@ async function readRatingPage(db, command, scope, options = {}) {
       return { resetRequired: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
     }
   }
-  let pageQuery = ratingBase(db, command.aggregate, scope, query);
-  if (query.keyword) pageQuery = pageQuery.match({ $expr: keywordExpression(command.aggregate, query.keyword) });
-  if (cursor) pageQuery = pageQuery.match(keysetQuery(cursor.k, RATING_FIELDS, false));
+  let pageQuery = ratingBase(db, command, scope, query);
+  if (query.keyword) pageQuery = pageQuery.match(command.expr(keywordExpression(command.aggregate, query.keyword)));
+  if (cursor) pageQuery = pageQuery.match(keysetQuery(command, cursor.k, RATING_FIELDS, false));
   const limit = Math.max(1, Math.min(Number(query.limit) || 20, 50));
   // 云开发聚合 sort 只接受 1/-1；'desc'/'asc' 是排序键的方向语义，不能直接下推。
   const sortSpec = Object.fromEntries(RATING_FIELDS.map(({ field, direction }) => [field, direction === 'desc' ? -1 : 1]));
@@ -308,10 +357,17 @@ async function readRatingPage(db, command, scope, options = {}) {
   const nextCursor = hasMore && page.length
     ? encodeCursor({ sig, key: ratingKey(page[page.length - 1]), boundary: page[page.length - 1] })
     : '';
+  if (page.length === 0) {
+    if (!cursor) return { rows: [], total: 0, hasMore: false, nextCursor: '' };
+    let emptyTotalQuery = ratingBase(db, command, scope, query);
+    if (query.keyword) emptyTotalQuery = emptyTotalQuery.match(command.expr(keywordExpression(command.aggregate, query.keyword)));
+    const counted = rowsOf(await emptyTotalQuery.count('total').end());
+    return { rows: [], total: num(counted.length ? counted[0].total : 0), hasMore: false, nextCursor: '' };
+  }
   // 首屏没有关键词与游标时，这一页就是从榜首开始的前 N 名：名次即页内序号，
   // 总数用一次 count。避免为了名次再跑一遍 51 路条件聚合（真云上最贵的一段）。
   if (!query.keyword && !cursor) {
-    const counted = rowsOf(await ratingBase(db, command.aggregate, scope, query).count('total').end());
+    const counted = rowsOf(await ratingBase(db, command, scope, query).count('total').end());
     return {
       rows: page.map((row, index) => ({ ...row, rank: index + 1 })),
       total: num(counted.length ? counted[0].total : 0),
@@ -319,7 +375,24 @@ async function readRatingPage(db, command, scope, options = {}) {
       nextCursor,
     };
   }
-  const counts = rowsOf(await ratingBase(db, command.aggregate, scope, query)
+  // 仅游标翻页（无关键词）时只需 2 路条件聚合：首条之前人数 + 总数，页内名次依次递增。
+  if (!query.keyword && cursor) {
+    const $ = command.aggregate;
+    const counts = rowsOf(await ratingBase(db, command, scope, query).group({
+      _id: null,
+      total: $.sum(1),
+      before: $.sum($.cond({ if: compileKeysetExpression($, ratingKey(page[0]), RATING_FIELDS, true), then: 1, else: 0 })),
+    }).end());
+    const count = counts[0] || {};
+    const firstRank = num(count.before) + 1;
+    return {
+      rows: page.map((row, index) => ({ ...row, rank: firstRank + index })),
+      total: num(count.total),
+      hasMore,
+      nextCursor,
+    };
+  }
+  const counts = rowsOf(await ratingBase(db, command, scope, query)
     .group(ratingRankGroup(command.aggregate, page, query.keyword)).end());
   const count = counts[0] || {};
   const resultRows = page.map((row, index) => ({ ...row, rank: num(count['r' + index]) + 1 }));
@@ -335,18 +408,18 @@ function eventAmountExpression($) {
   const placement = '$results.placement';
   const base = $.switch({
     branches: [
-      { case: $.eq([placement, 1]), then: 20 },
-      { case: $.eq([placement, 2]), then: 14 },
-      { case: $.eq([placement, 3]), then: 10 },
-      { case: $.eq([placement, 4]), then: 7 },
-      { case: $.and([$.gte([placement, 5]), $.lte([placement, 8])]), then: 4 },
+      { case: $.in([placement, $.literal([1, '1'])]), then: 20 },
+      { case: $.in([placement, $.literal([2, '2'])]), then: 14 },
+      { case: $.in([placement, $.literal([3, '3'])]), then: 10 },
+      { case: $.in([placement, $.literal([4, '4'])]), then: 7 },
+      { case: $.in([placement, $.literal([5, 6, 7, 8, '5', '6', '7', '8'])]), then: 4 },
     ],
     default: 0,
   });
   const multiplier = $.switch({
     branches: [
-      { case: $.eq(['$level', 1]), then: 4 },
-      { case: $.eq(['$level', 2]), then: 2 },
+      { case: $.in(['$level', $.literal([1, '1'])]), then: 4 },
+      { case: $.in(['$level', $.literal([2, '2'])]), then: 2 },
     ],
     default: 1,
   });
@@ -357,26 +430,36 @@ function validResetTime(value) {
   return value && Number.isFinite(new Date(value).getTime());
 }
 
-async function materializedPointsFresh(db, scope, options) {
+async function materializedPointsFresh(db, command, scope, options) {
   const season = options.season || {};
   if (!isSettled(season)) return false;
+  const _ = command;
   const association = String(options.association || scope.association || '');
   const versionPath = 'pointsVersionByAssociation.' + association;
   const pointsPath = 'seasonPointsByAssociation.' + association;
   const anchorPath = 'pointsAnchorByAssociation.' + association;
   const anchor = anchorOf(season);
   const anchorMismatch = anchor
-    ? { [pointsPath]: { $gt: 0 }, [anchorPath]: { $ne: anchor } }
-    : { [pointsPath]: { $gt: 0 }, [anchorPath]: { $exists: true, $nin: ['', null] } };
+    ? { [pointsPath]: _.gt(0), [anchorPath]: _.neq(anchor) }
+    : _.and([
+        { [pointsPath]: _.gt(0) },
+        { [anchorPath]: _.exists(true) },
+        { [anchorPath]: _.nin(['', null]) },
+      ]);
   const rows = rowsOf(await db.collection(COLLECTIONS.schoolMembers).aggregate()
-    .match({ schoolId: scope.schoolId, $or: [
-      { [versionPath]: { $gt: seasonVersionOf(season) } },
-      anchorMismatch,
-    ] }).limit(1).project({ _id: 1 }).end());
+    .match(_.and([
+      { schoolId: scope.schoolId, status: 'active' },
+      _.or([
+        { [versionPath]: _.gt(seasonVersionOf(season)) },
+        anchorMismatch,
+      ]),
+    ])).limit(1).project({ _id: 1 }).end());
   return rows.length === 0;
 }
 
-function pointsBase(db, $, scope, options, materialized) {
+function pointsBase(db, command, scope, options, materialized) {
+  const _ = command;
+  const $ = command.aggregate;
   const association = String(options.association || scope.association || '');
   const match = { schoolId: scope.schoolId, status: 'active' };
   if (options.onlyUserId) match.userId = options.onlyUserId;
@@ -391,68 +474,106 @@ function pointsBase(db, $, scope, options, materialized) {
     const resetTime = validResetTime(options.season && options.season.resetTime)
       ? new Date(options.season.resetTime).toISOString()
       : '';
-    let events = $.pipeline()
-      .match({ schoolId: scope.schoolId, association, status: EVENT_STATUS.FINISHED,
-        matchType: { $ne: MATCH_TYPE.DOUBLES }, pool: { $ne: RATING_POOL.DOUBLES } })
+    const eventMatch = {
+      schoolId: scope.schoolId,
+      association,
+      status: EVENT_STATUS.FINISHED,
+      matchType: _.neq(MATCH_TYPE.DOUBLES),
+      pool: _.neq(RATING_POOL.DOUBLES),
+    };
+    if (options.onlyUserId) eventMatch['results.userId'] = options.onlyUserId;
+    let events = $.pipeline().match(eventMatch);
+    if (resetTime) {
+      events = events
+        .addFields({ endedAt: nonEmpty($, '$finishedAt', '$endTime', '$startTime', '') })
+        .match(_.expr(afterResetExpr($, '$endedAt', resetTime)));
+    }
+    if (!options.onlyUserId) {
+      events = events.match(_.expr($.in([
+        '$$userId',
+        $.cond({ if: $.isArray('$results'), then: '$results.userId', else: $.literal([]) }),
+      ])));
+    }
+    events = events
       .unwind('$results')
-      .match({ $expr: $.eq(['$results.userId', '$$userId']) })
-      .project({ _id: 0, amount: eventAmountExpression($),
-        endedAt: nonEmpty($, '$finishedAt', '$endTime', '$startTime', '') });
-    if (resetTime) events = events.match({ $expr: $.gte(['$endedAt', resetTime]) });
-    events = events.group({ _id: null, total: { $sum: '$amount' } });
-    let registrations = $.pipeline()
-      .match({ schoolId: scope.schoolId, association,
-        signupStatus: TRAINING_SIGNUP_STATUS.REGISTERED, attendanceStatus: ATTENDANCE_STATUS.CONFIRMED,
-        $expr: $.eq(['$userId', '$$userId']) })
-      .lookup({ from: COLLECTIONS.associationTrainings, localField: 'trainingId', foreignField: '_id', as: 'training' })
+      .match(_.expr($.eq(['$results.userId', '$$userId'])))
+      .project({ _id: 0, amount: eventAmountExpression($) })
+      .group({ _id: null, total: $.sum('$amount') });
+
+    const regMatch = {
+      schoolId: scope.schoolId,
+      association,
+      signupStatus: TRAINING_SIGNUP_STATUS.REGISTERED,
+      attendanceStatus: ATTENDANCE_STATUS.CONFIRMED,
+    };
+    if (options.onlyUserId) regMatch.userId = options.onlyUserId;
+    let registrations = $.pipeline().match(regMatch);
+    if (!options.onlyUserId) {
+      registrations = registrations.match(_.expr($.eq(['$userId', '$$userId'])));
+    }
+    const trainingPipe = $.pipeline()
+      .match({
+        schoolId: scope.schoolId,
+        association,
+        status: _.neq(TRAINING_STATUS.CANCELED),
+      })
+      .match(_.expr($.eq(['$_id', '$$tid'])))
+      .limit(1)
+      .project({ _id: 1, startAt: 1 });
+    registrations = registrations
+      .lookup({
+        from: COLLECTIONS.associationTrainings,
+        let: { tid: '$trainingId' },
+        pipeline: trainingPipe.done(),
+        as: 'training',
+      })
       .unwind('$training')
-      .match({ 'training.schoolId': scope.schoolId, 'training.association': association,
-        'training.status': { $ne: TRAINING_STATUS.CANCELED } })
       .addFields({ effectiveAt: nonEmpty($, '$pointEffectiveAt', '$training.startAt', '') });
-    if (resetTime) registrations = registrations.match({ $expr: $.gte(['$effectiveAt', resetTime]) });
+    if (resetTime) {
+      registrations = registrations.match(_.expr(afterResetExpr($, '$effectiveAt', resetTime)));
+    }
     registrations = registrations.group({ _id: '$trainingId' }).project({ _id: 1 });
     query = query
       .lookup({ from: COLLECTIONS.events, let: { userId: '$userId' }, pipeline: events.done(), as: 'eventPoint' })
       .lookup({ from: COLLECTIONS.trainingRegistrations, let: { userId: '$userId' }, pipeline: registrations.done(), as: 'trainingFacts' })
       .addFields({ points: $.add([
         $.ifNull([$.arrayElemAt(['$eventPoint.total', 0]), 0]),
-        $.size(['$trainingFacts']),
+        $.size('$trainingFacts'),
       ]) });
   }
-  const names = searchNameExpressions($, options);
+  const names = options.keyword ? searchNameExpressions($, options) : null;
   return query
-    .match({ points: { $gt: 0 } })
+    .match({ points: _.gt(0) })
     .project({
       _id: 0, userId: 1, points: 1,
       nickName: $.ifNull(['$account.nickName', '']),
       realName: $.ifNull(['$account.realName', '']),
       avatarUrl: $.ifNull(['$account.avatarUrl', '']),
       gender: $.ifNull(['$account.gender', '']),
-      searchNick: names.searchNick,
-      searchReal: names.searchReal,
+      ...(names ? { searchNick: names.searchNick, searchReal: names.searchReal } : {}),
     });
 }
 
 const POINTS_OUTPUT = { _id: 0, userId: 1, points: 1, nickName: 1, realName: 1, avatarUrl: 1, gender: 1 };
 
 function pointsRankGroup($, rows, keyword) {
-  const spec = { _id: null, total: { $sum: { $cond: { if: keywordExpression($, keyword), then: 1, else: 0 } } } };
+  const spec = { _id: null, total: $.sum($.cond({ if: keywordExpression($, keyword), then: 1, else: 0 })) };
   rows.forEach((row, index) => {
-    spec['r' + index] = { $sum: { $cond: { if: compileKeysetExpression($, pointsKey(row), POINTS_FIELDS, true), then: 1, else: 0 } } };
+    spec['r' + index] = $.sum($.cond({ if: compileKeysetExpression($, pointsKey(row), POINTS_FIELDS, true), then: 1, else: 0 }));
   });
   return spec;
 }
 
 async function readPointsPosition(db, command, scope, options = {}) {
   const query = { ...options, keyword: '' };
-  const materialized = await materializedPointsFresh(db, scope, query);
-  const fetched = rowsOf(await pointsBase(db, command.aggregate, scope,
+  const materialized = await materializedPointsFresh(db, command, scope, query);
+  const fetched = rowsOf(await pointsBase(db, command, scope,
     { ...query, onlyUserId: options.userId }, materialized)
     .match({ userId: options.userId }).limit(1).project(POINTS_OUTPUT).end());
   const row = fetched[0];
   if (!row) return null;
-  const counts = rowsOf(await pointsBase(db, command.aggregate, scope, query, materialized)
-    .match(keysetQuery(pointsKey(row), POINTS_FIELDS, true)).count('total').end());
+  const counts = rowsOf(await pointsBase(db, command, scope, query, materialized)
+    .match(keysetQuery(command, pointsKey(row), POINTS_FIELDS, true)).count('total').end());
   return { ...row, rank: num(counts.length ? counts[0].total : 0) + 1 };
 }
 
@@ -461,9 +582,9 @@ async function readPointsPage(db, command, scope, options = {}) {
   const sig = signature(scope, 'points', query);
   const cursor = query.cursor ? decodeCursor(query.cursor, sig, POINTS_FIELDS.length, [1]) : null;
   if (query.cursor && !cursor) return { invalidCursor: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
-  const materialized = await materializedPointsFresh(db, scope, query);
+  const materialized = await materializedPointsFresh(db, command, scope, query);
   if (cursor) {
-    const boundaryRows = rowsOf(await pointsBase(db, command.aggregate, scope,
+    const boundaryRows = rowsOf(await pointsBase(db, command, scope,
       { ...query, onlyUserId: cursor.k[1] }, materialized)
       .match({ userId: cursor.k[1] }).limit(1).project(POINTS_OUTPUT).end());
     const boundary = boundaryRows[0];
@@ -472,9 +593,9 @@ async function readPointsPage(db, command, scope, options = {}) {
       return { resetRequired: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
     }
   }
-  let pageQuery = pointsBase(db, command.aggregate, scope, query, materialized);
-  if (query.keyword) pageQuery = pageQuery.match({ $expr: keywordExpression(command.aggregate, query.keyword) });
-  if (cursor) pageQuery = pageQuery.match(keysetQuery(cursor.k, POINTS_FIELDS, false));
+  let pageQuery = pointsBase(db, command, scope, query, materialized);
+  if (query.keyword) pageQuery = pageQuery.match(command.expr(keywordExpression(command.aggregate, query.keyword)));
+  if (cursor) pageQuery = pageQuery.match(keysetQuery(command, cursor.k, POINTS_FIELDS, false));
   const limit = Math.max(1, Math.min(Number(query.limit) || 20, 50));
   const fetched = rowsOf(await pageQuery.sort({ points: -1, userId: 1 })
     .limit(limit + 1).project(POINTS_OUTPUT).end());
@@ -483,9 +604,16 @@ async function readPointsPage(db, command, scope, options = {}) {
   const nextCursor = hasMore && page.length
     ? encodeCursor({ sig, key: pointsKey(page[page.length - 1]), boundary: page[page.length - 1] })
     : '';
+  if (page.length === 0) {
+    if (!cursor) return { rows: [], total: 0, hasMore: false, nextCursor: '' };
+    let emptyTotalQuery = pointsBase(db, command, scope, query, materialized);
+    if (query.keyword) emptyTotalQuery = emptyTotalQuery.match(command.expr(keywordExpression(command.aggregate, query.keyword)));
+    const counted = rowsOf(await emptyTotalQuery.count('total').end());
+    return { rows: [], total: num(counted.length ? counted[0].total : 0), hasMore: false, nextCursor: '' };
+  }
   // 与等级榜同一取舍：首屏无名次歧义，序号即名次，总数用 count 代替条件聚合。
   if (!query.keyword && !cursor) {
-    const counted = rowsOf(await pointsBase(db, command.aggregate, scope, query, materialized).count('total').end());
+    const counted = rowsOf(await pointsBase(db, command, scope, query, materialized).count('total').end());
     return {
       rows: page.map((row, index) => ({ ...row, rank: index + 1 })),
       total: num(counted.length ? counted[0].total : 0),
@@ -493,7 +621,23 @@ async function readPointsPage(db, command, scope, options = {}) {
       nextCursor,
     };
   }
-  const counts = rowsOf(await pointsBase(db, command.aggregate, scope, query, materialized)
+  if (!query.keyword && cursor) {
+    const $ = command.aggregate;
+    const counts = rowsOf(await pointsBase(db, command, scope, query, materialized).group({
+      _id: null,
+      total: $.sum(1),
+      before: $.sum($.cond({ if: compileKeysetExpression($, pointsKey(page[0]), POINTS_FIELDS, true), then: 1, else: 0 })),
+    }).end());
+    const count = counts[0] || {};
+    const firstRank = num(count.before) + 1;
+    return {
+      rows: page.map((row, index) => ({ ...row, rank: firstRank + index })),
+      total: num(count.total),
+      hasMore,
+      nextCursor,
+    };
+  }
+  const counts = rowsOf(await pointsBase(db, command, scope, query, materialized)
     .group(pointsRankGroup(command.aggregate, page, query.keyword)).end());
   const count = counts[0] || {};
   return {

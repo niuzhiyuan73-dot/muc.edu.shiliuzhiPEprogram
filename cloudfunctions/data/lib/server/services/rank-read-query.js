@@ -5,7 +5,7 @@
  * 模拟聚合结果。搜索名优先使用账号目录派生字段，历史账号缺字段时回退原始字段，
  * 不能像名录页那样把 invalid 行直接过滤掉。
  */
-const { createHash } = require('node:crypto');
+const { createHash } = require('crypto');
 const { compareCode } = require('../../shared/utils/text-order.js');
 const { maskPublicNickName, maskRealName } = require('../../shared/utils/privacy-mask.js');
 const { SCHOOL_MEMBER_STATUS, PLATFORM_STATUS } = require('../../shared/utils/school.js');
@@ -15,6 +15,7 @@ const { isSettled, settledPointsOf } = require('./season-points.js');
 const RATING_KEY_DIRECTIONS = [-1, -1, -1, 1, 1];
 const POINTS_KEY_DIRECTIONS = [-1, 1];
 const MAX_KEYWORD = 80;
+const WIN_RATE_SCALE = 1e12;
 
 function normalizeRankKeyword(value) {
   const text = String(value || '').trim().slice(0, MAX_KEYWORD);
@@ -76,7 +77,7 @@ function ratingKey(row) {
   const played = wins + losses;
   return [
     numberOrZero(row.elo),
-    played > 0 ? wins / played : 0,
+    played > 0 ? Math.trunc((wins / played) * WIN_RATE_SCALE) : 0,
     wins,
     lastMatchKey(row.lastMatchTime),
     String(row.userId || ''),

@@ -101,7 +101,7 @@ let repo = null;
 }());
 
 function getRepo() {
-  if (!repo) repo = createRepo(cloud.database());
+  if (!repo) repo = createRepo(cloud.database({ throwOnNotFound: false }));
   return repo;
 }
 

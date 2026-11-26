@@ -8,8 +8,8 @@
  * ============================================================
  */
 
-const { AsyncLocalStorage } = require('node:async_hooks');
-const crypto = require('node:crypto');
+const { AsyncLocalStorage } = require('async_hooks');
+const crypto = require('crypto');
 const { fail } = require('../envelope.js');
 
 const traceStorage = new AsyncLocalStorage();
