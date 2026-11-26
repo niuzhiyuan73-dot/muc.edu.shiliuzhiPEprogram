@@ -39,7 +39,7 @@ function queryPlan(source, auth, query = {}) {
     stages.push(...join('sportsMeets', 'meetId', 'hubMeet'));
     stages.push(['match', eventGuard('hubMeet', '', section === 'passport' ? ['registration', 'scheduled', 'running', 'finished', 'archived'] : section === 'schedule' ? ['scheduled', 'running'] : ['registration', 'scheduled', 'running'], false)]);
     stages.push(...join('sportsMeetEvents', 'eventKey', 'hubEvent'));
-    stages.push(['match', expr(and(eq('$hubEvent.schoolId', auth.schoolId), eq('$hubEvent.meetId', '$meetId'), { $ne: ['$hubEvent.status', 'deleted'] }))]);
+    stages.push(['match', expr(and(eq('$hubEvent.schoolId', '$schoolId'), eq('$hubEvent.meetId', '$meetId'), { $ne: ['$hubEvent.status', 'deleted'] }))]);
     if (session) stages.push(['match', expr(and(eq('$hubSession.schoolId', auth.schoolId), eq('$hubSession.meetId', '$meetId'),
       eq('$hubSession.eventKey', '$eventKey'), eq(fallback('$hubSession.voidedAt', null), null)))]);
   };
@@ -141,14 +141,15 @@ function queryPlan(source, auth, query = {}) {
     time = fallback('$updatedAt', '$appliedAt');
   } else if (source === 'meetResult') {
     key = 'sportsMeetPublications';
-    stages.push(['match', { schoolId: auth.schoolId, status: 'published', 'rows.userIds': uid }]);
+    stages.push(['match', { status: 'published', 'rows.userIds': uid }]);
     meetParents(false);
+    stages.push(['match', { $or: [{ schoolId: auth.schoolId }, { official: { $ne: false } }] }]);
     stages.push(['unwind', { path: '$rows' }]);
     stages.push(['match', { 'rows.userIds': uid, 'rows.status': 'result' }]);
     stages.push(['addFields', {
       publicationKey: '$_id', entryKey: '$rows.entryKey',
       rank: '$rows.rank', userIds: '$rows.userIds', collegeId: '$rows.collegeId',
-      hubPublication: { official: '$official', roundLabel: '$roundLabel' },
+      hubPublication: { official: '$official', roundLabel: '$roundLabel', schoolName: '$schoolName' },
     }]);
     // 保持原明细行主键，升级前发出的游标仍使用同一排序边界。
     id = { $concat: ['mtrow:', '$_id', ':', '$rows.entryKey'] };
@@ -176,7 +177,7 @@ function queryPlan(source, auth, query = {}) {
     ...['title', 'name', 'location', 'rounds'].map(field => `hubEvent.${field}`), 'hubCollegeEvent.title', 'hubCollegeEvent.location',
     ...['_id', 'eventId', 'teamA', 'teamB', 'matchTime', 'location', 'status', 'sportFormat', 'refereeId', 'recorderId'].map(field => `hubMatch.${field}`),
     ...['_id', 'venue', 'roundLabel', 'round', 'index', 'status'].map(field => `hubSession.${field}`),
-    'hubMeet.name', 'hubMeet.location', 'hubPublication.official', 'hubPublication.roundLabel', 'hubEntry.reason', 'hubEntry.eventId'];
+    'hubMeet.name', 'hubMeet.location', 'hubPublication.official', 'hubPublication.roundLabel', 'hubPublication.schoolName', 'hubEntry.reason', 'hubEntry.eventId'];
   stages.push(['project', Object.fromEntries(fields.map(field => [field, 1]))]);
   return { source, section, key, stages, limit, subject };
 }

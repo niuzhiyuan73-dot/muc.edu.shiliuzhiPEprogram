@@ -76,9 +76,13 @@ function expectedMethodsOf(key) {
   if (key === 'sportsMeetInterests' || key === 'sportsMeetEntries') {
     expected = [...expected, 'listByUser'];
   }
+  if (key === 'sportsMeetEntries') expected = [...expected, 'participantCountsByCollege'];
   // 我的荣誉按参赛者下推（第二十二轮 P3）：荣誉表停写后改从发布快照取，
   // 不能把一届全部 publication 读回来再摊平。
-  if (key === 'sportsMeetPublications') expected = [...expected, 'listByParticipant'];
+  if (key === 'sportsMeetPublications') {
+    expected = [...expected, 'listByParticipant', 'awardeeCountsByCollege', 'countOfficial'];
+  }
+  if (key === 'sportsMeetParticipantClaims') expected.push('listClaimsByIds');
   return expected.sort();
 }
 

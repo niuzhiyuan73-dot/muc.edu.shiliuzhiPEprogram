@@ -45,10 +45,10 @@ const { setUgcChecker, resetUgcChecker, checkUgcContent } = require('../src/serv
 const {
   MATCH_STATUS, MATCH_TYPE, EVENT_STATUS, EVENT_LEVEL, EVENT_FORMAT, SIGNUP_STATUS,
   ANNOUNCEMENT_STATUS, ASSOCIATION_NOTICE_STATUS, GROUP_STATUS, TEAM_EVENT_STATUS,
-  TRAINING_STATUS, COLLEGE_EVENT_STATUS, COLLEGE_ENTRY_STATUS, TIE_STATUS,
+  TRAINING_STATUS, COLLEGE_EVENT_STATUS, COLLEGE_ENTRY_STATUS, TIE_STATUS, RATING_POOL,
 } = require('../src/shared/utils/constants.js');
 const {
-  scopeKey, schoolEventSignupKey, schoolMemberKey, schoolRoleKey, teamKey, teamMemberKey,
+  scopeKey, schoolEventSignupKey, schoolMemberKey, schoolRoleKey, teamKey, teamMemberKey, memberRatingKey,
 } = require('../src/shared/utils/school.js');
 const { meetCollegeLeadKey } = require('../src/shared/utils/meet-scope.js');
 const { accountDirectoryFields } = require('../src/server/services/account-directory.js');
@@ -489,6 +489,12 @@ describe('6. 合规闭环：脱敏、UGC 内容安全与账号注销', () => {
       scoreB: [8],
       matchTime: '2026-10-01T10:00:00.000Z',
     });
+    seed.memberRatings = seed.memberRatings || [];
+    seed.memberRatings.push({
+      _id: memberRatingKey('u_bye', RATING_POOL.SINGLES, SCOPE),
+      ...SCOPE, userId: 'u_bye', pool: RATING_POOL.SINGLES,
+      elo: 1500, matchCount: 3, wins: 2, losses: 1, gender: 'M', memberStatus: 'active',
+    });
     // 注销还要退队、撤销学院部长与总裁判；这三类授权不在 schoolRoles/memberships 里。
     // 球队只存在于团队项目；匹克球协会（pkb）没有球队，这里用篮球（bk）建队夹具。
     const TEAM_SCOPE = { schoolId: 'muc', association: 'bk' };
@@ -564,6 +570,8 @@ describe('6. 合规闭环：脱敏、UGC 内容安全与账号注销', () => {
     const memberAfter = await repo.schoolMembers.getById(schoolMemberKey('u_bye', 'muc'));
     assert.equal(memberAfter.status, 'left');
     assert.equal(memberAfter.studentId, '');
+    const ratingAfter = await repo.memberRatings.getById(memberRatingKey('u_bye', RATING_POOL.SINGLES, SCOPE));
+    assert.equal(ratingAfter.memberStatus, 'left', '注销必须同步评级冗余状态，避免继续上榜');
 
     const mbAfter = await repo.memberships.getById('mb:muc:pkb:u_bye');
     assert.equal(mbAfter.status, 'revoked');
@@ -864,4 +872,65 @@ test('团队赛事名称接入 UGC：违禁名称不落库', async () => {
   });
   assert.equal(res.ok, false);
   assert.match(res.message || '', /敏感|内容/);
+});
+
+test('零启用协会仍读取学校公告，会员与游客都不再得到假空态', async () => {
+  const schoolId = 'muc';
+  const scoped = { announcements: { listPage: async () => ({ rows: [{
+    _id: 'a1', schoolId, title: '学校公告', content: '正文', status: 'published', publishTime: '2026-11-25T00:00:00.000Z',
+  }], total: 1, hasMore: false }) } };
+  const ctx = { schoolId, actorId: 'member', actor: { primarySchoolId: schoolId, platformStatus: 'active' },
+    schoolMember: { status: 'active' }, repo: {
+      schoolAssociations: { getById: async () => null },
+      forScope: () => scoped,
+    } };
+  const guestCtx = { ...ctx, actorId: '', actor: null, schoolMember: null };
+  const guest = await getSchoolHomeSummary({ guest: true }, guestCtx);
+  assert.equal(guest.data.announcements.announcements[0].title, '学校公告');
+  const member = await getSchoolHomeSummary({}, ctx);
+  assert.equal(member.data.announcements.announcements[0].title, '学校公告');
+  assert.equal(member.data.summary, null);
+});
+
+test('已登录用户伪造 guest 也不能读取外校公告', async () => {
+  const repo = createSchoolMemoryRepo(createSchoolDemoSeed());
+  const user = await repo.users.getById('demo_muc_member');
+  const result = await handleSchoolRequest({
+    protocolVersion: 2,
+    schoolId: 'buaa',
+    action: 'getSchoolHomeSummary',
+    payload: { guest: true },
+  }, { repo, openId: user.openId });
+  assert.equal(result.data.ok, true);
+  assert.equal(result.data.announcementRefused, true);
+  assert.deepEqual(result.data.announcements.announcements, []);
+});
+
+test('首页公告仓储故障与空公告区分，游客得到错误而本校会员保留其他摘要', async () => {
+  const schoolId = 'muc';
+  const scoped = {
+    announcements: { listPage: async () => { throw new Error('injected announcement failure'); } },
+    events: { listPage: async () => ({ rows: [] }) },
+    matches: { listPage: async () => ({ total: 0 }) },
+    schoolMembers: { countDirectory: async () => 8 },
+  };
+  const { schoolAssociationKey } = require('../src/shared/utils/school.js');
+  const ctx = { schoolId, actorId: 'member', actor: { primarySchoolId: schoolId, platformStatus: 'active' },
+    schoolMember: { status: 'active' }, repo: {
+      schoolAssociations: { getById: async id => id === schoolAssociationKey({ schoolId, association: 'pkb' })
+        ? { schoolId, association: 'pkb', status: 'active' } : null },
+      forScope: () => scoped,
+      seasons: { getById: async () => null },
+    } };
+  const guestCtx = { ...ctx, actorId: '', actor: null, schoolMember: null };
+  // 游客公告失败也走标志位而非抛错：前端靠 announcementError 展示「点此重试」，
+  // 且不把错误空态写进缓存（见 pages/index/index.js 的 saveCache 判断）。
+  const guest = await getSchoolHomeSummary({ guest: true }, guestCtx);
+  assert.equal(guest.data.ok, true);
+  assert.equal(guest.data.announcementError, true);
+  assert.deepEqual(guest.data.announcements.announcements, []);
+  assert.equal(guest.data.summary, null);
+  const member = await getSchoolHomeSummary({}, ctx);
+  assert.equal(member.data.announcementError, true);
+  assert.equal(member.data.summary.memberCount, 8);
 });

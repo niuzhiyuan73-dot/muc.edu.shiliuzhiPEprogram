@@ -50,7 +50,7 @@ Page(withDetailExperience({
     this.unloaded = false;
     const meetId = String(options.meetId || '');
     this.update({
-      schoolId: session.getSchoolId() || 'muc',
+      schoolId: options.schoolId || session.getSchoolId() || 'muc',
       meetId,
       openAt: this.today(),
       closeAt: this.daysLater(14),
@@ -323,27 +323,27 @@ Page(withDetailExperience({
 
   /** 学院总榜与我的荣誉（B8） */
   onOpenStanding() {
-    return wx.navigateTo({ url: `/packageMeet/meet-standing/meet-standing?meetId=${this.data.meetId}` });
+    return wx.navigateTo({ url: `/packageMeet/meet-standing/meet-standing?meetId=${encodeURIComponent(this.data.meetId)}&schoolId=${encodeURIComponent(this.data.schoolId)}` });
   },
 
   /** 赛程编排（管理员） */
   onOpenSchedule() {
-    return wx.navigateTo({ url: `/packageMeet/meet-schedule/meet-schedule?meetId=${this.data.meetId}` });
+    return wx.navigateTo({ url: `/packageMeet/meet-schedule/meet-schedule?meetId=${encodeURIComponent(this.data.meetId)}&schoolId=${encodeURIComponent(this.data.schoolId)}` });
   },
 
   /** 录分与发布（管理员/裁判） */
   onOpenScore() {
-    return wx.navigateTo({ url: `/packageMeet/meet-score/meet-score?meetId=${this.data.meetId}` });
+    return wx.navigateTo({ url: `/packageMeet/meet-score/meet-score?meetId=${encodeURIComponent(this.data.meetId)}&schoolId=${encodeURIComponent(this.data.schoolId)}` });
   },
 
   /** 学院部长入口 */
   onOpenCollege() {
-    return wx.navigateTo({ url: `/packageMeet/meet-college/meet-college?meetId=${this.data.meetId}` });
+    return wx.navigateTo({ url: `/packageMeet/meet-college/meet-college?meetId=${encodeURIComponent(this.data.meetId)}&schoolId=${encodeURIComponent(this.data.schoolId)}` });
   },
 
   /** 编辑草稿基本信息：复用创建向导的第一步（带 meetId 时预填并改为更新） */
   onOpenBasic() {
-    return wx.navigateTo({ url: `/packageMeet/meet-setup/meet-setup?meetId=${this.data.meetId}&step=1` });
+    return wx.navigateTo({ url: `/packageMeet/meet-setup/meet-setup?meetId=${encodeURIComponent(this.data.meetId)}&schoolId=${encodeURIComponent(this.data.schoolId)}&step=1` });
   },
 
   /** 展开/收起补报窗口面板 */
@@ -388,7 +388,7 @@ Page(withDetailExperience({
   },
 
   onOpenSetup() {
-    return wx.navigateTo({ url: `/packageMeet/meet-setup/meet-setup?meetId=${this.data.meetId}` });
+    return wx.navigateTo({ url: `/packageMeet/meet-setup/meet-setup?meetId=${encodeURIComponent(this.data.meetId)}&schoolId=${encodeURIComponent(this.data.schoolId)}` });
   },
 
   onOpenAtChange(event) {
@@ -415,20 +415,42 @@ Page(withDetailExperience({
     }
   },
 
-  async onDelete() {
-    if (this.data.busy) return undefined;
-    const confirm = typeof wx !== 'undefined' && wx.showModal
-      ? await new Promise((resolve) => wx.showModal({
-        title: '删除草稿',
-        content: '删除后该届不再出现在列表里，确定继续？',
-        success: (res) => resolve(Boolean(res.confirm)),
-        fail: () => resolve(false),
-      }))
-      : true;
-    if (!confirm) return undefined;
-
+  async onCancelEvent(event) {
+    const { eventKey } = event.currentTarget.dataset;
+    if (!eventKey || this.data.busy || !this.data.canManage) return;
     this.update({ busy: true, error: '' });
     try {
+      const confirmed = await this.confirmRemoval('取消项目', '项目将退出赛程，已发布成绩、学院分和个人荣誉将撤下。');
+      if (!confirmed) return;
+      await this.client().removeMeetEvent({ eventKey });
+      await this.reload();
+      this.update({ notice: '已取消项目' });
+    } catch (error) {
+      this.update({ error: error.message || '取消项目失败' });
+    } finally {
+      this.update({ busy: false });
+    }
+  },
+
+  confirmRemoval(title, content) {
+    return typeof wx !== 'undefined' && wx.showModal
+      ? new Promise(resolve => wx.showModal({
+        title, content, success: result => resolve(Boolean(result.confirm)),
+        fail: () => resolve(false),
+      })) : Promise.resolve(true);
+  },
+
+  async onDelete() {
+    if (this.data.busy) return undefined;
+    this.update({ busy: true, error: '' });
+    try {
+      const isDraft = this.data.isDraft;
+      const confirmed = await this.confirmRemoval(isDraft ? '删除草稿' : '删除运动会',
+        isDraft ? '删除后该届不再出现在列表里，确定继续？' : '删除后将撤下整届赛程、成绩、学院总榜及个人荣誉，确定继续？');
+      if (!confirmed) {
+        this.update({ busy: false });
+        return;
+      }
       await this.client().deleteSportsMeet({});
       this.update({ busy: false });
       return wx.navigateBack({ delta: 1 });

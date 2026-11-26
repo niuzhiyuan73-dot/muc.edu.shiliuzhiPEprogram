@@ -1476,7 +1476,7 @@ test('排行榜 —— 输入名字后只剩命中的人，名次保持不变', 
   await page.onLoad();
 
   const target = page.data.rows[0];
-  page.onInputKeyword({ detail: { value: target.nickName } });
+  await page.onInputKeyword({ detail: { value: target.nickName } });
 
   assert.strictEqual(page.data.searching, true);
   assert.ok(page.data.rows.length >= 1, '至少要搜到榜首本人');
@@ -1491,7 +1491,7 @@ test('排行榜 —— 搜不到时提示里带上搜索词，而不是笼统地
   const page = instantiate(rankConfig);
   await page.onLoad();
 
-  page.onInputKeyword({ detail: { value: '查无此人' } });
+  await page.onInputKeyword({ detail: { value: '查无此人' } });
 
   assert.strictEqual(page.data.empty, true);
   assert.strictEqual(page.data.rows.length, 0);
@@ -1504,7 +1504,7 @@ test('排行榜 —— 清空搜索后回到完整榜单', async () => {
   await page.onLoad();
 
   const total = page.data.rows.length;
-  page.onInputKeyword({ detail: { value: '查无此人' } });
+  await page.onInputKeyword({ detail: { value: '查无此人' } });
   page.onClearKeyword();
 
   assert.strictEqual(page.data.keyword, '');
@@ -1517,7 +1517,7 @@ test('排行榜 —— 切换项目后搜索词保留，不悄悄回到全部', 
   await page.onLoad();
 
   const target = page.data.rows[0];
-  page.onInputKeyword({ detail: { value: target.nickName } });
+  await page.onInputKeyword({ detail: { value: target.nickName } });
   await page.onSwitchProject({ currentTarget: { dataset: { project: 'doubles' } } });
 
   assert.strictEqual(page.data.keyword, target.nickName, '切榜不该把搜索框清空');
@@ -1531,7 +1531,7 @@ test('排行榜 —— 搜索范围是全量榜单，前十之外的人也能搜
     const page = instantiate(rankConfig);
     await page.onLoad();
 
-    // 完整榜只留在实例上（不随 setData 序列化），搜索仍以它为准。
+    // 从预览中找一位默认前十以外的会员，搜索另发请求。
     const outside = page.view.allRows[10];
     assert.ok(outside, '要有前十之外的会员才能验证全量搜索');
     assert.ok(
@@ -1539,7 +1539,7 @@ test('排行榜 —— 搜索范围是全量榜单，前十之外的人也能搜
       '默认榜单不该显示他'
     );
 
-    page.onInputKeyword({ detail: { value: outside.nickName } });
+    await page.onInputKeyword({ detail: { value: outside.nickName } });
 
     const hit = page.data.rows.find((row) => row.userId === outside.userId);
     assert.ok(hit, '前十之外的人必须能被搜到');
@@ -1548,6 +1548,29 @@ test('排行榜 —— 搜索范围是全量榜单，前十之外的人也能搜
   } finally {
     fx.restore();
   }
+});
+
+test('排行榜 —— 搜索快照失效时清空旧页并要求重新搜索', async () => {
+  const page = instantiate(rankConfig);
+  await page.onLoad();
+  page.boardRequest = 1;
+  page.setData({ keyword: '搜索', searching: true, rows: [{ userId: 'old' }], searchCursor: 'old-cursor' });
+  page.boardClient = { getSchoolRanking: async () => ({ ok: false, resetRequired: true, message: '榜单已变化，请重新搜索' }) };
+  await page.loadBoardSearchPage(1, 'old-cursor');
+  assert.deepEqual(page.data.rows, []);
+  assert.equal(page.data.searchCursor, '');
+  assert.match(page.data.searchError, /重新搜索/);
+});
+
+test('排行榜 —— 搜索续页按会员编号去重', async () => {
+  const page = instantiate(rankConfig);
+  await page.onLoad();
+  page.boardRequest = 1;
+  page.setData({ keyword: '搜索', searching: true, rows: [{ userId: 'a', rank: 1 }], searchCursor: 'next' });
+  page.boardClient = { getSchoolRanking: async () => ({ ok: true, total: 2, nextCursor: '',
+    rows: [{ userId: 'a', rank: 1 }, { userId: 'b', rank: 2 }] }) };
+  await page.loadBoardSearchPage(1, 'next');
+  assert.deepEqual(page.data.rows.map(row => row.userId), ['a', 'b']);
 });
 
 test('排行榜 —— 用真实姓名也能搜到同一个人，展示的仍是昵称', async () => {
@@ -1561,7 +1584,7 @@ test('排行榜 —— 用真实姓名也能搜到同一个人，展示的仍是
   assert.strictEqual(target.nickName, '明宇');
   assert.strictEqual(target.realName, '赵明宇');
 
-  page.onInputKeyword({ detail: { value: '赵' } });
+  await page.onInputKeyword({ detail: { value: '赵' } });
 
   const hit = page.data.rows.find((row) => row.userId === 'u06');
   assert.ok(hit, '输入真名的姓也要能搜到人');
@@ -1691,7 +1714,7 @@ eventPanelTest('赛事页 —— 输入名字后只剩命中的人，名次保�
   await page.onLoad();
 
   const target = page.view.allRows[0];
-  page.onInputKeyword({ detail: { value: target.nickName } });
+  await page.onInputKeyword({ detail: { value: target.nickName } });
 
   assert.strictEqual(page.data.searching, true);
   assert.ok(page.data.rows.length >= 1, '至少要搜到榜首本人');
@@ -1700,32 +1723,25 @@ eventPanelTest('赛事页 —— 输入名字后只剩命中的人，名次保�
   assert.strictEqual(sameRow.rank, target.rank, '搜索只是定位，不改名次');
 });
 
-eventPanelTest('赛事页 —— 搜索范围是全量榜单，前十之外的人也能搜到', async () => {
+eventPanelTest('赛事页 —— 服务端返回的第 51 名可搜索并保留原名次', async () => {
   const page = instantiate(eventsConfig);
   await page.onLoad();
 
-  const base = page.view.allRows[0];
-  page.view = { ...page.view, allRows: Array.from({length:12}, (_,i)=>({ ...base,
-    userId: 'search-'+i, nickName: '搜索会员'+i, realName:'姓名'+i, rank:i+1 })) };
-  page.view.rows = page.view.allRows.slice(0,10);
-  // 视图层副本不含 allRows；搜索仍从实例上的完整榜读取。
-  const display = { ...page.view };
-  delete display.allRows;
-  page.setData({view:display});
-  page.applyKeyword('');
+  const calls = [];
+  page.boardClient = {
+    async getSchoolMemberStats(query) {
+      calls.push(query);
+      return { ok: true, total: 1, nextCursor: '',
+        rows: [{ userId: 'outside', nickName: '搜索会员', rank: 51, points: 2 }] };
+    },
+  };
+  assert.ok(!page.data.rows.some(row => row.userId === 'outside'));
+  await page.onInputKeyword({ detail: { value: '搜索会员' } });
 
-  const outside = page.view.allRows[10];
-  assert.ok(outside, '要有前十之外的会员才能验证全量搜索');
-  assert.ok(
-    !page.data.rows.some((row) => row.userId === outside.userId),
-    '默认榜单不该显示他'
-  );
-
-  page.onInputKeyword({ detail: { value: outside.nickName } });
-
-  const hit = page.data.rows.find((row) => row.userId === outside.userId);
-  assert.ok(hit, '前十之外的人必须能被搜到');
-  assert.strictEqual(hit.rank, outside.rank);
+  assert.deepEqual(calls, [{ keyword: '搜索会员', cursor: '' }]);
+  assert.equal(page.data.rows[0].userId, 'outside');
+  assert.equal(page.data.rows[0].rank, 51);
+  assert.equal(page.data.rows[0].medal, '');
 });
 
 eventPanelTest('赛事页 —— 积分榜用真实姓名也能搜到同一个人', async () => {
@@ -1736,7 +1752,7 @@ eventPanelTest('赛事页 —— 积分榜用真实姓名也能搜到同一个�
   assert.ok(target, '种子里应当有这位会员');
   assert.strictEqual(target.realName, '赵明宇');
 
-  page.onInputKeyword({ detail: { value: '赵' } });
+  await page.onInputKeyword({ detail: { value: '赵' } });
 
   const hit = page.data.rows.find((row) => row.userId === 'u06');
   assert.ok(hit, '输入真名的姓也要能搜到人');
@@ -1749,7 +1765,7 @@ eventPanelTest('赛事页 —— 搜不到时提示里带上搜索词，清空�
   await page.onLoad();
 
   const total = page.data.rows.length;
-  page.onInputKeyword({ detail: { value: '查无此人' } });
+  await page.onInputKeyword({ detail: { value: '查无此人' } });
 
   assert.strictEqual(page.data.empty, true);
   assert.strictEqual(page.data.rows.length, 0);

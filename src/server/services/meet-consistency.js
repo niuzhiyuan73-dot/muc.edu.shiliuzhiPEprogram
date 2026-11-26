@@ -1,3 +1,5 @@
+const { meetStandingKey } = require('../../shared/utils/meet-scope.js');
+
 /** 集合查询在事务外进行，事务内点读版本，防止旧快照覆盖新成绩/报名。 */
 function stableJson(doc) {
   return JSON.stringify(doc, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
@@ -145,7 +147,61 @@ function publishedRowsOf(publication, rows) {
   }));
 }
 
+/** 按净变化更新学院总榜，保留不计分项目的奖牌数。 */
+function standingDeltaOf(oldRows = [], newRows = []) {
+  const delta = new Map();
+  const bump = (collegeId, sign, row) => {
+    const key = String(collegeId || '');
+    if (!key) return;
+    const cur = delta.get(key) || { points: 0, gold: 0, silver: 0, bronze: 0 };
+    cur.points += sign * Number(row.points || 0);
+    if (Number(row.rank) === 1) cur.gold += sign;
+    if (Number(row.rank) === 2) cur.silver += sign;
+    if (Number(row.rank) === 3) cur.bronze += sign;
+    delta.set(key, cur);
+  };
+  // 旧行先减、新行后加：净额为 0 的学院一次都不用写
+  for (const row of oldRows) bump(row.collegeId, -1, row);
+  for (const row of newRows) bump(row.collegeId, 1, row);
+  return delta;
+}
+
+function changedStandingCollegeCount(oldRows = [], newRows = []) {
+  let count = 0;
+  for (const change of standingDeltaOf(oldRows, newRows).values()) {
+    if (change.points || change.gold || change.silver || change.bronze) count += 1;
+  }
+  return count;
+}
+
+async function updateMeetStandings(tx, { schoolId, meetId, oldRows, newRows, now }) {
+  const delta = standingDeltaOf(oldRows, newRows);
+  const standingEntries = [];
+  for (const [collegeId, change] of delta) {
+    // 重发同样结果时绝大多数学院净额为 0，跳过可以省掉一半读写
+    if (!change.points && !change.gold && !change.silver && !change.bronze) continue;
+    const key = meetStandingKey(meetId, collegeId);
+    const doc = await tx.sportsMeetStandings.getById(key);
+    standingEntries.push({ key, collegeId, change, doc });
+  }
+  for (const { key, collegeId, change, doc } of standingEntries) {
+    const base = doc || {
+      _id: key, schoolId, meetId, collegeId,
+      total: 0, gold: 0, silver: 0, bronze: 0, createdAt: now, updatedAt: now,
+    };
+    await tx.sportsMeetStandings.set(key, {
+      ...base,
+      total: Number(base.total || 0) + change.points,
+      gold: Number(base.gold || 0) + change.gold,
+      silver: Number(base.silver || 0) + change.silver,
+      bronze: Number(base.bronze || 0) + change.bronze,
+      updatedAt: now,
+    });
+  }
+}
+
 module.exports = {
+  updateMeetStandings, changedStandingCollegeCount,
   unchanged, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment,
   scheduleRevisionOf, touchScheduleRevision, unchangedScheduleRevision,
 };

@@ -72,7 +72,7 @@ async function fixture() {
 
   // 另一届里也有本人的意向：范围条件必须把它挡在外面
   await repo.forMeet({ schoolId: SCHOOL, meetId: OTHER_MEET }).sportsMeetInterests.set('i_next', {
-    userId: 'u_me', eventKey: 'e100', status: MEET_INTEREST_STATUS.PENDING, collegeId: 'c01',
+    userId: 'u_me', eventKey: 'next-e100', status: MEET_INTEREST_STATUS.PENDING, collegeId: 'c01',
   });
 
   return repo;
@@ -143,8 +143,9 @@ test('跨届不可见：范围条件在仓储里，不靠调用方记得传', as
   assert.equal(res.data.interests.length, 2, '下一届的意向不该混进本届');
 
   // 换到下一届：只看到那一届的那一条
+  await repo.forMeet({ schoolId: SCHOOL, meetId: OTHER_MEET }).sportsMeetEvents.set('next-e100', { name: '100 米' });
   const next = await reg.getMyMeetParticipation({}, await ctxOf(repo, 'u_me', OTHER_MEET));
-  assert.deepEqual(next.data.interests.map((row) => row.eventKey), ['e100']);
+  assert.deepEqual(next.data.interests.map((row) => row.eventKey), ['next-e100']);
 });
 
 test('缺 userId 时返回空数组，不退化成整表读（两端同口径）', async () => {

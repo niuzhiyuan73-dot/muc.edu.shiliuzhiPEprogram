@@ -68,6 +68,8 @@
         <view class="meet-event-limit">每院 {{item.limitUnlimited ? '不限' : item.perCollegeLimit}}{{item.entryForm === 'single' ? '人' : item.entryForm === 'team' ? '队' : '组'}}</view>
         <view class="meet-event-members" wx:if="{{item.membersUnlimited}}">每组人数不限</view>
         <view class="meet-event-members" wx:elif="{{item.members > 1}}">每组 {{item.members}} 人</view>
+        <button wx:if="{{canManage && !isDraft}}" class="btn btn-ghost meet-danger"
+          data-event-key="{{item.eventKey}}" catchtap="onCancelEvent" disabled="{{busy}}">取消项目</button>
         <!-- 学生报名：意向不占名额；已入选后不能再撤（D10／D19）。
              用 catchtap 阻止冒泡，否则点报名会同时打开成绩弹层 -->
         <block wx:if="{{isRegistration}}">
@@ -187,7 +189,10 @@
       </view>
     </block>
 
-    <view wx:elif="{{canManage && !isDraft}}" class="meet-hint">已发布报名，项目配置已锁定（改规则需后续批次的能力）。</view>
+    <view wx:elif="{{canManage && !isDraft}}">
+      <view class="meet-hint">已发布报名，项目配置已锁定。</view>
+      <button class="btn btn-ghost meet-danger" bindtap="onDelete" disabled="{{busy}}">删除运动会</button>
+    </view>
   </block>
 
   <!-- 成绩弹层：只装被点开的那一个项目；点遮罩关闭，点面板不关 -->

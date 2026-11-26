@@ -103,6 +103,53 @@ async function makeWorld() {
   return { repo, meetId, admin, enroll };
 }
 
+test('删除草稿项目后可用新行重新添加，不被旧版本号拦住', async () => {
+  const { repo, meetId, admin } = await makeWorld();
+  const payload = { templateId: 'sprint-100m', group: 'male', expectedRevision: 0, scored: true };
+  assert.equal((await meetService.configureMeetEvent(payload, admin)).ok, true);
+  const eventKey = meetEventKey(meetId, 'sprint-100m', 'male');
+  assert.equal((await meetService.removeMeetEvent({ eventKey }, admin)).ok, true);
+  const restored = await meetService.configureMeetEvent(payload, admin);
+  assert.equal(restored.ok, true, restored.message);
+  assert.equal((await repo.sportsMeetEvents.getById(eventKey)).status, 'active');
+});
+
+test('项目配置按版本拒绝旧快照，新版本可继续保存', async () => {
+  const { repo, meetId, admin } = await makeWorld();
+  const payload = { templateId: 'sprint-100m', group: 'male', expectedRevision: 0, scored: true };
+  const first = await meetService.configureMeetEvent(payload, admin);
+  assert.equal(first.ok, true, first.message);
+  assert.equal(first.data.event.revision, 1);
+
+  const stale = await meetService.configureMeetEvent({ ...payload, scored: false }, admin);
+  assert.equal(stale.ok, false);
+  assert.match(stale.message, /已变化/);
+  const eventKey = meetEventKey(meetId, 'sprint-100m', 'male');
+  assert.equal((await repo.sportsMeetEvents.getById(eventKey)).scored, true);
+
+  const latest = await meetService.configureMeetEvent({ ...payload, expectedRevision: 1, scored: false }, admin);
+  assert.equal(latest.ok, true, latest.message);
+  assert.equal(latest.data.event.revision, 2);
+  assert.equal((await repo.sportsMeetEvents.getById(eventKey)).scored, false);
+});
+
+test('已有项目省略版本时拒绝覆盖，原配置保持不变', async () => {
+  const { repo, meetId, admin } = await makeWorld();
+  const payload = { templateId: 'sprint-100m', group: 'male', expectedRevision: 0, scored: true };
+  const first = await meetService.configureMeetEvent(payload, admin);
+  assert.equal(first.ok, true, first.message);
+
+  const missingVersion = await meetService.configureMeetEvent({
+    templateId: 'sprint-100m', group: 'male', scored: false,
+  }, admin);
+  assert.equal(missingVersion.ok, false);
+  assert.match(missingVersion.message, /版本无效/);
+  const eventKey = meetEventKey(meetId, 'sprint-100m', 'male');
+  const unchanged = await repo.sportsMeetEvents.getById(eventKey);
+  assert.equal(unchanged.scored, true);
+  assert.equal(unchanged.revision, 1);
+});
+
 test('不限人数与不限名额：入场式展示可以任意人数、任意队数', async () => {
   const world = await makeWorld();
   const { meetId, admin, enroll } = world;
@@ -125,7 +172,7 @@ test('不限人数与不限名额：入场式展示可以任意人数、任意�
   assert.equal(late.ok, false, '提交后意向入口应关闭（D25）');
 });
 
-test('删除项目：草稿可删，删完列表里不再出现，发布后拒绝', async () => {
+test('删除项目：草稿可删，发布后也可取消项目，列表不再出现', async () => {
   const world = await makeWorld();
   const { meetId, admin } = world;
   await meetService.configureMeetEvent({ templateId: 'sprint-100m', group: 'male' }, admin);
@@ -142,8 +189,8 @@ test('删除项目：草稿可删，删完列表里不再出现，发布后拒�
   await meetService.publishMeetRegistration(WINDOW, admin);
   const late = await meetService.removeMeetEvent(
     { eventKey: meetEventKey(meetId, 'sprint-200m', 'male') }, admin);
-  assert.equal(late.ok, false);
-  assert.match(late.message, /已发布报名/);
+  assert.equal(late.ok, true, late.message);
+  assert.equal((await meetService.getSportsMeet({}, admin)).data.events.length, 0);
 });
 
 test('代报学院列表：校管理员可读，学院部长被拒', async () => {

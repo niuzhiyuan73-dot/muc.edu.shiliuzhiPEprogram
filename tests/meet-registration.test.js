@@ -391,3 +391,21 @@ test('撤回前一名额后补报名，不覆盖仍有效的后一条名单', as
   assert.notEqual(third.data.entry._id,first.data.entry._id);
   assert.deepEqual(await repo.sportsMeetEntries.getById(second.data.entry._id),before);
 });
+
+test('取消项目释放个人兼项占用，但保留旧名单并禁止继续审批', async () => {
+  const { repo, meetId } = await makeWorld();
+  const events = ['100', '200', '400'].map(distance => eventKeyOf(meetId, `sprint-${distance}m`, 'male'));
+  for (const eventKey of events) {
+    assert.equal((await interest(repo, 'u_s1', meetId, eventKey)).ok, true);
+  }
+  const enroll = eventKey => submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s1'] });
+  const first = await enroll(events[0]);
+  assert.equal(first.ok, true);
+  assert.equal((await enroll(events[1])).ok, true);
+  assert.equal((await enroll(events[2])).ok, false);
+  const admin = await ctxOf(repo, 'u_admin', meetId);
+  assert.equal((await meetService.removeMeetEvent({ eventKey: events[0] }, admin)).ok, true);
+  const third = await enroll(events[2]);
+  assert.equal(third.ok, true, third.message);
+  assert.equal((await reg.reviewMeetEntry({ entryKey: first.data.entry._id, decision: 'approve' }, admin)).ok, false);
+});

@@ -95,7 +95,7 @@ Page({
     const editBasics = String(options.step || '') === '1';
     const now = new Date();
     this.update({
-      schoolId: session.getSchoolId() || 'muc',
+      schoolId: options.schoolId || session.getSchoolId() || 'muc',
       meetId,
       isContinue: Boolean(meetId),
       editBasics: Boolean(meetId) && editBasics,
@@ -178,6 +178,7 @@ Page({
       return {
         key: `${ev.templateId}|${ev.group}`,
         eventKey: ev.eventKey,
+        revision: Number(ev.revision || 0),
         templateId: ev.templateId,
         name: ev.name,
         group: ev.group,
@@ -186,6 +187,8 @@ Page({
         scoreType: ev.scoreType,
         members: Number(ev.members) || 0,
         membersUnlimited: Number(ev.members) === 0,
+        scored: ev.scored !== false,
+        pointsText: Array.isArray(ev.personalPoints) ? ev.personalPoints.join('/') : '',
         limit: Number(ev.perCollegeLimit) || 0,
         limitUnlimited: Number(ev.perCollegeLimit) === 0,
         limitUnit: unitOf(ev.entryForm),
@@ -290,6 +293,7 @@ Page({
     const row = {
       key,
       eventKey: meetEventKey(this.data.meetId, templateId, group),
+      revision: 0,
       templateId,
       name: template.name,
       group,
@@ -298,12 +302,15 @@ Page({
       scoreType: template.scoreType,
       members: template.fixedMembers || template.defaultMembers || 1,
       membersUnlimited: false,
+      scored: template.defaultScored !== false,
+      pointsText: '',
       limit: defaultLimit(template),
       limitUnlimited: false,
       limitUnit: unitOf(template.entryForm),
       fixedMembers: template.fixedMembers || null,
       isVersus: template.scoreType === 'versus',
       saved: false,
+      editVersion: 0,
     };
     picked.push(row);
     this.update({
@@ -314,12 +321,40 @@ Page({
     await this.persist(row);
   },
 
-  /** 把一行的当前设置写进草稿；失败时明确报出来，不吞掉 */
-  async persist(row) {
+  /** 同一项目串行保存；执行时读取最新行，避免在途旧快照覆盖新输入。 */
+  persist(row) {
+    const key = row.key;
+    const previous = this.saveQueues?.[key] || Promise.resolve();
+    const run = previous.catch(() => {}).then(() => {
+      const latest = this.data.picked.find(item => item.key === key);
+      return latest ? this.persistNow(latest) : true;
+    });
+    this.saveQueues = this.saveQueues || {};
+    this.saveQueues[key] = run.catch(() => {});
+    return run;
+  },
+
+  async persistNow(row) {
     // 这一步只写「项目怎么参加」：人数与限额。赛制（轮次/分组/签表）留到
     // 报名截止后的编排阶段——那时候才知道有多少人报名、要分几组。
+    const text = String(row.pointsText || '').trim();
+    const editVersion = Number(row.editVersion || 0);
+    const fields = text.split(/[/,，、\s]+/);
+    const personalPoints = text && fields.every(field => /^\d+$/.test(field))
+      ? fields.map(Number) : text ? [] : null;
+    // 前端先挡一次明显不合法的分表，避免只为一个格式错误发一次写请求。
+    if (Array.isArray(personalPoints) && (personalPoints.length !== 8
+      || personalPoints.some((value, index) => value > 1000 || (index > 0 && value > personalPoints[index - 1])))) {
+      const message = '1–8 名积分需填 8 个 0–1000 的整数，且不得递增';
+      this.markSaved(row.key, false, message, undefined, editVersion);
+      this.update({ savingKey: '', error: `${row.name}（${row.groupLabel}）：${message}` });
+      return false;
+    }
     const payload = {
       templateId: row.templateId,
+      expectedRevision: Number(row.revision || 0),
+      scored: row.scored,
+      personalPoints,
       group: row.group,
       members: row.entryForm === 'single'
         ? 1
@@ -329,28 +364,36 @@ Page({
 
     this.update({ savingKey: row.key, error: '' });
     try {
-      await this.client().configureMeetEvent(payload);
-      this.markSaved(row.key, true);
+      const result = await this.client().configureMeetEvent(payload);
+      const revision = Number(result?.event?.revision ?? result?.revision ?? 0);
+      this.markSaved(row.key, true, '', revision, editVersion);
       this.update({ savingKey: '' });
       return true;
     } catch (err) {
       const message = (err && err.message) || '保存失败';
-      this.markSaved(row.key, false, message);
+      this.markSaved(row.key, false, message, undefined, editVersion);
       this.update({ savingKey: '', error: `${row.name}（${row.groupLabel}）：${message}` });
       return false;
     }
   },
 
-  markSaved(key, saved, message = '') {
-    const picked = this.data.picked.map((row) => (row.key === key
-      ? { ...row, saved, saveError: message } : row));
+  markSaved(key, saved, message = '', revision, editVersion) {
+    const picked = this.data.picked.map((row) => {
+      if (row.key !== key) return row;
+      const sameVersion = Number(row.editVersion || 0) === Number(editVersion || 0);
+      return {
+        ...row,
+        ...(revision === undefined ? {} : { revision }),
+        ...(sameVersion ? { saved, saveError: message } : {}),
+      };
+    });
     this.update({ picked });
   },
 
   /** 改了一行之后：先写库，再刷新界面 */
   async applyChange(index, patch, { debounce = false } = {}) {
     const picked = [...this.data.picked];
-    const row = { ...picked[index], ...patch };
+    const row = { ...picked[index], ...patch, saved: false, editVersion: Number(picked[index].editVersion || 0) + 1 };
     picked[index] = row;
     this.update({ picked });
     if (!debounce) {
@@ -375,6 +418,23 @@ Page({
     if (!row || !Number.isFinite(value) || row.fixedMembers) return;
     const members = Math.max(0, Math.min(200, Math.trunc(value)));
     this.applyChange(index, { members, membersUnlimited: members === 0 }, { debounce: true });
+  },
+
+  onScoredChange(event) {
+    return this.applyChange(Number(event.currentTarget.dataset.index), { scored: event.detail.value });
+  },
+
+  onPointsInput(event) {
+    const index = Number(event.currentTarget.dataset.index);
+    const picked = this.data.picked.map((row, position) => position === index
+      ? { ...row, pointsText: event.detail.value, saved: false, editVersion: Number(row.editVersion || 0) + 1 } : row);
+    this.update({ picked });
+  },
+
+  onPointsBlur(event) {
+    const index = Number(event.currentTarget.dataset.index);
+    const row = this.data.picked[index];
+    if (row && !row.saved) return this.persist(row);
   },
 
   onLimitInput(event) {
@@ -419,7 +479,18 @@ Page({
     this.applyChange(Number(index), { [field]: next });
   },
 
-  /** 收尾：项目在勾选时就已写库，这里只校验有没有保存失败的 */
+  /** 等待所有项目的最新保存队列落定；期间新加入的编辑也继续等待。 */
+  async waitForSaveQueues() {
+    let pending = Object.values(this.saveQueues || {});
+    while (pending.length > 0) {
+      await Promise.all(pending);
+      const next = Object.values(this.saveQueues || {});
+      if (next.length === pending.length && next.every((queue, index) => queue === pending[index])) return;
+      pending = next;
+    }
+  },
+
+  /** 收尾：先等项目保存全部落定，再校验有没有保存失败的 */
   async onSubmit() {
     if (this.data.busy) return undefined;
     if (this.data.picked.length === 0) {
@@ -439,17 +510,20 @@ Page({
           if (row) await this.persist(row);
         }
       }
+      // 非防抖改动可能已经在途；不能只看 saved 快照，否则会把它们误判为失败并重复提交。
+      await this.waitForSaveQueues();
       const failed = this.data.picked.filter((row) => !row.saved);
       if (failed.length > 0) {
         // 逐项重试一次：多数是网络抖动，重试就能过
         for (const row of failed) await this.persist(row);
+        await this.waitForSaveQueues();
         const stillFailed = this.data.picked.filter((row) => !row.saved);
         if (stillFailed.length > 0) {
           this.update({ error: `还有 ${stillFailed.length} 项没有保存成功，请检查后重试` });
           return undefined;
         }
       }
-      return wx.redirectTo({ url: `/packageMeet/meet-detail/meet-detail?meetId=${this.data.meetId}` });
+      return wx.redirectTo({ url: `/packageMeet/meet-detail/meet-detail?meetId=${encodeURIComponent(this.data.meetId)}&schoolId=${encodeURIComponent(this.data.schoolId)}` });
     } finally {
       this.update({ busy: false });
     }

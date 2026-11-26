@@ -2,7 +2,7 @@
 const space = require('./association-space');
 const identity = require('./school-identity');
 const { loadSchoolEventListView } = require('./school-event-view');
-const { buildPointsRows, describeSeason } = require('./events-view');
+const { buildPointsRows, describeSeason, medalOf } = require('./events-view');
 const { formatPercent } = require('../shared/utils/format');
 const { USER_STATUS } = require('../shared/utils/constants');
 
@@ -24,7 +24,7 @@ async function loadSchoolEventsPanelView(options) {
   // 【只取前 50 名】（2026-10-29 第十二轮审计）
   // 面板只摆前 10 与「我」，先前 `getSchoolMemberStats({})` 把全校每人的积分行
   // 整份下发（2000 人 = 2000 行），前端再全量排序取前十。现在服务端排序后只回
-  // 前 50 与本人在全榜的名次：前 10 用来展示，50 用来支撑面板内的本地搜索。
+  // 前 50 与本人在全榜的名次：面板展示前 10，关键词搜索另外发起分页请求。
   const POINTS_FETCH = 50;
   const [personal, stats, season] = await Promise.all([
     loadSchoolEventListView({ ...scope, actorId, limit: Math.max(1, Math.min(listLimit, 20)) }),
@@ -41,7 +41,7 @@ async function loadSchoolEventsPanelView(options) {
   const events = personal.events.slice(0, listLimit);
   const eventTotal = personal.eventTotalAll;
   return {
-    seasonText: describeSeason(season.season), rows, allRows, total,
+    actorId, seasonText: describeSeason(season.season), rows, allRows, total,
     hasMore: total > rows.length, empty: !total,
     playerCountText: total > 10 ? `前 10 名 · 共 ${total} 人` : `${total} 人上榜`,
     emptyNote: '本赛季还没有积分记录',
@@ -53,4 +53,17 @@ async function loadSchoolEventsPanelView(options) {
   };
 }
 
-module.exports = { loadSchoolEventsPanelView };
+async function searchSchoolPoints(api, query, actorId) {
+  const page = await api.getSchoolMemberStats(query);
+  if (!page.ok) return page;
+  const ranks = new Map(page.rows.map(row => [row.userId, row.rank]));
+  const rows = buildPointsRows(page.rows.map(row => ({
+    ...row, _id: row.userId, status: USER_STATUS.ACTIVE,
+  })), new Map(), actorId).map(row => ({
+    ...row, rank: ranks.get(row.userId),
+    medal: medalOf(ranks.get(row.userId)), detailText: '赛事与训练积分',
+  }));
+  return { ...page, rows };
+}
+
+module.exports = { loadSchoolEventsPanelView, searchSchoolPoints };

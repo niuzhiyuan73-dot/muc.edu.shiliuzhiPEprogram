@@ -8,7 +8,7 @@ const { canManageMeet } = require('./meet-permission');
 const { legacyRoleOf } = require('./school-actor');
 const { canConfirm, needsScore } = require('../../shared/services/match-record');
 const { formatDateTime } = require('../../shared/utils/format');
-const { meetPublicationKey, meetResultRowKey } = require('../../shared/utils/meet-scope');
+const { meetPublicationKey, meetResultRowKey, meetCollegeKey } = require('../../shared/utils/meet-scope');
 const { SOURCES, DIRECTIONS, PAGE_MAX } = require('./personal-sports-query');
 const ok = data => ({ ok: true, data });
 const refuse = message => ok({ ok: false, message, resetRequired: true });
@@ -102,15 +102,21 @@ function baseItem(source, row, section, auth, ctx) {
   } else if (['meetSchedule', 'meetJudge', 'judgeDraft', 'meetResult'].includes(source)) {
     const slot = row.hubSession;
     item.key = source === 'meetResult' ? `passport:meet:${meetResultRowKey(row.publicationKey, row.entryKey)}` : source === 'judgeDraft' ? `tasks:judge:${row._id}` : `schedule:meet:${slot._id}`;
-    item.title = `${row.hubMeet.name || '运动会'} · ${event?.name || '项目'}`;
+    item.title = `${row.hubMeet?.name || '运动会'} · ${event?.name || '项目'}`;
+    if (source === 'meetResult') {
+      item.historicalSchoolId = row.schoolId;
+      item.schoolName = row.hubPublication.schoolName || '';
+      item.historicalCollegeId = row.collegeId;
+      item.historicalMeetId = row.meetId;
+    }
     item.subtitle = source === 'meetResult' ? row.hubPublication.roundLabel || '' : [slot?.roundLabel || slot?.round, slot?.index ? `第 ${slot.index} 场` : ''].filter(Boolean).join(' · ');
     item.roles = [source === 'meetSchedule' ? '参赛' : source === 'meetResult' ? '正式成绩记录' : '裁判'];
     item.state = source === 'judgeDraft' ? '裁判成绩待提交' : source === 'meetResult' ? '已发布' : slot?.status === 'running' ? '进行中' : '已排期';
-    item.location = slot?.venue || row.hubMeet.location || '';
-    item.proof = source === 'meetResult' ? (row.hubPublication.official ? '已发布正式成绩' : '已发布分组成绩') : '';
+    item.location = slot?.venue || row.hubMeet?.location || '';
+    item.proof = source === 'meetResult' ? (row.hubPublication.official !== false ? '已发布正式成绩' : '已发布分组成绩') : '';
     item.rank = source === 'meetResult' && Number.isInteger(row.rank) && row.rank > 0 ? row.rank : null;
-    item.honor = Boolean(item.rank && item.rank <= 3 && row.hubPublication.official);
-    item.target = { kind: source === 'meetJudge' || source === 'judgeDraft' ? 'meet_score' : 'meet_detail', meetId: row.meetId, sessionKey: slot?._id || row.sessionKey || '', eventKey: row.eventKey };
+    item.honor = Boolean(item.rank && item.rank <= 3 && row.hubPublication.official !== false);
+    item.target = { kind: source === 'meetJudge' || source === 'judgeDraft' ? 'meet_score' : 'meet_detail', meetId: row.meetId, ...(source === 'meetResult' ? { schoolId: row.schoolId } : {}), sessionKey: slot?._id || row.sessionKey || '', eventKey: row.eventKey };
   } else if (source === 'personalHonor') {
     const result = (row.results || []).find(record => record.userId === auth.userId);
     if (!result || !Number.isInteger(Number(result.placement)) || Number(result.placement) < 1) return null;
@@ -138,14 +144,34 @@ function baseItem(source, row, section, auth, ctx) {
 async function hydrate(items, ctx) {
   const users = [...new Set(items.flatMap(item => [...(item.playersA || []), ...(item.playersB || [])]))];
   const teams = [...new Set(items.flatMap(item => [item.teamA, item.teamB]).filter(Boolean))];
-  const [accounts, teamDocs] = await Promise.all([
+  const historical = items.filter(item => item.historicalSchoolId);
+  const schoolIds = [...new Set(historical.map(item => item.historicalSchoolId))];
+  const collegeKeys = [...new Set(historical.filter(item => item.historicalCollegeId)
+    .map(item => meetCollegeKey(item.historicalMeetId, item.historicalCollegeId)))];
+  const [accounts, teamDocs, schoolDocs, collegeDocs] = await Promise.all([
     users.length ? ctx.repo.users.listByIds(users) : [],
     Promise.all(teams.map(id => ctx.repo.teams.getById(id))),
+    Promise.all(schoolIds.map(id => ctx.repo.schools.getById(id))),
+    Promise.all(collegeKeys.map(id => ctx.repo.sportsMeetColleges.getById(id))),
   ]);
   const names = new Map(accounts.map(row => [row._id, row.nickName || '会员']));
   const teamNames = new Map(teamDocs.filter(row => row && row.schoolId === ctx.schoolId).map(row => [row._id, { name: row.name || '球队', association: row.association }]));
+  const schoolById = new Map(schoolDocs.filter(Boolean).map(row => [row._id, row]));
+  const collegeById = new Map(collegeDocs.filter(Boolean).map(row => [row._id, row]));
   return items.map(item => {
     const result = { ...item };
+    if (item.historicalSchoolId) {
+      const school = schoolById.get(item.historicalSchoolId);
+      const college = item.historicalCollegeId
+        && collegeById.get(meetCollegeKey(item.historicalMeetId, item.historicalCollegeId));
+      result.schoolName = item.schoolName || school?.name || school?.shortName || item.historicalSchoolId;
+      result.collegeName = college?.schoolId === item.historicalSchoolId
+        ? college.name || item.historicalCollegeId : item.historicalCollegeId;
+      result.subtitle = [result.schoolName, result.collegeName, item.subtitle].filter(Boolean).join(' · ');
+      delete result.historicalSchoolId;
+      delete result.historicalCollegeId;
+      delete result.historicalMeetId;
+    }
     if (item.playersA) result.opponents = `${item.playersA.map(id => names.get(id) || '会员').join(' / ')} 对 ${item.playersB.map(id => names.get(id) || '会员').join(' / ')}`;
     if (item.teamA) result.opponents = [item.teamA, item.teamB].map(id => teamNames.get(id)?.association === item.association ? teamNames.get(id).name : '球队').join(' 对 ');
     result.projectName = item.association === 'meet' ? '运动会' : item.association ? getAssociation(item.association).sportName : '学校事务';

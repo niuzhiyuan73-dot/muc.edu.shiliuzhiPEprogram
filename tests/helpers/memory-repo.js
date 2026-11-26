@@ -29,6 +29,7 @@ const { memoryMatchPage } = require('../../src/server/services/match-list-query'
 const { fieldValues } = require('../../src/server/services/scoped-team-reads');
 const { memoryDirectoryPage, memoryDirectoryCount } = require('../../src/server/services/account-directory');
 const { memoryPersonalPage } = require('../../src/server/services/personal-sports-query');
+const { memorySchoolReadIO } = require('../../src/mock/school-memory-read-io');
 
 function clone(doc) {
   return doc === null || typeof doc !== 'object' ? doc : { ...doc };
@@ -397,6 +398,7 @@ function createMemoryRepo(seed = {}) {
       cmd: command,
       memberPage: async (scope, options) => memoryDirectoryPage(list('schoolMembers'), list('users'), scope, options),
       memberCount: async (scope, options) => memoryDirectoryCount(list('schoolMembers'), list('users'), scope, options),
+      ...memorySchoolReadIO(repo, list),
       personalPage: async (source, auth, query) => memoryPersonalPage(list, source, auth, query),
       matchPage: async (scope, options) => memoryMatchPage(list('matches'), scope, options),
       read,

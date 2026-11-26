@@ -50,11 +50,14 @@ async function collegeNamesOf(ctx) {
 async function getMeetStandings(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
 
-  const [meet, standings, scope, publications] = await Promise.all([
+  const scoped = ctx.repo.forMeet(scopeOf(ctx));
+  const [meet, standings, scope, participantCounts, awardeeCounts, officialCount] = await Promise.all([
     ctx.repo.sportsMeets.getById(ctx.meetId),
     ctx.repo.forMeet(scopeOf(ctx)).sportsMeetStandings.list(),
     ctx.repo.forMeet(scopeOf(ctx)).sportsMeetColleges.list(),
-    ctx.repo.forMeet(scopeOf(ctx)).sportsMeetPublications.list(),
+    scoped.sportsMeetEntries.participantCountsByCollege(),
+    scoped.sportsMeetPublications.awardeeCountsByCollege(),
+    scoped.sportsMeetPublications.countOfficial(),
   ]);
   const names = new Map();
   for (const row of scope) {
@@ -94,6 +97,8 @@ async function getMeetStandings(payload = {}, ctx) {
     gold: row.gold,
     silver: row.silver,
     bronze: row.bronze,
+    participantCount: Number(participantCounts[collegeId]) || 0,
+    awardeeCount: Number(awardeeCounts[collegeId]) || 0,
     updatedAt: row.updatedAt,
   }))
     .sort((a, b) => b.total - a.total
@@ -119,7 +124,7 @@ async function getMeetStandings(payload = {}, ctx) {
     meetName: meet.name || '',
     // 「有没有正式成绩」看正式发布记录，不看榜上行数：报了名还没发成绩时，
     // 参与范围内的学院都以 0 分上榜，但页面要显示「总榜暂未生成」。
-    published: publications.some((doc) => doc && doc.meetId === ctx.meetId && doc.official !== false),
+    published: officialCount > 0,
     total: ranked.length,
     offset,
     limit,
@@ -152,7 +157,7 @@ async function getMyMeetHonors(payload = {}, ctx) {
   const limit = Math.min(PAGE_MAX, Math.max(1, Number(payload.limit) || 50));
 
   const honors = publications
-    .filter(doc => doc.status === 'published' && doc.official !== false)
+    .filter(doc => doc.status === 'published' && doc.official !== false && eventOf.has(doc.eventKey))
     .flatMap(doc => (doc.rows || []).map(row => ({
       ...row, schoolId: ctx.schoolId, meetId: ctx.meetId,
       eventKey: doc.eventKey, publishedAt: doc.publishedAt,

@@ -78,8 +78,8 @@ const DAILY_LIMITS = Object.freeze({ read: 4000, write: 1500 });
 const ACTION_READ_COST = Object.freeze({
   // 整校名册 + 全部账号：平铺模式最贵；countOnly / page / userIds 分支在 readCostOf 里降档
   listSchoolMembers: 40,
-  // 榜单（TopN + 计数）与名册批读
-  getSchoolRanking: 5,
+  // 榜单（有效评级分页 + 名次计数）：默认加载在库内跑联接与计数，已不是 TopN 点读
+  getSchoolRanking: 20,
   getSchoolMemberStats: 30,
   // 球队列表：teams + teamMembers 两份整表
   listTeams: 30,
@@ -151,6 +151,10 @@ function readCostOf(action, payload) {
   if (action === 'listSchoolMembers' && payload
     && (payload.countOnly === true || payload.page === true
       || (Array.isArray(payload.userIds) && payload.userIds.length > 0))) return 1;
+  // 关键词搜索是「边界点读 + 分页 + 条件计数」三次聚合，积分榜未物化时每行还有
+  // 两份 lookup 子查询；按 40 点计，避免最贵的读接口与点读同价。
+  if (action === 'getSchoolRanking' && typeof payload?.keyword === 'string' && payload.keyword.trim()) return 40;
+  if (action === 'getSchoolMemberStats' && typeof payload?.keyword === 'string' && payload.keyword.trim()) return 40;
   if (action === 'getSchoolMemberStats' && payload
     && Array.isArray(payload.userIds) && payload.userIds.length > 0) return 2;
   return base;

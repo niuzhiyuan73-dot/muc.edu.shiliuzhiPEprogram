@@ -219,6 +219,50 @@ test('聚合 —— 公告超过单页限量时如实带 hasMore，概况赛事�
   assert.strictEqual(view.summary.matchCount, 5 * assocCount);
 });
 
+test('聚合 —— 降级链路公告故障返回错误标记，不再缓存成空公告', async () => {
+  const base = fakeClient({ events: [], matchTotal: 0, memberTotal: 3 });
+  const client = { forScope: scope => ({ ...base.forScope(scope),
+    async listSchoolAnnouncements() { throw new Error('网络暂不可用'); },
+  }) };
+  const view = await loadSchoolHomeView({ schoolId: 'muc', viewerId: 'u06', client, useBff: false });
+  assert.strictEqual(view.announcementError, true);
+  assert.deepStrictEqual(view.announcements.rows, []);
+  assert.strictEqual(view.summary.memberCount, 3);
+});
+
+test('聚合 —— 公告无权限单独标记，不伪装成空公告', async () => {
+  const base = fakeClient({ events: [], matchTotal: 0, memberTotal: 3 });
+  const client = { forScope: scope => ({ ...base.forScope(scope),
+    async listSchoolAnnouncements() { return { ok: false, message: '没有读取协会空间的权限' }; },
+  }) };
+  const view = await loadSchoolHomeView({ schoolId: 'muc', viewerId: 'u06', client, useBff: false });
+  assert.strictEqual(view.announcementError, true);
+  assert.strictEqual(view.announcementRefused, true);
+  assert.deepStrictEqual(view.announcements.rows, []);
+  assert.strictEqual(view.summary.memberCount, 3);
+});
+
+test('聚合 —— BFF 路径透传跨校公告无权限标记', async () => {
+  const view = await loadSchoolHomeView({
+    schoolId: 'buaa',
+    viewerId: 'u06',
+    useBff: true,
+    identityClient: {
+      async getSchoolHomeSummary() {
+        return {
+          ok: true,
+          announcements: { announcements: [], total: 0, hasMore: false },
+          upcomingEvents: [],
+          announcementRefused: true,
+          summary: null,
+        };
+      },
+    },
+  });
+  assert.strictEqual(view.announcementRefused, true);
+  assert.deepStrictEqual(view.announcements.rows, []);
+});
+
 test('聚合 —— 单协会读失败跳过，其余协会照常聚合（公告不受影响）', async () => {
   const announcements = [{
     announcementId: 'a1', title: '停训通知', content: '',

@@ -34,8 +34,8 @@
 
 const {
   MEET_STATUS,
-  meetScoreKey, meetJudgeKey, meetPublicationKey, meetResultRowKey, meetStandingKey,
-  listAliveEvents,
+  meetScoreKey, meetJudgeKey, meetPublicationKey, meetResultRowKey,
+  listAliveEvents, isEventAlive,
 } = require('../../shared/utils/meet-scope.js');
 const { MEET_SCORE_TYPE } = require('../../shared/services/meet-event-catalog.js');
 const { normalizeMeasure, formatMeasure } = require('../../shared/services/meet-measure.js');
@@ -46,7 +46,7 @@ const { matchesOf, roundNoOf } = require('./meet-advance-service.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const { collegeKey } = require('../../shared/utils/school.js');
 const {
-  unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment,
+  updateMeetStandings, changedStandingCollegeCount, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment,
 } = require('./meet-consistency.js');
 const { runVersionedBatchJob } = require('./versioned-batch-job.js');
 const { meetReadable, canManageMeet, canPublishMeetResult } = require('./meet-permission.js');
@@ -59,7 +59,7 @@ const refused = (message, extra = {}) => ({ ok: false, message, ...extra });
 /** 4.2 默认名次分表（个人）；团体 ×2（D72） */
 const PERSONAL_POINTS = Object.freeze([9, 7, 6, 5, 4, 3, 2, 1]);
 const TEAM_MULTIPLIER = 2;
-const SCORED_RANKS = PERSONAL_POINTS.length;
+const PUBLISH_STANDING_COLLEGE_MAX = 40;
 
 const SCORE_STATE = Object.freeze({ DRAFT: 'draft', SUBMITTED: 'submitted' });
 const ROW_STATUS = Object.freeze({ RESULT: 'result', VOID: 'void' });
@@ -152,9 +152,10 @@ const toIso = (now) => (now instanceof Date ? now.toISOString() : String(now));
 const scopeOf = (ctx) => ({ schoolId: ctx.schoolId, meetId: ctx.meetId });
 
 /** 名次分：只对「计分」项目、且名次在录取范围内计分 */
-function pointsOf(rank, scored, entryForm) {
-  if (!scored || !Number.isInteger(rank) || rank < 1 || rank > SCORED_RANKS) return 0;
-  const base = PERSONAL_POINTS[rank - 1];
+function pointsOf(rank, scored, entryForm, personalPoints) {
+  const points = personalPoints || PERSONAL_POINTS;
+  if (!scored || !Number.isInteger(rank) || rank < 1 || rank > points.length) return 0;
+  const base = points[rank - 1];
   return entryForm === 'team' ? base * TEAM_MULTIPLIER : base;
 }
 
@@ -242,6 +243,7 @@ async function entryLabels(ctx, entries) {
 
 /** 我的裁判任务里，某个场次需要录哪些参赛记录 */
 async function getMeetSessionScores(payload = {}, ctx) {
+  if (ctx.meet?.status === 'deleted') return refused('运动会已删除');
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
   const scope = scopeOf(ctx);
   const sessionKey = String(payload.sessionKey || '').trim();
@@ -277,8 +279,18 @@ async function getMeetSessionScores(payload = {}, ctx) {
     meetRepo.sportsMeetJudgeAssignments.listBySession(sessionKey),
   ]);
   const doc = event.find((row) => row._id === session.eventKey);
-  // 胜负项目没有分数可录：让裁判看到「这场由谁判胜」，而不是把他带到录分框前再报错
-  if (doc && doc.scoreType === MEET_SCORE_TYPE.VERSUS) {
+  if (!doc) return refused('项目组别不存在或已取消');
+  const isAdmin = canPublishMeetResult(ctx);
+  // 本项目有哪些场次：判「我被指派到本项目任一场次」用（连续几个项目同一批裁判
+  // 时不逐场指派，按项目内默认就是同一组人）。
+  const eventSessions = new Map(sessions.map(item => [item._id, item]));
+  const authorized = isAdmin || myAssignments.some(row => row.status === 'active' && row.judgeId === ctx.actorId
+    && isCurrentJudgeAssignment(eventSessions.get(row.sessionKey), row));
+  if (!authorized) {
+    return ok({ session: { sessionKey, eventKey: session.eventKey }, items: [], canEnter: false });
+  }
+  // 胜负项目没有分数可录：让裁判看到「这场由谁判胜」，而不是把他带到录分框前再报错。
+  if (doc.scoreType === MEET_SCORE_TYPE.VERSUS) {
     return ok({
       session: {
         sessionKey, eventKey: session.eventKey, round: session.round,
@@ -294,15 +306,7 @@ async function getMeetSessionScores(payload = {}, ctx) {
     });
   }
 
-  const isAdmin = canManageMeet(ctx);
-  const docEvent = doc || {};
-  // 本项目有哪些场次：判「我被指派到本项目任一场次」用（连续几个项目同一批裁判
-  // 时不逐场指派，同项目内默认就是同一组人）。
-  const eventSessions = new Map(sessions.map(item => [item._id, item]));
-  if (!isAdmin && !myAssignments.some(row => row.status === 'active' && row.judgeId === ctx.actorId
-    && isCurrentJudgeAssignment(eventSessions.get(row.sessionKey), row))) {
-    return ok({ session: { sessionKey, eventKey: session.eventKey }, items: [], canEnter: false });
-  }
+  const docEvent = doc;
   // 预赛分组的场次只列本组的人：把全项目的人都摆到「预赛第 2 组」的录分页上，
   // 裁判必然会录错行。没有 entryKeys 的场次（直接决赛）才是全项目。
   const assigned = Array.isArray(session.entryKeys) && session.entryKeys.length > 0
@@ -374,7 +378,7 @@ async function saveMeetJudgeScore(payload = {}, ctx) {
   // 说清楚原因，别让裁判以为点错了场次。
   if (session.voidedAt) return refused('该场次已因重新抽签作废，请刷新后从任务列表进入新场次');
     const event = await tx.sportsMeetEvents.getById(session.eventKey);
-    if (!event) return refused('项目组别不存在');
+    if (!isEventAlive(event)) return refused('项目组别不存在或已取消');
     if (event.scoreType === MEET_SCORE_TYPE.VERSUS) {
       return refused('胜负项目不录入数值成绩，名次由签表自动产生');
     }
@@ -391,7 +395,7 @@ async function saveMeetJudgeScore(payload = {}, ctx) {
     const assignment = await tx.sportsMeetJudgeAssignments.getById(
       meetJudgeKey(ctx.meetId, sessionKey, ctx.actorId),
     );
-    const isAdmin = canManageMeet(ctx);
+    const isAdmin = canPublishMeetResult(ctx);
     if (!isAdmin && (!isCurrentJudgeAssignment(session, assignment) || assignment.status !== 'active')) {
       return refused('你不是该场次的裁判');
     }
@@ -442,7 +446,7 @@ async function submitMeetJudgeScore(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!meetReadable(fresh) || !liveMeet(fresh)) return refused('账号或运动会已失效');
-    const isAdmin = canManageMeet(fresh);
+    const isAdmin = canPublishMeetResult(fresh);
     const judgeId = isAdmin && payload.judgeId ? String(payload.judgeId) : fresh.actorId;
     const session = await tx.sportsMeetSessions.getById(sessionKey);
     const entry = await tx.sportsMeetEntries.getById(entryKey);
@@ -454,7 +458,7 @@ async function submitMeetJudgeScore(payload = {}, ctx) {
       return refused('你不是该场次的有效裁判');
     }
     const event = await tx.sportsMeetEvents.getById(session.eventKey);
-    if (!event || (event.rounds === 'heat_final' && !(session.entryKeys || []).length)) return refused('请先完成分组或晋级');
+    if (!isEventAlive(event) || (event.rounds === 'heat_final' && !(session.entryKeys || []).length)) return refused('请先完成分组或晋级');
     const publication = await tx.sportsMeetPublications.getById(meetPublicationKey(fresh.meetId, event._id,
       event.rounds === 'final' ? 'all' : sessionKey));
     if (publication && !isAdmin) return refused('成绩已发布，仅管理员可以更正并重新发布');
@@ -476,8 +480,9 @@ async function submitMeetJudgeScore(payload = {}, ctx) {
  * 不写库，发布前给管理员看。
  */
 async function getMeetResultPreview(payload = {}, ctx) {
+  if (ctx.meet?.status === 'deleted') return refused('运动会已删除');
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
-  if (!canManageMeet(ctx)) return refused('只有校级管理员及以上可以预览汇总');
+  if (!canPublishMeetResult(ctx)) return refused('只有校级管理员及以上或本届总裁判可以预览汇总');
   const scope = scopeOf(ctx);
   const eventKey = String(payload.eventKey || '').trim();
   if (!eventKey) return refused('请指定项目组别');
@@ -491,7 +496,7 @@ async function getMeetResultPreview(payload = {}, ctx) {
     ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetJudgeAssignments.listByProject(eventKey),
   ]);
-  if (!event || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
+  if (!isEventAlive(event) || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
 
   const own = sessions
     .filter((doc) => doc.eventKey === eventKey && !doc.voidedAt)
@@ -653,7 +658,7 @@ async function publishMeetResults(payload = {}, ctx) {
     ctx.repo.forMeet(scope).sportsMeetPublications.listByProject(eventKey),
   ]);
   if (!isAlive(meet) || meet.schoolId !== ctx.schoolId) return refused('运动会不存在或已删除');
-  if (!event || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
+  if (!isEventAlive(event) || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
 
   const ownSessions = sessions
     .filter((doc) => doc.eventKey === eventKey && !doc.voidedAt)
@@ -737,7 +742,7 @@ async function publishMeetResults(payload = {}, ctx) {
         entryKey: entry._id, collegeId: entry.collegeId, userIds: entry.userIds,
         value: null, rank: isVoid ? null : row.rank,
         status: isVoid ? ROW_STATUS.VOID : ROW_STATUS.RESULT,
-        points: isVoid ? 0 : pointsOf(row.rank, event.scored, event.entryForm),
+        points: isVoid ? 0 : pointsOf(row.rank, event.scored, event.entryForm, event.personalPoints),
       });
     }
     // 编排之后才通过审核、没进签表的记录：不给名次，避免「没比赛却有分」
@@ -811,13 +816,27 @@ async function publishMeetResults(payload = {}, ctx) {
     }
     for (const row of rankRows(live, event.order)) {
       // 预赛只排名次、不计学院分：决赛才产生积分
-      row.points = official ? pointsOf(row.rank, event.scored, event.entryForm) : 0;
+      row.points = official ? pointsOf(row.rank, event.scored, event.entryForm, event.personalPoints) : 0;
       rows.push(row);
     }
   }
 
   const publicationKey = meetPublicationKey(ctx.meetId, eventKey, sessionKey);
   const current = publications.find((doc) => doc._id === publicationKey);
+  const rowDigest = rows.map((row) => ({
+    entryKey: row.entryKey,
+    collegeId: row.collegeId,
+    userIds: Array.isArray(row.userIds) ? [...row.userIds] : [],
+    value: row.value === undefined ? null : row.value,
+    rank: row.rank,
+    points: row.points,
+    status: row.status,
+  }));
+  const oldRows = Array.isArray(current && current.rows) ? current.rows : [];
+  const changedColleges = changedStandingCollegeCount(oldRows, rowDigest);
+  if (official && changedColleges > PUBLISH_STANDING_COLLEGE_MAX) {
+    return refused(`本次发布需要更新 ${changedColleges} 个学院总榜，超过单次处理上限，请联系技术支持处理`);
+  }
 
   // 事务里只做两件必须原子的事：给成绩「挂牌」（发布快照）与把学院总榜改到位。
   // 结果行与荣誉是**派生索引**，放到事务之后分批写（见 writeMeetResultDetail）——
@@ -838,7 +857,7 @@ async function publishMeetResults(payload = {}, ctx) {
     const now = toIso(fresh.now);
     const version = (latest ? Number(latest.version) || 0 : 0) + 1;
     const rules = {
-      personalPoints: [...PERSONAL_POINTS],
+      personalPoints: [...(event.personalPoints || PERSONAL_POINTS)],
       teamMultiplier: TEAM_MULTIPLIER,
       tieRanking: 'competition',
       average: 'trim-extremes',
@@ -846,23 +865,10 @@ async function publishMeetResults(payload = {}, ctx) {
       ...(isVersus ? { format } : {}),
       ...(official ? {} : { advance: event.advance || null }),
     };
-    // rows 摘要随发布存档：下次重发时要靠它把旧学院的分减回去。
-    // 不存档的话，「无痕更正」发一次就把学院总分翻一倍——结果行被同主键覆盖，
-    // 旧值无从得知，而总榜是累加出来的。
-    // `value` 也一并存档：明细索引还没写完的那一小段窗口里，展示要靠这份快照
-    // 兜底（见 meet-consistency.publishedRowsOf），少了它成绩值会显示成「—」。
-    const rowDigest = rows.map((row) => ({
-      entryKey: row.entryKey,
-      collegeId: row.collegeId,
-      userIds: Array.isArray(row.userIds) ? [...row.userIds] : [],
-      value: row.value === undefined ? null : row.value,
-      rank: row.rank,
-      points: row.points,
-      status: row.status,
-    }));
     await tx.sportsMeetPublications.set(publicationKey, {
       schoolId: fresh.schoolId, meetId: fresh.meetId, eventKey,
       version, status: 'published', rules,
+      schoolName: latest?.schoolName || fresh.school?.name || fresh.school?.shortName || '',
       sessionKey,
       round: isVersus ? 'versus' : (aggregateFinal ? 'final' : session.round),
       roundLabel: isVersus
@@ -877,49 +883,12 @@ async function publishMeetResults(payload = {}, ctx) {
       reason: String(payload.reason || '').slice(0, 100),
     });
 
-    // 上一版的行摘要：重发时要靠它把旧学院的分减回去，也要靠它作废已失效的荣誉。
-    const oldRows = Array.isArray(latest && latest.rows) ? latest.rows : [];
-
     // 学院总分与个人荣誉：**只在正式成绩发布时**更新。
     // 预赛的名次是组内排名，不是奖牌名次，计进去会让总榜出现一批假金牌。
     if (official) {
-      const delta = new Map();
-      const bump = (collegeId, sign, row) => {
-        const key = String(collegeId || '');
-        if (!key) return;
-        const cur = delta.get(key) || { points: 0, gold: 0, silver: 0, bronze: 0 };
-        cur.points += sign * Number(row.points || 0);
-        if (Number(row.rank) === 1) cur.gold += sign;
-        if (Number(row.rank) === 2) cur.silver += sign;
-        if (Number(row.rank) === 3) cur.bronze += sign;
-        delta.set(key, cur);
-      };
-      // 旧行先减、新行后加：净额为 0 的学院一次都不用写
-      for (const row of oldRows) bump(row.collegeId, -1, row);
-      for (const row of rowDigest) bump(row.collegeId, 1, row);
-
-      const standingEntries = [];
-      for (const [collegeId, change] of delta) {
-        // 重发同样结果时绝大多数学院净额为 0，跳过可以省掉一半读写
-        if (!change.points && !change.gold && !change.silver && !change.bronze) continue;
-        const key = meetStandingKey(fresh.meetId, collegeId);
-        const doc = await tx.sportsMeetStandings.getById(key);
-        standingEntries.push({ key, collegeId, change, doc });
-      }
-      for (const { key, collegeId, change, doc } of standingEntries) {
-        const base = doc || {
-          _id: key, schoolId: fresh.schoolId, meetId: fresh.meetId, collegeId,
-          total: 0, gold: 0, silver: 0, bronze: 0, createdAt: now, updatedAt: now,
-        };
-        await tx.sportsMeetStandings.set(key, {
-          ...base,
-          total: Number(base.total || 0) + change.points,
-          gold: Number(base.gold || 0) + change.gold,
-          silver: Number(base.silver || 0) + change.silver,
-          bronze: Number(base.bronze || 0) + change.bronze,
-          updatedAt: now,
-        });
-      }
+      await updateMeetStandings(tx, {
+        schoolId: fresh.schoolId, meetId: fresh.meetId, oldRows, newRows: rowDigest, now,
+      });
     }
 
     // 多枪项目的发布键是 'all'，没有对应指派记录，要回到各场次上取人数
@@ -1062,7 +1031,8 @@ async function getPublishedResults(payload = {}, ctx) {
     ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey),
     ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
   ]);
-  const mine = publications.filter((doc) => doc.eventKey === eventKey);
+  if (!isEventAlive(event)) return refused('项目组别不存在或已取消');
+  const mine = publications.filter((doc) => doc.eventKey === eventKey && doc.status === 'published');
   if (mine.length === 0) return ok({ published: false, eventKey, rounds: [] });
 
   const labelOf = new Map(sessions.map((doc) => [doc._id, doc.roundLabel || doc.round]));

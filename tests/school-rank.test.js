@@ -462,9 +462,9 @@ describe('榜单展示形状 —— 旧栈 loadRankView 的 S2 对应', () => {
   }
 
   /** 造一份超过 TOP_LIMIT 的男单榜：demo_muc_member + 12 位男会员，人人都出场过 */
-  async function bigFixture() {
+  async function bigFixture(size = 12) {
     const repo = fixture();
-    for (let i = 1; i <= 12; i += 1) {
+    for (let i = 1; i <= size; i += 1) {
       const id = `rank_big_${i}`;
       await addMale(repo, id);
       // 每人都与 demo_muc_member 打一场并落败：人人有场次，名次排在其后
@@ -544,6 +544,66 @@ describe('榜单展示形状 —— 旧栈 loadRankView 的 S2 对应', () => {
     // 显示行就是完整榜单的前 TOP_LIMIT 条，名次原样带过来
     assert.deepEqual(board.rows.map(row => row.rank),
       board.allRows.slice(0, TOP_LIMIT).map(row => row.rank));
+  });
+
+  test('服务端全榜搜索分页保留第 50 名之后的名次', async () => {
+    const repo = await bigFixture(55);
+    const project = RANK_PROJECT.MEN_SINGLES;
+    const found = [];
+    let cursor = '';
+    do {
+      const result = await call(repo, 'getSchoolRanking', { project, keyword: 'rank_big_', cursor });
+      assert.ok(result.rows.length <= 20);
+      assert.equal(result.total, 55);
+      found.push(...result.rows);
+      cursor = result.nextCursor;
+    } while (cursor);
+    assert.equal(new Set(found.map(row => row.userId)).size, 55);
+    assert.ok(found.some(row => row.rank > 50));
+    assert.ok(found.filter(row => row.rank > 3).every(row => row.medal === ''), '第 50 名以外搜索页不得误发奖牌');
+    assert.deepEqual(found.map(row => row.rank), found.map(row => row.rank).sort((a, b) => a - b));
+  });
+
+  test('榜内本人加载默认榜单与积分榜不再重复查询个人位置', async () => {
+    const repo = await bigFixture(12);
+    await repo.events.set('ev_in_top', {
+      _id: 'ev_in_top', schoolId: 'muc', association: 'pkb', title: '榜内积分赛',
+      status: 2, matchType: MATCH_TYPE.SINGLES, level: 1,
+      startTime: at(-3 * HOUR), finishedAt: at(-3 * HOUR),
+      results: [{ userId: 'demo_muc_member', placement: 1 }],
+    });
+    const calls = [];
+    const rawForScope = repo.forScope;
+    repo.forScope = (input) => {
+      const surface = rawForScope(input);
+      for (const [target, method] of [
+        [surface.memberRatings, 'getEffectiveRating'],
+        [surface.schoolMembers, 'getPointsPosition'],
+      ]) {
+        const orig = target[method];
+        target[method] = (...args) => { calls.push(method); return orig.apply(target, args); };
+      }
+      return surface;
+    };
+    const ranking = await call(repo, 'getSchoolRanking', { project: RANK_PROJECT.MEN_SINGLES });
+    assert.ok(ranking.me && ranking.me.rank <= 50);
+    const stats = await call(repo, 'getSchoolMemberStats', { top: 50 });
+    assert.ok(stats.me && stats.me.rank <= 50);
+    assert.deepEqual(calls, []);
+  });
+
+  test('搜索游标边界改名后拒绝旧游标，避免重复或漏人', async () => {
+    const repo = await bigFixture(55);
+    const project = RANK_PROJECT.MEN_SINGLES;
+    const first = await call(repo, 'getSchoolRanking', { project, keyword: 'rank_big_' });
+    assert.ok(first.nextCursor);
+    const changed = first.rows[first.rows.length - 1].userId;
+    const user = await repo.users.getById(changed);
+    await repo.users.set(changed, { ...user, nickName: '已改名' });
+    const stale = await call(repo, 'getSchoolRanking', { project, keyword: 'rank_big_', cursor: first.nextCursor });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.resetRequired, true);
+    assert.match(stale.message, /重新搜索/);
   });
 
   test('榜单按等级分从高到低', async () => {
@@ -704,4 +764,27 @@ test('积分榜 topN：只回前 N 与本人名次，总人数仍是完整榜', 
     assert.ok(Number(wide.top[i - 1].points) >= Number(wide.top[i].points), '按积分降序');
   }
   assert.equal(wide.total, ranked.length);
+});
+
+test('积分榜搜索可命中原榜第 50 名以后且保留名次', async () => {
+  const repo = fixture();
+  const results = [];
+  for (let i = 0; i < 55; i += 1) {
+    const id = `pts_search_${String(i).padStart(2, '0')}`;
+    await repo.users.set(id, { _id: id, nickName: id, platformStatus: 'active', primarySchoolId: 'muc' });
+    await repo.schoolMembers.set(schoolMemberKey(id, 'muc'), {
+      userId: id, schoolId: 'muc', status: 'active',
+    });
+    results.push({ userId: id, placement: 1 });
+  }
+  await repo.events.set('pts_search', {
+    _id: 'pts_search', schoolId: 'muc', association: 'pkb', title: '积分榜搜索赛',
+    status: 2, matchType: MATCH_TYPE.SINGLES, level: 1,
+    startTime: at(-3 * HOUR), finishedAt: at(-3 * HOUR), results,
+  });
+  const top = await call(repo, 'getSchoolMemberStats', { top: 50 });
+  const result = await call(repo, 'getSchoolMemberStats', { keyword: 'pts_search_54' });
+  assert.equal(top.top.some(row => row.userId === 'pts_search_54'), false);
+  assert.equal(result.total, 1);
+  assert.ok(result.rows[0].rank > 50);
 });

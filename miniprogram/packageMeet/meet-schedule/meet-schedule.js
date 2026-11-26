@@ -121,7 +121,7 @@ Page({
   onLoad(options = {}) {
     this.unloaded = false;
     this.update({
-      schoolId: session.getSchoolId() || 'muc',
+      schoolId: options.schoolId || session.getSchoolId() || 'muc',
       meetId: String(options.meetId || ''),
     });
     return this.reload();
@@ -778,7 +778,7 @@ Page({
   },
 
   onOpenScore() {
-    return wx.navigateTo({ url: `/packageMeet/meet-score/meet-score?meetId=${this.data.meetId}` });
+    return wx.navigateTo({ url: `/packageMeet/meet-score/meet-score?meetId=${encodeURIComponent(this.data.meetId)}&schoolId=${encodeURIComponent(this.data.schoolId)}` });
   },
 
   /* ---------- M3：重排与总裁判 ---------- */

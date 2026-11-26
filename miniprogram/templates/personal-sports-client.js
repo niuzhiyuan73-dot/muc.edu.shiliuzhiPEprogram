@@ -95,8 +95,8 @@ function openSportsTarget(target) {
       .view.recordPageUrl(target.id || ''),
     personal_match: `/packageMember/my-sports/my-sports?tab=schedule&matchId=${id}&association=${encodeURIComponent(target.association || '')}`,
     confirm_score: `/packageMember/my-sports/my-sports?tab=tasks&matchId=${id}&association=${encodeURIComponent(target.association || '')}`,
-    meet_detail: `/packageMeet/meet-detail/meet-detail?meetId=${encodeURIComponent(target.meetId || '')}`,
-    meet_score: `/packageMeet/meet-score/meet-score?meetId=${encodeURIComponent(target.meetId || '')}&sessionKey=${encodeURIComponent(target.sessionKey || '')}`,
+    meet_detail: `/packageMeet/meet-detail/meet-detail?meetId=${encodeURIComponent(target.meetId || '')}&schoolId=${encodeURIComponent(target.schoolId || '')}`,
+    meet_score: `/packageMeet/meet-score/meet-score?meetId=${encodeURIComponent(target.meetId || '')}&schoolId=${encodeURIComponent(target.schoolId || '')}&sessionKey=${encodeURIComponent(target.sessionKey || '')}`,
     school_identity: '/packageMember/school-identity/school-identity',
   };
   if (!Object.prototype.hasOwnProperty.call(routes, target.kind)) return false;

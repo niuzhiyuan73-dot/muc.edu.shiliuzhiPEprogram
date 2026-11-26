@@ -21,12 +21,14 @@
  * ============================================================
  */
 
-const { loadSchoolRankView, describeSearch } = require('../../services/rank-view.js');
+const { loadSchoolRankView } = require('../../services/rank-view.js');
 const { isMockNow } = require('../../services/runtime-mode.js');
 const { currentThemeClass } = require('../../services/branding.js');
 const space = require('../../services/association-space');
 const schoolSession = require('../../services/school-session');
 const associationScope = require('../../services/association-scope');
+
+const { boardSearchMethods } = require('../../services/board-search.js');
 
 Component({
   options: {
@@ -91,6 +93,7 @@ Component({
   },
 
   methods: {
+    ...boardSearchMethods,
     /**
      * 返回 Promise 是有意为之：小程序不关心 onLoad 的返回值，
      * 但测试需要一个句柄来等首屏加载完（见 tests/page.test.js）。
@@ -112,6 +115,8 @@ Component({
 
     /** 卸载后作废仍在途的请求，旧响应不得写回已离开的面板 */
     onUnload() {
+      this.boardRequest = (this.boardRequest || 0) + 1;
+      this.boardClient = null;
       this.request = (this.request || 0) + 1;
     },
 
@@ -128,12 +133,14 @@ Component({
     async refresh() {
       const request = this.request = (this.request || 0) + 1;
       const scope = { schoolId: schoolSession.getSchoolId() || 'muc', association: associationScope.getAssociation() };
+      this.boardRequest = (this.boardRequest || 0) + 1;
+      this.boardClient = null;
       try {
         const view = await loadSchoolRankView(space.forScope(scope), { project: this.currentProject });
         if (request !== this.request) return;
-        // 完整榜单另存一份。它不参与渲染，只当筛选的数据源。
-        // 交给视图层的副本必须剥掉 allRows，否则这份完整榜仍会被序列化一次。
+        // 预览附带的 allRows 不参与渲染，关键词搜索读取独立分页。
         this.view = view;
+        this.boardClient = space.forScope(scope);
         const displayView = { ...view };
         delete displayView.allRows;
         this.setData({
@@ -143,8 +150,8 @@ Component({
           view: displayView,
           themeClass: currentThemeClass(),
         });
-        // 切项目/榜单时保留搜索词：搜姓「张」的人，切到女单榜也该还是「张」
-        this.applyKeyword(this.data.keyword);
+        // 切换评级池时用原关键词重新查询。
+        await this.applyKeyword(this.data.keyword);
       } catch (err) {
         if (request !== this.request) return;
         console.error('[rank] 加载失败', err);
@@ -164,42 +171,8 @@ Component({
       }
     },
 
-    /**
-     * 按搜索词重算面板要显示的榜单与文案。
-     * 纯本地计算，不碰数据源，所以能跟着每一次输入即时调用。
-     *
-     * @param {string} keyword
-     */
-    applyKeyword(keyword) {
-      const view = this.view || {};
-      // 搜索在完整榜单里找（allRows），默认展示的才是截断后的前 10（rows）。
-      // 只用 rows 当搜索源的话，前十之外的人永远搜不到。
-      const search = describeSearch(view.allRows || [], keyword);
-      const idle = !search.searching;
-
-      this.setData({
-        keyword: search.keyword,
-        rows: idle ? view.rows || [] : search.rows,
-        searching: search.searching,
-        // 搜索时才问「找到几人」；不搜索时用视图模型算好的计数——
-        // 它要交代「前 10 名 · 共 N 人」，光说榜上这 10 个人会少报总数
-        playerCountText: search.searching
-          ? search.countText
-          : view.playerCountText || '',
-        // 不搜索时回到「默认展示的前 10」的空态，而不是全量榜单的空态
-        empty: idle ? Boolean(view.empty) : search.empty,
-        emptyNote: idle ? view.emptyNote || '' : search.emptyNote,
-      });
-    },
-
-    /** 搜索框输入 */
-    onInputKeyword(event) {
-      this.applyKeyword(event.detail.value);
-    },
-
-    /** 清空搜索。清空后回到完整榜单 */
-    onClearKeyword() {
-      this.applyKeyword('');
+    fetchBoardPage(api, query) {
+      return api.getSchoolRanking({ ...query, project: this.view.activeProject });
     },
 
     /** 切换项目 */

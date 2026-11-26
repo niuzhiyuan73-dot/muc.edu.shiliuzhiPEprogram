@@ -16,10 +16,8 @@
  * ============================================================
  */
 
-const { loadSchoolEventsPanelView } = require('../../services/school-events-panel-view.js');
-// 积分榜的搜索框与排行榜页是同一套逻辑，直接复用它的纯函数，
-// 免得「怎么算命中、怎么拼文案」在两处各写一份、改一处漏一处。
-const { describeSearch } = require('../../services/rank-view.js');
+const { loadSchoolEventsPanelView, searchSchoolPoints } = require('../../services/school-events-panel-view.js');
+
 const { isMockNow } = require('../../services/runtime-mode.js');
 const { currentThemeClass } = require('../../services/branding.js');
 // 两类赛事的读取与置顶均走同一 S2 范围。
@@ -29,6 +27,8 @@ const space = require('../../services/association-space.js');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 
 const { toast } = require('../../utils/page-helpers.js');
+
+const { boardSearchMethods } = require('../../services/board-search.js');
 
 Component({
   options: {
@@ -96,6 +96,7 @@ Component({
   },
 
   methods: {
+    ...boardSearchMethods,
     /**
      * 返回 Promise 是有意为之：小程序不关心 onLoad 的返回值，
      * 但测试需要一个句柄来等首屏加载完（见 tests/page.test.js）。
@@ -123,13 +124,15 @@ Component({
       const scope = { schoolId: schoolSession.getSchoolId() || LEGACY_SCHOOL_ID, association: associationScope.getAssociation() };
       this.scope = scope;
       const request = this.loadRequest = (this.loadRequest || 0) + 1;
+      this.boardRequest = (this.boardRequest || 0) + 1;
+      this.boardClient = null;
       try {
         const view = await loadSchoolEventsPanelView(scope);
         if (request !== this.loadRequest) return;
         this.loaded = true;
-        // 整个视图模型另存一份。里面的完整榜 allRows 不参与渲染，
-        // 只当筛选的数据源；交给视图层的副本剥掉它，避免整榜再被序列化一次。
+        // 常规预览附带的 allRows 不参与渲染，关键词搜索读取独立分页。
         this.view = view;
+        this.boardClient = space.forScope(scope);
         const displayView = { ...view };
         delete displayView.allRows;
         this.setData({
@@ -141,7 +144,7 @@ Component({
           themeClass: currentThemeClass(),
         });
         // 重新装载后保留搜索词，重新算一遍要显示的行
-        this.applyKeyword(this.data.keyword);
+        await this.applyKeyword(this.data.keyword);
       } catch (err) {
         if (request !== this.loadRequest) return;
         console.error('[events] 加载失败', err);
@@ -158,39 +161,14 @@ Component({
       }
     },
 
-    /**
-     * 按搜索词重算积分榜要显示的行与文案。
-     * 纯本地计算，不碰数据源，所以能跟着每一次输入即时调用。
-     *
-     * @param {string} keyword
-     */
-    applyKeyword(keyword) {
-      const view = this.view || {};
-      // 搜索在完整榜（allRows）里找，默认展示的才是截断后的前 10（rows）。
-      // 只用 rows 当搜索源的话，前十之外的人永远搜不到。
-      const search = describeSearch(view.allRows || [], keyword);
-      const idle = !search.searching;
-
-      this.setData({
-        keyword: search.keyword,
-        rows: idle ? view.rows || [] : search.rows,
-        searching: search.searching,
-        playerCountText: search.searching
-          ? search.countText
-          : view.playerCountText || '',
-        empty: idle ? Boolean(view.empty) : search.empty,
-        emptyNote: idle ? view.emptyNote || '' : search.emptyNote,
-      });
+    onUnload() {
+      this.loadRequest = (this.loadRequest || 0) + 1;
+      this.boardRequest = (this.boardRequest || 0) + 1;
+      this.boardClient = null;
     },
 
-    /** 搜索框输入 */
-    onInputKeyword(event) {
-      this.applyKeyword(event.detail.value);
-    },
-
-    /** 清空搜索。清空后回到默认展示的积分榜（前 10） */
-    onClearKeyword() {
-      this.applyKeyword('');
+    fetchBoardPage(api, query) {
+      return searchSchoolPoints(api, query, this.view.actorId);
     },
 
     /** 轻提示。测试环境里可能没有这个 API */

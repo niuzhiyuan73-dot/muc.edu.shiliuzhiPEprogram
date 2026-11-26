@@ -35,11 +35,11 @@ const LEAD = 'u_lead';
 const CHIEF = 'u_chief';
 const STUDENTS = ['u_s1', 'u_s2', 'u_s3', 'u_s4', 'u_s5'];
 
-const users = ['u_admin', LEAD, CHIEF, ...STUDENTS].map((id) => ({
+const users = ['u_admin', LEAD, CHIEF, 'member', ...STUDENTS].map((id) => ({
   _id: id, openId: `o_${id}`, nickName: id, realName: id,
   platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
 }));
-const members = ['u_admin', LEAD, CHIEF, ...STUDENTS].map((id) => ({
+const members = ['u_admin', LEAD, CHIEF, 'member', ...STUDENTS].map((id) => ({
   _id: schoolMemberKey(id, SCHOOL), schoolId: SCHOOL, userId: id, collegeId: 'c01',
   status: 'active', gender: 'male',
 }));
@@ -169,11 +169,12 @@ test('三队签表按先读后写提交，自动轮空不妨碍重抽，实判�
   const eventKey = meetEventKey(scope.meetId, 'basketball', 'male');
   const db = database({
     schools: [{ _id: SCHOOL, schoolId: SCHOOL, status: 'active' }],
-    users: [{ _id: 'admin', platformRole: 'admin', platformStatus: 'active' }],
+    users: [{ _id: 'admin', platformRole: 'admin', platformStatus: 'active' },
+      { _id: 'member', platformRole: 'member', platformStatus: 'active', primarySchoolId: SCHOOL }],
     sportsMeets: [{ _id: scope.meetId, ...scope, status: 'running' }],
     sportsMeetEvents: [{ _id: eventKey, ...scope, status: 'active', scoreType: 'versus', format: 'single_elim' }],
     sportsMeetEntries: [1, 2, 3].map(i => ({
-      _id: `entry${i}`, ...scope, eventKey, status: 'approved', collegeId: `c0${i}`,
+      _id: `entry${i}`, ...scope, eventKey, status: 'approved', collegeId: `c0${i}`, userIds: [`fan${i}`],
     })),
   });
   const repo = createRepo(db);
@@ -181,6 +182,13 @@ test('三队签表按先读后写提交，自动轮空不妨碍重抽，实判�
   const sessions = () => repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey);
 
   assert.equal((await advance.drawMeetBracket({ eventKey, seed: 1 }, admin)).ok, true);
+  const firstSession = (await sessions()).find(row => row.round === 'r1' && row.entryKeys.filter(Boolean).length === 2);
+  const memberView = await getMeetSessionScores({ sessionKey: firstSession._id }, await ctxOf(repo, 'member', scope.meetId));
+  assert.deepEqual(memberView.data.items, [], '普通会员不能读取胜负项目参赛身份');
+  const adminView = await getMeetSessionScores({ sessionKey: firstSession._id }, admin);
+  assert.equal(adminView.data.versus, true);
+  assert.equal(adminView.data.items.length, 2);
+  assert.ok(adminView.data.items.every(row => row.userIds.length === 1));
   const ops = db.traces.at(-1).map(row => row.kind);
   const firstWrite = ops.indexOf('set');
   assert.ok(firstWrite > 0 && ops.slice(firstWrite).every(kind => kind === 'set'), ops.join(', '));

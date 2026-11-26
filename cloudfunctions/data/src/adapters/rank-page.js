@@ -1,0 +1,513 @@
+/**
+ * 榜单 / 积分搜索的数据库聚合分页。
+ *
+ * 有效评级与积分资格都在数据库内联表过滤；应用层只拿到当前页（多取一条）、
+ * 总数和名次计数。游标携带完整排序键与边界姓名快照，边界改名或失效时要求重置。
+ */
+const { createHash } = require('node:crypto');
+const { COLLECTIONS } = require('../repository.js');
+const { isSettled, seasonVersionOf, anchorOf } = require('../../lib/server/services/season-points.js');
+const {
+  EVENT_STATUS, MATCH_TYPE, RATING_POOL, TRAINING_SIGNUP_STATUS, TRAINING_STATUS,
+} = require('../../lib/shared/utils/constants.js');
+const { ATTENDANCE_STATUS } = require('../../lib/server/services/training-points.js');
+
+const LAST_MATCH_SENTINEL = '9999-12-31T23:59:59.999Z';
+const RATING_FIELDS = [
+  { field: 'sortElo', direction: 'desc' },
+  { field: 'sortWinRate', direction: 'desc' },
+  { field: 'sortWins', direction: 'desc' },
+  { field: 'sortLast', direction: 'asc' },
+  { field: 'userId', direction: 'asc' },
+];
+const POINTS_FIELDS = [
+  { field: 'points', direction: 'desc' },
+  { field: 'userId', direction: 'asc' },
+];
+const PLACEHOLDERS = ['会员', '已注销用户', '匿名用户', '游客'];
+const STARS = '************************************************************************************************';
+
+const rowsOf = result => result.list || result.data || [];
+const num = value => Number.isFinite(Number(value)) ? Number(value) : 0;
+
+function normalizeKeyword(value) {
+  const text = String(value || '').trim().slice(0, 80);
+  return typeof text.normalize === 'function' ? text.normalize('NFKC').toLowerCase() : text.toLowerCase();
+}
+
+function keywordVariants(keyword) {
+  const out = [keyword];
+  const full = Array.from(keyword, (char) => {
+    const code = char.charCodeAt(0);
+    return code >= 0x21 && code <= 0x7e ? String.fromCharCode(code + 0xfee0) : char;
+  }).join('');
+  const half = Array.from(keyword, (char) => {
+    const code = char.charCodeAt(0);
+    return code >= 0xff01 && code <= 0xff5e ? String.fromCharCode(code - 0xfee0) : char;
+  }).join('');
+  for (const candidate of [full, half]) if (candidate && !out.includes(candidate)) out.push(candidate);
+  return out;
+}
+
+function boundaryHash(row) {
+  return createHash('sha256').update(JSON.stringify([row.nickName || '', row.realName || ''])).digest('hex').slice(0, 16);
+}
+
+function signature(scope, kind, options) {
+  if (kind === 'rating') {
+    return JSON.stringify([scope.schoolId, scope.association, options.pool, options.gender || '', options.keyword || '']);
+  }
+  const season = options.season || {};
+  return JSON.stringify([scope.schoolId, scope.association, options.keyword || '',
+    Number(season.version || 0), season.pointsSettledVersion === undefined ? -1 : season.pointsSettledVersion,
+    season.resetTime || '']);
+}
+
+function encodeCursor({ sig, key, boundary }) {
+  return encodeURIComponent(JSON.stringify({ v: 1, q: sig, k: key, b: boundaryHash(boundary) }));
+}
+
+function decodeCursor(cursor, sig, length, stringIndexes = []) {
+  if (typeof cursor !== 'string' || !cursor || cursor.length > 1800) return null;
+  try {
+    const value = JSON.parse(decodeURIComponent(cursor));
+    if (!value || value.v !== 1 || value.q !== sig || !Array.isArray(value.k) || value.k.length !== length
+      || typeof value.b !== 'string' || !/^[a-f0-9]{16}$/.test(value.b)) return null;
+    if (value.k.some((part, index) => stringIndexes.includes(index)
+      ? typeof part !== 'string'
+      : typeof part !== 'number' || !Number.isFinite(part))) return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+function ratingKey(row) {
+  const wins = num(row.wins);
+  const losses = num(row.losses);
+  const played = wins + losses;
+  return [num(row.elo), played > 0 ? wins / played : 0, wins, row.sortLast || LAST_MATCH_SENTINEL, String(row.userId || '')];
+}
+
+function pointsKey(row) {
+  return [num(row.points), String(row.userId || '')];
+}
+
+function compareQueryKey(key, cursorKey, fields) {
+  if (key.every((part, index) => part === cursorKey[index])) return 0;
+  for (let index = 0; index < fields.length; index += 1) {
+    if (key[index] === cursorKey[index]) continue;
+    const direction = fields[index].direction === 'desc' ? -1 : 1;
+    return (key[index] < cursorKey[index] ? -1 : 1) * direction;
+  }
+  return 0;
+}
+
+/** 生成字典序游标条件；前序字段严格相等，当前字段按排序方向比较。 */
+function keysetQuery(key, fields, before) {
+  const conditions = fields.map(({ field, direction }, index) => {
+    const condition = {};
+    for (let earlier = 0; earlier < index; earlier += 1) condition[fields[earlier].field] = key[earlier];
+    condition[field] = { [before === (direction === 'desc') ? '$gt' : '$lt']: key[index] };
+    return condition;
+  });
+  return { $or: conditions };
+}
+
+function compileKeysetExpression($, key, fields, before) {
+  return $.or(fields.map(({ field, direction }, index) => {
+    const parts = [];
+    for (let earlier = 0; earlier < index; earlier += 1) parts.push($.eq(['$' + fields[earlier].field, key[earlier]]));
+    parts.push(before === (direction === 'desc')
+      ? $.gt(['$' + field, key[index]])
+      : $.lt(['$' + field, key[index]]));
+    return $.and(parts);
+  }));
+}
+
+function keywordExpression($, keyword) {
+  if (!keyword) return $.literal(true);
+  return $.or(keywordVariants(keyword).flatMap((variant) => [
+    $.gte([$.indexOfCP(['$searchNick', $.literal(variant)]), 0]),
+    $.gte([$.indexOfCP(['$searchReal', $.literal(variant)]), 0]),
+  ]));
+}
+
+function nonEmpty($, ...values) {
+  const fallback = values[values.length - 1];
+  return values.slice(0, -1).reduceRight((acc, expr) => {
+    const val = $.ifNull([expr, '']);
+    return $.cond({ if: $.neq([val, '']), then: expr, else: acc });
+  }, fallback);
+}
+
+function normalizedName($, userPath, rawField, derivedField) {
+  const ready = $.and([
+    $.eq(['$' + userPath + '.directoryVersion', 1]),
+    $.neq([$.ifNull(['$' + userPath + '.' + derivedField, null]), null]),
+  ]);
+  return $.cond({
+    if: ready,
+    then: $.ifNull(['$' + userPath + '.' + derivedField, '']),
+    else: $.toLower([$.ifNull(['$' + userPath + '.' + rawField, ''])]),
+  });
+}
+
+function maskRealExpression($, value, full) {
+  const length = $.strLenCP([value]);
+  const unchanged = $.or([
+    $.eq([value, '']),
+    $.gte([$.indexOfCP([value, '*']), 0]),
+    $.in([value, $.literal(PLACEHOLDERS)]),
+  ]);
+  const masked = $.cond({
+    if: $.eq([length, 1]),
+    then: '*',
+    else: $.cond({
+      if: $.eq([length, 2]),
+      then: $.concat([$.substrCP([value, 0, 1]), '*']),
+      else: $.concat([
+        $.substrCP([value, 0, 1]),
+        $.substrCP([$.literal(STARS), 0, $.subtract([length, 2])]),
+        $.substrCP([value, $.subtract([length, 1]), 1]),
+      ]),
+    }),
+  });
+  return $.cond({ if: $.or([full, unchanged]), then: value, else: masked });
+}
+
+function searchNameExpressions($, options) {
+  const nick = normalizedName($, 'account', 'nickName', 'directoryNickName');
+  const real = normalizedName($, 'account', 'realName', 'directoryRealName');
+  const full = (options.privacyMaskEnabled === false || options.canSeeAllRealNames === true)
+    ? $.literal(true)
+    : (options.viewerId ? $.eq(['$userId', $.literal(String(options.viewerId))]) : $.literal(false));
+  const nickLength = $.strLenCP([nick]);
+  const realLength = $.strLenCP([real]);
+  const sameName = $.or([
+    $.eq([nick, real]),
+    $.and([
+      $.gte([nickLength, 2]),
+      $.lt([nickLength, realLength]),
+      $.eq([$.indexOfCP([real, nick]), 0]),
+    ]),
+  ]);
+  const searchNick = $.cond({
+    if: $.or([full, $.eq([real, '']), $.not([sameName])]),
+    then: nick,
+    else: maskRealExpression($, nick, full),
+  });
+  const searchReal = maskRealExpression($, real, full);
+  return { searchNick, searchReal };
+}
+
+function ratingBase(db, $, scope, options) {
+  const match = {
+    schoolId: scope.schoolId,
+    association: scope.association,
+    pool: options.pool,
+    memberStatus: 'active',
+    matchCount: { $gt: 0 },
+  };
+  if (options.gender) match.gender = options.gender;
+  if (options.onlyUserId) match.userId = options.onlyUserId;
+  const wins = $.ifNull(['$wins', 0]);
+  const losses = $.ifNull(['$losses', 0]);
+  const played = $.add([wins, losses]);
+  const names = searchNameExpressions($, options);
+  return db.collection(COLLECTIONS.memberRatings).aggregate()
+    .match(match)
+    .lookup({ from: COLLECTIONS.users, localField: 'userId', foreignField: '_id', as: 'account' })
+    .unwind('$account')
+    .match({ 'account.platformStatus': 'active', 'account.primarySchoolId': scope.schoolId })
+    .lookup({ from: COLLECTIONS.schoolMembers, localField: 'userId', foreignField: 'userId', as: 'memberships' })
+    .unwind('$memberships')
+    .match({ 'memberships.schoolId': scope.schoolId, 'memberships.status': 'active' })
+    .project({
+      _id: 0,
+      userId: 1,
+      pool: 1,
+      gender: nonEmpty($, '$gender', '$account.gender', ''),
+      elo: $.ifNull(['$elo', 0]),
+      wins,
+      losses,
+      matchCount: 1,
+      lastMatchTime: 1,
+      nickName: $.ifNull(['$account.nickName', '']),
+      realName: $.ifNull(['$account.realName', '']),
+      avatarUrl: $.ifNull(['$account.avatarUrl', '']),
+      searchNick: names.searchNick,
+      searchReal: names.searchReal,
+      sortWinRate: $.cond({ if: $.gt([played, 0]), then: $.divide([wins, played]), else: 0 }),
+      sortWins: wins,
+      sortLast: nonEmpty($, '$lastMatchTime', LAST_MATCH_SENTINEL),
+    })
+    .addFields({ sortElo: $.ifNull(['$elo', 0]) });
+}
+
+const RATING_OUTPUT = {
+  _id: 0, userId: 1, pool: 1, gender: 1, elo: 1, wins: 1, losses: 1, matchCount: 1,
+  lastMatchTime: 1, nickName: 1, realName: 1, avatarUrl: 1, sortWinRate: 1, sortWins: 1, sortLast: 1, sortElo: 1,
+};
+
+async function readRatingByUser(db, command, scope, options = {}) {
+  const query = { ...options, keyword: '', onlyUserId: options.userId };
+  const rows = rowsOf(await ratingBase(db, command.aggregate, scope, query)
+    .match({ userId: options.userId }).limit(1).project(RATING_OUTPUT).end());
+  const row = rows[0];
+  if (!row) return null;
+  const before = await readRatingCountBefore(db, command, scope, { ...options, key: ratingKey(row) });
+  return { ...row, rank: num(before) + 1 };
+}
+
+async function readRatingCountBefore(db, command, scope, options = {}) {
+  const query = { ...options, keyword: '' };
+  const sig = signature(scope, 'rating', query);
+  const cursor = options.cursor ? decodeCursor(options.cursor, sig, RATING_FIELDS.length, [3, 4]) : null;
+  if (options.cursor && !cursor) return 0;
+  const key = cursor ? cursor.k : options.key;
+  if (!Array.isArray(key) || key.length !== RATING_FIELDS.length) return 0;
+  const rows = rowsOf(await ratingBase(db, command.aggregate, scope, query)
+    .match(keysetQuery(key, RATING_FIELDS, true)).count('total').end());
+  return num(rows.length ? rows[0].total : 0);
+}
+
+function ratingRankGroup($, rows, keyword) {
+  const spec = { _id: null, total: { $sum: { $cond: { if: keywordExpression($, keyword), then: 1, else: 0 } } } };
+  rows.forEach((row, index) => {
+    spec['r' + index] = { $sum: { $cond: { if: compileKeysetExpression($, ratingKey(row), RATING_FIELDS, true), then: 1, else: 0 } } };
+  });
+  return spec;
+}
+
+async function readRatingPage(db, command, scope, options = {}) {
+  const query = { ...options, keyword: normalizeKeyword(options.keyword) };
+  const sig = signature(scope, 'rating', query);
+  const cursor = query.cursor ? decodeCursor(query.cursor, sig, RATING_FIELDS.length, [3, 4]) : null;
+  if (query.cursor && !cursor) return { invalidCursor: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
+  if (cursor) {
+    const boundaryRows = rowsOf(await ratingBase(db, command.aggregate, scope,
+      { ...query, onlyUserId: cursor.k[cursor.k.length - 1] })
+      .match({ userId: cursor.k[cursor.k.length - 1] }).limit(1).project(RATING_OUTPUT).end());
+    const boundary = boundaryRows[0];
+    if (!boundary || boundaryHash(boundary) !== cursor.b
+      || compareQueryKey(ratingKey(boundary), cursor.k, RATING_FIELDS) !== 0) {
+      return { resetRequired: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
+    }
+  }
+  let pageQuery = ratingBase(db, command.aggregate, scope, query);
+  if (query.keyword) pageQuery = pageQuery.match({ $expr: keywordExpression(command.aggregate, query.keyword) });
+  if (cursor) pageQuery = pageQuery.match(keysetQuery(cursor.k, RATING_FIELDS, false));
+  const limit = Math.max(1, Math.min(Number(query.limit) || 20, 50));
+  // 云开发聚合 sort 只接受 1/-1；'desc'/'asc' 是排序键的方向语义，不能直接下推。
+  const sortSpec = Object.fromEntries(RATING_FIELDS.map(({ field, direction }) => [field, direction === 'desc' ? -1 : 1]));
+  const fetched = rowsOf(await pageQuery.sort(sortSpec)
+    .limit(limit + 1).project(RATING_OUTPUT).end());
+  const page = fetched.slice(0, limit);
+  const hasMore = fetched.length > limit;
+  const nextCursor = hasMore && page.length
+    ? encodeCursor({ sig, key: ratingKey(page[page.length - 1]), boundary: page[page.length - 1] })
+    : '';
+  // 首屏没有关键词与游标时，这一页就是从榜首开始的前 N 名：名次即页内序号，
+  // 总数用一次 count。避免为了名次再跑一遍 51 路条件聚合（真云上最贵的一段）。
+  if (!query.keyword && !cursor) {
+    const counted = rowsOf(await ratingBase(db, command.aggregate, scope, query).count('total').end());
+    return {
+      rows: page.map((row, index) => ({ ...row, rank: index + 1 })),
+      total: num(counted.length ? counted[0].total : 0),
+      hasMore,
+      nextCursor,
+    };
+  }
+  const counts = rowsOf(await ratingBase(db, command.aggregate, scope, query)
+    .group(ratingRankGroup(command.aggregate, page, query.keyword)).end());
+  const count = counts[0] || {};
+  const resultRows = page.map((row, index) => ({ ...row, rank: num(count['r' + index]) + 1 }));
+  return {
+    rows: resultRows,
+    total: num(count.total),
+    hasMore,
+    nextCursor,
+  };
+}
+
+function eventAmountExpression($) {
+  const placement = '$results.placement';
+  const base = $.switch({
+    branches: [
+      { case: $.eq([placement, 1]), then: 20 },
+      { case: $.eq([placement, 2]), then: 14 },
+      { case: $.eq([placement, 3]), then: 10 },
+      { case: $.eq([placement, 4]), then: 7 },
+      { case: $.and([$.gte([placement, 5]), $.lte([placement, 8])]), then: 4 },
+    ],
+    default: 0,
+  });
+  const multiplier = $.switch({
+    branches: [
+      { case: $.eq(['$level', 1]), then: 4 },
+      { case: $.eq(['$level', 2]), then: 2 },
+    ],
+    default: 1,
+  });
+  return $.add([2, $.multiply([base, multiplier])]);
+}
+
+function validResetTime(value) {
+  return value && Number.isFinite(new Date(value).getTime());
+}
+
+async function materializedPointsFresh(db, scope, options) {
+  const season = options.season || {};
+  if (!isSettled(season)) return false;
+  const association = String(options.association || scope.association || '');
+  const versionPath = 'pointsVersionByAssociation.' + association;
+  const pointsPath = 'seasonPointsByAssociation.' + association;
+  const anchorPath = 'pointsAnchorByAssociation.' + association;
+  const anchor = anchorOf(season);
+  const anchorMismatch = anchor
+    ? { [pointsPath]: { $gt: 0 }, [anchorPath]: { $ne: anchor } }
+    : { [pointsPath]: { $gt: 0 }, [anchorPath]: { $exists: true, $nin: ['', null] } };
+  const rows = rowsOf(await db.collection(COLLECTIONS.schoolMembers).aggregate()
+    .match({ schoolId: scope.schoolId, $or: [
+      { [versionPath]: { $gt: seasonVersionOf(season) } },
+      anchorMismatch,
+    ] }).limit(1).project({ _id: 1 }).end());
+  return rows.length === 0;
+}
+
+function pointsBase(db, $, scope, options, materialized) {
+  const association = String(options.association || scope.association || '');
+  const match = { schoolId: scope.schoolId, status: 'active' };
+  if (options.onlyUserId) match.userId = options.onlyUserId;
+  let query = db.collection(COLLECTIONS.schoolMembers).aggregate()
+    .match(match)
+    .lookup({ from: COLLECTIONS.users, localField: 'userId', foreignField: '_id', as: 'account' })
+    .unwind('$account')
+    .match({ 'account.platformStatus': 'active', 'account.primarySchoolId': scope.schoolId });
+  if (materialized) {
+    query = query.addFields({ points: $.ifNull(['$seasonPointsByAssociation.' + association, 0]) });
+  } else {
+    const resetTime = validResetTime(options.season && options.season.resetTime)
+      ? new Date(options.season.resetTime).toISOString()
+      : '';
+    let events = $.pipeline()
+      .match({ schoolId: scope.schoolId, association, status: EVENT_STATUS.FINISHED,
+        matchType: { $ne: MATCH_TYPE.DOUBLES }, pool: { $ne: RATING_POOL.DOUBLES } })
+      .unwind('$results')
+      .match({ $expr: $.eq(['$results.userId', '$$userId']) })
+      .project({ _id: 0, amount: eventAmountExpression($),
+        endedAt: nonEmpty($, '$finishedAt', '$endTime', '$startTime', '') });
+    if (resetTime) events = events.match({ $expr: $.gte(['$endedAt', resetTime]) });
+    events = events.group({ _id: null, total: { $sum: '$amount' } });
+    let registrations = $.pipeline()
+      .match({ schoolId: scope.schoolId, association,
+        signupStatus: TRAINING_SIGNUP_STATUS.REGISTERED, attendanceStatus: ATTENDANCE_STATUS.CONFIRMED,
+        $expr: $.eq(['$userId', '$$userId']) })
+      .lookup({ from: COLLECTIONS.associationTrainings, localField: 'trainingId', foreignField: '_id', as: 'training' })
+      .unwind('$training')
+      .match({ 'training.schoolId': scope.schoolId, 'training.association': association,
+        'training.status': { $ne: TRAINING_STATUS.CANCELED } })
+      .addFields({ effectiveAt: nonEmpty($, '$pointEffectiveAt', '$training.startAt', '') });
+    if (resetTime) registrations = registrations.match({ $expr: $.gte(['$effectiveAt', resetTime]) });
+    registrations = registrations.group({ _id: '$trainingId' }).project({ _id: 1 });
+    query = query
+      .lookup({ from: COLLECTIONS.events, let: { userId: '$userId' }, pipeline: events.done(), as: 'eventPoint' })
+      .lookup({ from: COLLECTIONS.trainingRegistrations, let: { userId: '$userId' }, pipeline: registrations.done(), as: 'trainingFacts' })
+      .addFields({ points: $.add([
+        $.ifNull([$.arrayElemAt(['$eventPoint.total', 0]), 0]),
+        $.size(['$trainingFacts']),
+      ]) });
+  }
+  const names = searchNameExpressions($, options);
+  return query
+    .match({ points: { $gt: 0 } })
+    .project({
+      _id: 0, userId: 1, points: 1,
+      nickName: $.ifNull(['$account.nickName', '']),
+      realName: $.ifNull(['$account.realName', '']),
+      avatarUrl: $.ifNull(['$account.avatarUrl', '']),
+      gender: $.ifNull(['$account.gender', '']),
+      searchNick: names.searchNick,
+      searchReal: names.searchReal,
+    });
+}
+
+const POINTS_OUTPUT = { _id: 0, userId: 1, points: 1, nickName: 1, realName: 1, avatarUrl: 1, gender: 1 };
+
+function pointsRankGroup($, rows, keyword) {
+  const spec = { _id: null, total: { $sum: { $cond: { if: keywordExpression($, keyword), then: 1, else: 0 } } } };
+  rows.forEach((row, index) => {
+    spec['r' + index] = { $sum: { $cond: { if: compileKeysetExpression($, pointsKey(row), POINTS_FIELDS, true), then: 1, else: 0 } } };
+  });
+  return spec;
+}
+
+async function readPointsPosition(db, command, scope, options = {}) {
+  const query = { ...options, keyword: '' };
+  const materialized = await materializedPointsFresh(db, scope, query);
+  const fetched = rowsOf(await pointsBase(db, command.aggregate, scope,
+    { ...query, onlyUserId: options.userId }, materialized)
+    .match({ userId: options.userId }).limit(1).project(POINTS_OUTPUT).end());
+  const row = fetched[0];
+  if (!row) return null;
+  const counts = rowsOf(await pointsBase(db, command.aggregate, scope, query, materialized)
+    .match(keysetQuery(pointsKey(row), POINTS_FIELDS, true)).count('total').end());
+  return { ...row, rank: num(counts.length ? counts[0].total : 0) + 1 };
+}
+
+async function readPointsPage(db, command, scope, options = {}) {
+  const query = { ...options, keyword: normalizeKeyword(options.keyword) };
+  const sig = signature(scope, 'points', query);
+  const cursor = query.cursor ? decodeCursor(query.cursor, sig, POINTS_FIELDS.length, [1]) : null;
+  if (query.cursor && !cursor) return { invalidCursor: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
+  const materialized = await materializedPointsFresh(db, scope, query);
+  if (cursor) {
+    const boundaryRows = rowsOf(await pointsBase(db, command.aggregate, scope,
+      { ...query, onlyUserId: cursor.k[1] }, materialized)
+      .match({ userId: cursor.k[1] }).limit(1).project(POINTS_OUTPUT).end());
+    const boundary = boundaryRows[0];
+    if (!boundary || boundaryHash(boundary) !== cursor.b
+      || compareQueryKey(pointsKey(boundary), cursor.k, POINTS_FIELDS) !== 0) {
+      return { resetRequired: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
+    }
+  }
+  let pageQuery = pointsBase(db, command.aggregate, scope, query, materialized);
+  if (query.keyword) pageQuery = pageQuery.match({ $expr: keywordExpression(command.aggregate, query.keyword) });
+  if (cursor) pageQuery = pageQuery.match(keysetQuery(cursor.k, POINTS_FIELDS, false));
+  const limit = Math.max(1, Math.min(Number(query.limit) || 20, 50));
+  const fetched = rowsOf(await pageQuery.sort({ points: -1, userId: 1 })
+    .limit(limit + 1).project(POINTS_OUTPUT).end());
+  const page = fetched.slice(0, limit);
+  const hasMore = fetched.length > limit;
+  const nextCursor = hasMore && page.length
+    ? encodeCursor({ sig, key: pointsKey(page[page.length - 1]), boundary: page[page.length - 1] })
+    : '';
+  // 与等级榜同一取舍：首屏无名次歧义，序号即名次，总数用 count 代替条件聚合。
+  if (!query.keyword && !cursor) {
+    const counted = rowsOf(await pointsBase(db, command.aggregate, scope, query, materialized).count('total').end());
+    return {
+      rows: page.map((row, index) => ({ ...row, rank: index + 1 })),
+      total: num(counted.length ? counted[0].total : 0),
+      hasMore,
+      nextCursor,
+    };
+  }
+  const counts = rowsOf(await pointsBase(db, command.aggregate, scope, query, materialized)
+    .group(pointsRankGroup(command.aggregate, page, query.keyword)).end());
+  const count = counts[0] || {};
+  return {
+    rows: page.map((row, index) => ({ ...row, rank: num(count['r' + index]) + 1 })),
+    total: num(count.total),
+    hasMore,
+    nextCursor,
+  };
+}
+
+module.exports = {
+  readRatingPage,
+  readRatingByUser,
+  readRatingCountBefore,
+  readPointsPage,
+  readPointsPosition,
+};

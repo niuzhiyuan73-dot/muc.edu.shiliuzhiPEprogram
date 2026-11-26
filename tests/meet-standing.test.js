@@ -85,7 +85,7 @@ async function enrollTeam(repo, meetId, admin, eventKey, userIds, leadId) {
   return submitted.data.entry._id;
 }
 
-async function makeWorld(withSessions = true) {
+async function makeWorld(withSessions = true, personalPoints) {
   const repo = createSchoolMemoryRepo({
     schools: [{ _id: SCHOOL, schoolId: SCHOOL, name: '中央民族大学', status: 'active' }],
     users, colleges, schoolMembers: members, schoolRoles: roles,
@@ -101,7 +101,7 @@ async function makeWorld(withSessions = true) {
   const sprint = meetEventKey(meetId, 'sprint-100m', 'male');
   const relay = meetEventKey(meetId, 'relay-4x100', 'male');
   await meetService.configureMeetEvent(
-    { templateId: 'sprint-100m', group: 'male', perCollegeLimit: 1 }, admin);
+    { templateId: 'sprint-100m', group: 'male', perCollegeLimit: 1, personalPoints }, admin);
   await meetService.configureMeetEvent(
     { templateId: 'relay-4x100', group: 'male', members: 4, perCollegeLimit: 1 }, admin);
   await meetService.publishMeetRegistration(WINDOW, admin);
@@ -291,4 +291,69 @@ test('成绩全部作废（记无成绩）时学院不得分、无荣誉', async
   );
   const mine = await standing.getMyMeetHonors({}, await ctxOf(world.repo, STUDENTS.c01[0], world.meetId));
   assert.equal(mine.data.total, 0);
+});
+
+test('学院总榜统计走聚合原语，不再整届读取报名与发布快照', async () => {
+  const world = await makeWorld();
+  const rawForMeet = world.repo.forMeet;
+  const calls = { participant: 0, awardee: 0, official: 0, entryList: 0, publicationList: 0 };
+  world.repo.forMeet = (input) => {
+    const surface = rawForMeet(input);
+    const entries = surface.sportsMeetEntries;
+    const publications = surface.sportsMeetPublications;
+    for (const [target, method, key] of [
+      [entries, 'participantCountsByCollege', 'participant'],
+      [publications, 'awardeeCountsByCollege', 'awardee'],
+      [publications, 'countOfficial', 'official'],
+      [entries, 'list', 'entryList'],
+      [publications, 'list', 'publicationList'],
+    ]) {
+      const original = target[method];
+      target[method] = (...args) => { calls[key] += 1; return original.apply(target, args); };
+    }
+    return surface;
+  };
+
+  const board = await standing.getMeetStandings({}, world.admin);
+  assert.equal(board.ok, true);
+  assert.equal(calls.participant, 1);
+  assert.equal(calls.awardee, 1);
+  assert.equal(calls.official, 1);
+  assert.equal(calls.entryList, 0);
+  assert.equal(calls.publicationList, 0);
+});
+
+test('单项分表、总裁判预览和更正、取消正式项目撤下分数及荣誉', async () => {
+  const world = await makeWorld(true, [20, 10, 3, 0, 0, 0, 0, 0]);
+  const { repo, meetId, admin, sprint, sprintEntries, sprintSession } = world;
+  await meetService.appointMeetChiefJudge({ userId: JUDGES[0] }, admin);
+  const chief = await ctxOf(repo, JUDGES[0], meetId);
+  await giveScore(world, sprintSession, sprintEntries.c01, '12.10');
+  await giveScore(world, sprintSession, sprintEntries.c02, '12.20');
+  await giveScore(world, sprintSession, sprintEntries.c03, '12.30');
+  assert.equal((await score.getMeetResultPreview({ eventKey: sprint, sessionKey: sprintSession }, chief)).ok, true);
+  const published = await score.publishMeetResults({ eventKey: sprint }, chief);
+  assert.equal(published.ok, true, published.message);
+  assert.equal(published.data.publication.rows[0].points, 20);
+  const before = await standing.getMeetStandings({}, admin);
+  assert.equal(before.data.items[0].total, 20);
+  assert.equal(before.data.items[0].participantCount, 4);
+  assert.equal(before.data.items[0].awardeeCount, 1);
+  assert.equal((await score.saveMeetJudgeScore({ sessionKey: sprintSession, entryKey: sprintEntries.c01,
+    judgeId: JUDGES[1], rawText: '12.30', allowResubmit: true }, chief)).ok, true);
+  assert.equal((await score.submitMeetJudgeScore({ sessionKey: sprintSession, entryKey: sprintEntries.c01,
+    judgeId: JUDGES[1] }, chief)).ok, true);
+  assert.equal((await score.publishMeetResults({ eventKey: sprint }, chief)).ok, true);
+  assert.equal((await meetService.removeMeetEvent({ eventKey: sprint }, admin)).ok, true);
+  assert.equal((await meetService.removeMeetEvent({ eventKey: sprint }, admin)).data.removed, false);
+  const after = await standing.getMeetStandings({}, admin);
+  assert.equal(after.data.published, false);
+  assert.ok(after.data.items.every(row => row.total === 0 && row.awardeeCount === 0));
+  const student = await ctxOf(repo, STUDENTS.c01[0], meetId);
+  assert.equal((await standing.getMyMeetHonors({}, student)).data.total, 0);
+  assert.equal((await score.getPublishedResults({ eventKey: sprint }, student)).ok, false);
+  const audits = (await repo.auditLogs.list()).filter(row => row.action === 'cancelMeetEvent');
+  assert.equal(audits.length, 1, '取消项目必须留审计');
+  assert.equal(audits[0].eventKey, sprint);
+  assert.equal(audits[0].actorId, 'u_admin');
 });

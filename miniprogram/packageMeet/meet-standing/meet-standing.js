@@ -35,7 +35,7 @@ Page({
   onLoad(options = {}) {
     this.unloaded = false;
     this.update({
-      schoolId: session.getSchoolId() || 'muc',
+      schoolId: options.schoolId || session.getSchoolId() || 'muc',
       meetId: String(options.meetId || ''),
     });
     return this.reload();
@@ -92,6 +92,6 @@ Page({
   },
 
   onOpenDetail() {
-    return wx.navigateTo({ url: `/packageMeet/meet-detail/meet-detail?meetId=${this.data.meetId}` });
+    return wx.navigateTo({ url: `/packageMeet/meet-detail/meet-detail?meetId=${encodeURIComponent(this.data.meetId)}&schoolId=${encodeURIComponent(this.data.schoolId)}` });
   },
 });

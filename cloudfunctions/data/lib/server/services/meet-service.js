@@ -37,8 +37,10 @@ const {
 const { ADVANCE_MODE, MEET_FORMAT, FORMAT_LABEL } = require('./meet-advance.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const { schoolMemberKey } = require('../../shared/utils/school.js');
+const { updateMeetStandings } = require('./meet-consistency.js');
+const { countsTowardPersonalQuota } = require('../../shared/services/meet-measure.js');
 const { registrationWindow } = require('./meet-registration-service.js');
-const { meetReadable, canManageMeet, isActiveMeetLead } = require('./meet-permission.js');
+const { meetReadable, canManageMeet, canPublishMeetResult, isActiveMeetLead } = require('./meet-permission.js');
 const { meetCollegeLeadKey } = require('../../shared/utils/meet-scope.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
 
@@ -56,6 +58,10 @@ const PAGE_MAX = 50;
 const PAGE_DEFAULT = 20;
 /** 学院目录一页的条数（详见 listMeetColleges 的说明）。一个学校的学院数远小于此。 */
 const MEET_COLLEGE_MAX = 200;
+/** 取消项目要逐学院回滚总榜；给上下文、项目和届次写入预留预算。 */
+const MEET_CANCEL_COLLEGE_MAX = 40;
+/** 取消的个人项目会被报名侧按「人数 × 取消数」批读声明；设上限防止读放大。 */
+const MEET_CANCEL_PERSONAL_MAX = 40;
 const YEAR_MIN = 2000;
 const YEAR_MAX = 2100;
 
@@ -190,6 +196,7 @@ function eventSummary(doc) {
       : { heatMode: '', heatCapacity: Number(doc.laneCount) || 0 });
   return {
     eventKey: doc._id,
+    revision: Number(doc.revision || 0),
     templateId: doc.templateId,
     name: doc.name || (template ? template.name : doc.templateId),
     category: doc.category || (template ? template.category : ''),
@@ -217,6 +224,7 @@ function eventSummary(doc) {
     // 晋级口径（仅预赛+决赛）：{ mode, count }。空表示不适用。
     advance: doc.advance || null,
     scored: doc.scored,
+    personalPoints: doc.personalPoints || null,
     allowFinalOnly: doc.rounds === 'final',
     // 已抽签 / 已排签表：该项目不再接受新的正式报名，详情页据此收起「我要报名」
     drawn: Boolean(doc.heatDraw || doc.bracket),
@@ -383,39 +391,65 @@ async function setMeetEventProcedure(payload = {}, ctx) {
   });
 }
 
-/**
- * 移除一个项目组别（仅草稿期）。
- *
- * 为什么不物理删除：报名、场次、成绩都按 eventKey 指过来，删文档会留下悬空引用。
- * 这里置 status='deleted'，并把 eventCount 减一；读取处统一走 listAliveEvents。
- * 草稿期还没有报名，所以不存在「删了却有人已报名」的情况——发布之后再删属于
- * 撤销发布流程（B8），不在本动作范围内。
- */
+/** 删除草稿项目或取消已发布的项目，保留报名和成绩历史供存档。 */
 async function removeMeetEvent(payload = {}, ctx) {
   if (!ctx.meetId) return refused('请指定运动会');
   const eventKey = String(payload.eventKey || '').trim();
   if (!eventKey) return refused('请指定项目组别');
+
+  if (!canManageMeet(ctx)) return refused('只有校级管理员及以上可以取消项目');
+  const scoped = ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId });
+  const snapshot = await scoped.sportsMeetEvents.getById(eventKey);
+  const publications = snapshot
+    ? await scoped.sportsMeetPublications.listByProject(eventKey) : [];
+  const oldRows = publications.filter(doc => doc.official !== false && doc.status === 'published')
+    .flatMap(doc => doc.rows || []);
+  const affectedColleges = new Set(oldRows
+    .filter(row => row.collegeId && (Number(row.points || 0) !== 0
+      || Number(row.rank) === 1 || Number(row.rank) === 2 || Number(row.rank) === 3))
+    .map(row => String(row.collegeId)));
+  if (affectedColleges.size > MEET_CANCEL_COLLEGE_MAX) {
+    return refused(`取消项目需要回滚 ${affectedColleges.size} 个学院的总榜，超过单次处理上限，请联系技术支持处理`);
+  }
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以删除项目');
     const meet = await tx.sportsMeets.getById(fresh.meetId);
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
-    if (meet.status !== MEET_STATUS.DRAFT) return refused('已发布报名，不能再删除项目');
 
     const event = await tx.sportsMeetEvents.getById(eventKey);
     if (!event || event.meetId !== fresh.meetId) return refused('项目组别不存在或不属于本届运动会');
     if (event.status === MEET_EVENT_STATUS.DELETED) return ok({ eventKey, removed: false });
 
+    if (!snapshot || Number(snapshot.revision || 0) !== Number(event.revision || 0)) {
+      return refused('项目成绩或报名已变化，请刷新后重试');
+    }
+    const cancelledNow = Array.isArray(meet.cancelledPersonalEvents) ? meet.cancelledPersonalEvents : [];
+    const trackCancelled = meet.status !== MEET_STATUS.DRAFT
+      && countsTowardPersonalQuota(event.entryForm) && !cancelledNow.includes(eventKey);
+    if (trackCancelled && cancelledNow.length >= MEET_CANCEL_PERSONAL_MAX) {
+      return refused(`已取消的个人项目达到 ${MEET_CANCEL_PERSONAL_MAX} 项上限，请联系技术支持`);
+    }
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
+    await updateMeetStandings(tx, { schoolId: fresh.schoolId, meetId: fresh.meetId, oldRows, newRows: [], now });
     await tx.sportsMeetEvents.set(eventKey, {
       ...event, status: MEET_EVENT_STATUS.DELETED, deletedAt: now, updatedAt: now,
+      revision: Number(event.revision || 0) + 1,
     });
     const count = Math.max(0, Number(meet.eventCount || 0) - 1);
     await tx.sportsMeets.set(fresh.meetId, {
       ...meet, eventCount: count, updatedAt: now, version: (meet.version || 1) + 1,
       // 项目组别减少会改变「赛程是否配齐」的判定，递增届次赛程版本
       scheduleRevision: scheduleRevisionOf(meet) + 1,
+      contentRevision: Number(meet.contentRevision || 0) + 1,
+      ...(trackCancelled ? { cancelledPersonalEvents: [...cancelledNow, eventKey] } : {}),
+    });
+    // 取消项目会撤下已发布的成绩与学院分，属于可追溯的校级操作，留一条审计。
+    await tx.audit.append({
+      _id: `meet_cancel_event_${fresh.meetId}_${eventKey}_${Number(event.revision || 0) + 1}`,
+      action: 'cancelMeetEvent', schoolId: fresh.schoolId, meetId: fresh.meetId, eventKey,
+      actorId: fresh.actorId, at: now,
     });
     return ok({ eventKey, removed: true, eventCount: count });
   });
@@ -428,7 +462,7 @@ async function removeMeetEvent(payload = {}, ctx) {
  */
 async function listMeetColleges(payload = {}, ctx) {
   if (!meetReadable(ctx)) return refused('请先登录');
-  if (!canManageMeet(ctx)) return refused('只有校级管理员及以上可以代报其他学院');
+  if (!canPublishMeetResult(ctx)) return refused('只有校级管理员及以上或本届总裁判可以代报其他学院');
 
   const keyword = String(payload.keyword || '').trim();
   const docs = await ctx.repo.colleges.listBySchool(ctx.schoolId);
@@ -648,7 +682,17 @@ async function configureMeetEvent(payload = {}, ctx) {
 
   const procedure = procedureOf(template, payload);
   if (!procedure.ok) return refused(procedure.message);
+  const points = payload.personalPoints;
+  if (points != null && (!Array.isArray(points) || points.length !== 8
+    || points.some((value, index) => !Number.isInteger(value) || value < 0 || value > 1000
+      || (index > 0 && value > points[index - 1])))) {
+    return refused('名次分须依次填写 1–8 名的分值，使用 0–1000 的整数且不得递增');
+  }
   const scored = payload.scored === undefined ? template.defaultScored : Boolean(payload.scored);
+  const expectedRevision = payload.expectedRevision === undefined ? null : Number(payload.expectedRevision);
+  if (expectedRevision !== null && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) {
+    return refused('项目版本无效，请刷新后重试');
+  }
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
@@ -659,12 +703,21 @@ async function configureMeetEvent(payload = {}, ctx) {
 
     const key = meetEventKey(fresh.meetId, template.id, group);
     const existing = await tx.sportsMeetEvents.getById(key);
+    if (existing && existing.status !== MEET_EVENT_STATUS.DELETED) {
+      if (payload.expectedRevision === undefined) {
+        return refused('项目版本无效，请刷新后重试');
+      }
+      if (expectedRevision !== Number(existing.revision || 0)) {
+        return refused('项目数据已变化，请刷新后重试');
+      }
+    }
     const resurrect = Boolean(existing && existing.status === MEET_EVENT_STATUS.DELETED);
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
     const doc = {
       schoolId: fresh.schoolId,
       meetId: fresh.meetId,
       templateId: template.id,
+      revision: Number(existing?.revision || 0) + 1,
       name: template.name,
       category: template.category,
       group,
@@ -682,6 +735,7 @@ async function configureMeetEvent(payload = {}, ctx) {
       groups: procedure.groups,
       advance: procedure.advance,
       scored,
+      personalPoints: points === undefined ? existing?.personalPoints || null : points,
       status: MEET_EVENT_STATUS.ACTIVE,
       createdAt: existing ? (existing.createdAt || now) : now,
       updatedAt: now,
@@ -691,10 +745,15 @@ async function configureMeetEvent(payload = {}, ctx) {
     // 项目数按「事件条数」累加：同一项目组别重复配置是覆盖，不重复计数；
     // 软删除后复配要补回一项，否则 eventCount 会永久少一。
     const count = Number(meet.eventCount || 0) + (existing && !resurrect ? 0 : 1);
+    const cancelledNow = Array.isArray(meet.cancelledPersonalEvents) ? meet.cancelledPersonalEvents : [];
+    // 复活项目时清掉取消标记，否则报名侧会一直按「该项目曾取消」抵扣个人名额。
+    const uncancelled = resurrect && cancelledNow.includes(key)
+      ? cancelledNow.filter(item => item !== key) : null;
     await tx.sportsMeets.set(fresh.meetId, {
       ...meet, eventCount: count, updatedAt: now, version: (meet.version || 1) + 1,
       // 新增/改性项目组别会改变赛程需求，递增届次赛程版本
       scheduleRevision: scheduleRevisionOf(meet) + 1,
+      ...(uncancelled ? { cancelledPersonalEvents: uncancelled } : {}),
     });
     // 摘要必须带上主键：调用方（页面「继续配置」回填、演示种子）都靠它指回
     // 这条项目组别。doc 是本地对象、没有 _id，直接喂给 eventSummary 会得到
@@ -844,7 +903,8 @@ async function getSportsMeet(payload = {}, ctx) {
     meet: { ...meetSummary(met), registration: registrationView(met, fresh.now) },
     events,
     // canLeadCollege 决定「学院报名工作台」入口给谁看：部长与管理员，其他人不必看到
-    permissions: { canManage, collegeId, canLeadCollege: Boolean(collegeId) || canManage },
+    permissions: { canManage, collegeId,
+      canLeadCollege: Boolean(collegeId) || canPublishMeetResult(fresh) },
   });
 }
 
@@ -915,7 +975,7 @@ async function finishSportsMeet(payload = {}, ctx) {
     scoped.sportsMeetEntries.list(),
   ]);
   const official = new Set(
-    publications.filter((doc) => doc.official === true).map((doc) => doc.eventKey),
+    publications.filter((doc) => doc.official !== false).map((doc) => doc.eventKey),
   );
   const participating = new Set(entries.filter(row => row.status === 'approved' || row.status === 'pending_review').map(row => row.eventKey));
   const missing = events.filter((doc) => participating.has(doc._id) && !official.has(doc._id)).map((doc) => doc.name);
@@ -1043,7 +1103,7 @@ async function revokeMeetChiefJudge(payload = {}, ctx) {
   });
 }
 
-/** 删除：本批只允许删草稿；已发布的一律走后续批次的撤销流程（B8）。 */
+/** 整届软删除，由届次状态统一撤下报名、成绩、总榜与荣誉。 */
 async function deleteSportsMeet(payload = {}, ctx) {
   if (!ctx.meetId) return refused('请指定运动会');
   return ctx.repo.transaction(async (tx) => {
@@ -1051,12 +1111,18 @@ async function deleteSportsMeet(payload = {}, ctx) {
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以删除运动会');
     const meet = await tx.sportsMeets.getById(fresh.meetId);
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
-    if (meet.status !== MEET_STATUS.DRAFT) {
-      return refused('已发布报名的运动会不能直接删除，请使用撤销发布');
-    }
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
     await tx.sportsMeets.set(fresh.meetId, {
       ...meet, status: 'deleted', deletedAt: now, updatedAt: now, version: (meet.version || 1) + 1,
+      ...(meet.chiefJudge?.status === 'active' ? { chiefJudge: {
+        ...meet.chiefJudge, status: 'revoked', revokedAt: now, revokedBy: fresh.actorId,
+      } } : {}),
+    });
+    // 整届删除会让赛程、成绩、总榜与荣誉一起失效，必须留下谁在什么时候删的。
+    await tx.audit.append({
+      _id: `meet_delete_${fresh.meetId}_${Number(meet.version || 1) + 1}`,
+      action: 'deleteSportsMeet', schoolId: fresh.schoolId, meetId: fresh.meetId,
+      name: meet.name || '', actorId: fresh.actorId, at: now,
     });
     return ok({ meetId: fresh.meetId });
   });

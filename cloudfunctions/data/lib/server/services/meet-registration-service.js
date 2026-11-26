@@ -35,7 +35,7 @@ const {
 const { schoolMemberKey, collegeKey, SCHOOL_MEMBER_STATUS } = require('../../shared/utils/school.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const {
-  meetReadable, canManageMeet, canLeadCollegeMeet, isActiveMeetLead,
+  meetReadable, canManageMeet, canPublishMeetResult, canLeadCollegeMeet, isActiveMeetLead,
 } = require('./meet-permission.js');
 const { meetCollegeLeadKey } = require('../../shared/utils/meet-scope.js');
 const { countsTowardPersonalQuota } = require('../../shared/services/meet-measure.js');
@@ -150,7 +150,7 @@ async function resolveCollege(ctx, payload) {
       return { ok: true, collegeId: ownCollege, byAdmin: false };
     }
   }
-  if (canManageMeet(ctx)) {
+  if (canPublishMeetResult(ctx)) {
     const target = String(payload.collegeId || '').trim();
     if (!target) return { ok: false, message: '请指定要代报的学院' };
     return { ok: true, collegeId: target, byAdmin: true };
@@ -163,7 +163,7 @@ async function loadEvent(tx, ctx, eventKey) {
   const key = String(eventKey || '').trim();
   if (!key) return { ok: false, message: '请选择项目组别' };
   const doc = await tx.sportsMeetEvents.getById(key);
-  if (!doc || doc.meetId !== ctx.meetId || doc.schoolId !== ctx.schoolId) {
+  if (!doc || doc.status === 'deleted' || doc.meetId !== ctx.meetId || doc.schoolId !== ctx.schoolId) {
     return { ok: false, message: '项目组别不存在或不属于本届运动会' };
   }
   return { ok: true, doc };
@@ -437,7 +437,7 @@ async function getMyMeetParticipation(payload = {}, ctx) {
     return event ? { name: event.name, group: event.group } : { name: '', group: '' };
   };
 
-  const mine = interests.map((doc) => ({
+  const mine = interests.filter(doc => eventOf.has(doc.eventKey)).map((doc) => ({
     eventKey: doc.eventKey,
     ...describe(doc.eventKey),
     status: doc.status,
@@ -445,7 +445,7 @@ async function getMyMeetParticipation(payload = {}, ctx) {
   }));
 
   const joined = entries
-    .filter((doc) => doc.status !== MEET_ENTRY_STATUS.WITHDRAWN)
+    .filter((doc) => eventOf.has(doc.eventKey) && doc.status !== MEET_ENTRY_STATUS.WITHDRAWN)
     .map((doc) => ({
       entryKey: doc._id,
       eventKey: doc.eventKey,
@@ -576,6 +576,17 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
   if (!preEvent.ok) return refused(preEvent.message);
   // 按人的学籍 / 账号 / 意向一次性取齐（见 candidateSnapshotOf 的说明）。
   const snapshot = await candidateSnapshotOf(ctx, preEvent.doc._id, userIds);
+  const before = await ctx.repo.sportsMeets.getById(ctx.meetId);
+  const cancelledKeys = Array.isArray(before?.cancelledPersonalEvents) ? before.cancelledPersonalEvents : [];
+  const cancelledUses = new Map();
+  if (cancelledKeys.length && countsTowardPersonalQuota(preEvent.doc.entryForm)) {
+    const claimIds = cancelledKeys.flatMap(eventKey => userIds.map(userId =>
+      meetClaimKey(ctx.meetId, eventKey, userId)));
+    const claims = await ctx.repo.forMeet(scope).sportsMeetParticipantClaims.listClaimsByIds(claimIds);
+    for (const claim of claims) {
+      if (claim.status === 'active') cancelledUses.set(claim.userId, (cancelledUses.get(claim.userId) || 0) + 1);
+    }
+  }
 
   // 事务内的写入时间，供事务后的意向回写复用（两处时间必须一致）
   let writtenAt = '';
@@ -631,9 +642,14 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
     // 兼项（D35）：个人项与多人协作组计入个人额度，团体/接力不计
     const countsPersonal = countsTowardPersonalQuota(event.doc.entryForm);
     if (countsPersonal) {
+      const cancelledNow = Array.isArray(meet.cancelledPersonalEvents) ? meet.cancelledPersonalEvents : [];
+      if (cancelledNow.length !== cancelledKeys.length
+        || cancelledNow.some((key, index) => key !== cancelledKeys[index])) {
+        return refused('项目取消状态已变化，请重试报名');
+      }
       for (const userId of userIds) {
         const counter = await counterOf(tx, fresh.meetId, userId);
-        if (counter.personal >= PERSONAL_LIMIT) return refused(`名单中有学生已达到个人项目 ${PERSONAL_LIMIT} 项上限`);
+        if (counter.personal - (cancelledUses.get(userId) || 0) >= PERSONAL_LIMIT) return refused(`名单中有学生已达到个人项目 ${PERSONAL_LIMIT} 项上限`);
       }
     }
 
@@ -747,7 +763,8 @@ async function withdrawMeetCollegeEntry(payload = {}, ctx) {
 
     // 抽签之后正式名单已进入赛程，撤回会让签表与名单脱节；与提交侧同一道闸。
     const event = await tx.sportsMeetEvents.getById(entry.eventKey);
-    if (event && (event.heatDraw || event.bracket)) return refused('该项目已抽签，名单不能再撤回');
+    if (!event || event.status === 'deleted') return refused('该项目已取消');
+    if (event.heatDraw || event.bracket) return refused('该项目已抽签，名单不能再撤回');
 
     const resolved = await resolveCollege(fresh, { collegeId: entry.collegeId });
     if (!resolved.ok) return refused(resolved.message);
@@ -843,6 +860,8 @@ async function reviewMeetEntry(payload = {}, ctx) {
       return refused('名单不存在或不属于本届运动会');
     }
     if (entry.status !== MEET_ENTRY_STATUS.PENDING_REVIEW) return refused('该名单不在待审核状态');
+    const liveEvent = await loadEvent(tx, fresh, entry.eventKey);
+    if (!liveEvent.ok) return refused(liveEvent.message);
 
     const now = toIso(fresh.now);
     if (decision === 'reject') {
@@ -909,7 +928,11 @@ async function openMeetLateWindow(payload = {}, ctx) {
 async function listMeetEntries(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
   const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
+  if (ctx.meet?.status === 'deleted') return refused('运动会已删除');
   const isAdmin = canManageMeet(ctx);
+  if (!isAdmin && canPublishMeetResult(ctx) && !payload.collegeId) {
+    return refused('请指定要查看的学院');
+  }
   if (!isAdmin) {
     const resolved = await resolveCollege(ctx, payload);
     if (!resolved.ok) return refused(resolved.message);
@@ -924,7 +947,7 @@ async function listMeetEntries(payload = {}, ctx) {
   const eventOf = new Map(events.map((doc) => [doc._id, doc]));
 
   const items = entries
-    .filter((doc) => (collegeId ? doc.collegeId === collegeId : true))
+    .filter((doc) => eventOf.has(doc.eventKey) && (!collegeId || doc.collegeId === collegeId))
     .filter((doc) => doc.status !== MEET_ENTRY_STATUS.WITHDRAWN)
     .map((doc) => {
       const event = eventOf.get(doc.eventKey);

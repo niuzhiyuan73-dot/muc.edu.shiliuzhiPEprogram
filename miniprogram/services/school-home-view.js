@@ -198,6 +198,8 @@ async function loadSchoolHomeView(options = {}) {
               hasMore: Boolean(annGroup.hasMore) || announcementDocs.length > announcementLimit,
             },
             upcomingEvents,
+            announcementError: Boolean(bff.announcementError),
+            announcementRefused: Boolean(bff.announcementRefused),
             summary,
           };
         }
@@ -221,11 +223,13 @@ async function loadSchoolHomeView(options = {}) {
   const announcementApi = client.forScope({ schoolId, association: primaryAssociation });
   let announcementPage = { announcements: [], hasMore: false };
   let announcementFailed = false;
+  let announcementRefused = false;
   try {
     announcementPage = await collectAnnouncements(announcementApi);
   } catch (err) {
-    // 公告读不到不该拖垮赛事与概况：首页公告退化成「暂无公告」
-    if (!err || !err.refused) announcementFailed = true;
+    // 公告故障与空公告分开；会员仍可看赛事与概况，但首页不得缓存假空态。
+    announcementFailed = true;
+    announcementRefused = Boolean(err && err.refused);
     console.warn(`[home] 读取 ${schoolId} 公告失败`, err);
   }
   // 服务端已按置顶优先 + 时间倒序排好，这里不再重排
@@ -319,6 +323,8 @@ async function loadSchoolHomeView(options = {}) {
       hasMore: announcementsHasMore || announcementDocs.length > announcementLimit,
     },
     upcomingEvents,
+    announcementError: announcementFailed,
+    announcementRefused,
     summary,
   };
 }

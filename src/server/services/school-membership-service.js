@@ -376,7 +376,7 @@ function createSchoolHandlers({ claimKey }) {
           fromRevision = Number(fromMember.revision || 1) + 1;
           await tx.schoolMembers.set(fromMemberKey, { ...fromMember,
             status: SCHOOL_MEMBER_STATUS.TRANSFERRED,
-            transferredTo: fresh.schoolId, transferredAt: fresh.now, revision: fromRevision });
+            transferredTo: fresh.schoolId, transferredAt: new Date(fresh.now).toISOString(), revision: fromRevision });
         }
         const fromRoleKey = schoolRoleKey(user._id, fromSchoolId);
         const fromRole = await tx.schoolRoles.getById(fromRoleKey);
@@ -422,6 +422,7 @@ function createSchoolHandlers({ claimKey }) {
         // 转校来的人留一个「从哪来」的印记，便于日后排查；不再是待审状态
         delete next.transferFrom;
         next.transferredFrom = application.transferFrom;
+        next.transferredAt = new Date(fresh.now).toISOString();
       }
       await tx.schoolMembers.set(id, next);
       await tx.audit.append({ _id: `review_transfer_${id}_${next.revision}`,
@@ -1011,6 +1012,12 @@ function createSchoolHandlers({ claimKey }) {
           deleted: true,
           deactivatedAt: nowIso,
           updatedAt: nowIso,
+        });
+      }
+      if (schoolId) {
+        await syncRatingProfileInTransaction(tx, {
+          userId: ctx.actorId, schoolId,
+          gender: current.gender, memberStatus: SCHOOL_MEMBER_STATUS.LEFT, now: nowIso,
         });
       }
 

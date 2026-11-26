@@ -70,6 +70,7 @@
     { "collection": "trainingRegistrations", "name": "by_scope_training", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "trainingId", "order": 1 }], "unique": false, "purpose": "训练详情页报名名单" },
 
     { "collection": "memberRatings", "name": "by_scope_ranked", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "pool", "order": 1 }, { "field": "gender", "order": 1 }, { "field": "memberStatus", "order": 1 }, { "field": "elo", "order": -1 }], "unique": false, "purpose": "排行榜 TopN 与个人排名计数" },
+    { "collection": "memberRatings", "name": "by_scope_pool_status_id", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "pool", "order": 1 }, { "field": "memberStatus", "order": 1 }, { "field": "_id", "order": 1 }], "unique": false, "purpose": "等级榜关键词查询按在册评级池扫描" },
     { "collection": "memberRatings", "name": "by_scope_user", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "userId", "order": 1 }], "unique": false, "purpose": "个人评级反查" },
 
     { "collection": "teams", "name": "by_scope_captain_status", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "captainId", "order": 1 }, { "field": "status", "order": 1 }], "unique": false, "purpose": "队长退回报名与球队范围查询" },
@@ -121,6 +122,7 @@
     { "collection": "sportsMeetScores", "name": "by_school_judge_state", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "judgeId", "order": 1 }, { "field": "state", "order": 1 }], "unique": false, "purpose": "本人未提交录分草稿" },
     { "collection": "sportsMeetPublications", "name": "by_school_meet_project", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "meetId", "order": 1 }, { "field": "eventKey", "order": 1 }], "unique": false, "purpose": "发布快照按项目查询" },
     { "collection": "sportsMeetPublications", "name": "by_school_rows_users_status", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "rows.userIds", "order": 1 }, { "field": "status", "order": 1 }], "unique": false, "purpose": "运动护照发布快照本人关系" },
+    { "collection": "sportsMeetPublications", "name": "by_rows_users_status", "fields": [{ "field": "rows.userIds", "order": 1 }, { "field": "status", "order": 1 }], "unique": false, "purpose": "本人跨校运动会荣誉" },
     { "collection": "sportsMeetResultRows", "name": "by_school_meet_project", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "meetId", "order": 1 }, { "field": "eventKey", "order": 1 }], "unique": false, "purpose": "结果明细按项目查询" },
     { "collection": "sportsMeetQuotaUsage", "name": "by_school_meet", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "meetId", "order": 1 }], "unique": false, "purpose": "运动会名额计数范围索引" },
     { "collection": "sportsMeetStandings", "name": "by_school_meet", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "meetId", "order": 1 }], "unique": false, "purpose": "学院总榜范围索引" },

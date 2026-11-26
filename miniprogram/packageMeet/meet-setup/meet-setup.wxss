@@ -49,3 +49,5 @@
 .meet-seg-item.is-on { background: var(--color-primary); color: #fff; border-color: var(--color-primary); }
 
 .meet-form-hint { font-size: var(--font-xs); color: #999; }
+
+.meet-points-input { flex: 1; min-width: 0; }

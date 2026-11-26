@@ -33,7 +33,7 @@ const { aggregatePoints, collectEventPointFacts, mountEventPointDeltas } = requi
 const { settledPointsOf, isSettled } = require('./season-points.js');
 const { buildProjectLeaderboard, sortProjectsForDisplay } = require('../../shared/utils/leaderboard.js');
 const { getPoolRating } = require('../../shared/utils/rating.js');
-const { maskRealName, maskPublicNickName } = require('../../shared/utils/privacy-mask.js');
+const { maskRealName, maskPublicNickName, isPrivacyMaskEnabled } = require('../../shared/utils/privacy-mask.js');
 const {
   buildEventRecord, summarizeEvents, buildRatingHistory, buildHeadToHead,
   buildPartnerRecord, buildMatchHistory, summarizeForm,
@@ -60,14 +60,33 @@ const BOARD_LABEL = '等级分榜';
 const TOP_LIMIT = 10;
 
 /**
- * 一次取回多少行榜单（展示 10 行，其余供页面搜索）。
+ * 默认榜单预览取多少行（展示 10 行）。
  *
- * 【为什么不是全量】（2026-10-23 方案 A 第 3 步）
- * `allRows` 原先整榜下发，页面搜索在它上面过滤。全量意味着把 2000 人的评级
- * 全部读回来——那正是这轮要消掉的读放大。50 行覆盖「找自己 / 找同学」的
- * 绝大多数场景，而「我」即使排在 50 名之外也会单独补一行（见 getSchoolRanking）。
+ * 预览不再承担全榜搜索；关键词搜索独立分页，并按权威账号与会籍过滤。
+ * `allRows` 只保留预览和我自己，避免把全校评级重新下发到客户端。
  */
-const RANK_SEARCH_LIMIT = 50;
+const RANK_PREVIEW_LIMIT = 50;
+const SEARCH_PAGE_SIZE = 20;
+
+function boardSearchOf(payload) {
+  if (typeof payload.keyword !== 'string') return null;
+  const keyword = payload.keyword.trim().slice(0, 80).normalize('NFKC').toLowerCase();
+  if (!keyword) return null;
+  if (payload.cursor && (typeof payload.cursor !== 'string' || payload.cursor.length > 1800)) {
+    return { error: '榜单搜索位置无效，请重新搜索' };
+  }
+  return { keyword, cursor: payload.cursor || '' };
+}
+
+function searchPageOf(page) {
+  if (page.invalidCursor) return { ok: false, message: '榜单搜索位置无效，请重新搜索' };
+  if (page.resetRequired) {
+    return { ok: false, resetRequired: true, rows: [], total: 0, hasMore: false, nextCursor: '',
+      message: '榜单已变化，请重新搜索' };
+  }
+  return { ok: true, rows: page.rows || [], total: Number(page.total) || 0,
+    hasMore: Boolean(page.hasMore), nextCursor: page.nextCursor || '' };
+}
 
 /**
  * 个人主页最多回看该会员多少场比赛。
@@ -411,8 +430,10 @@ async function loadProfileFacts(ctx, userId) {
  * @returns {Array<Object>}
  */
 function buildRows(users, project, myId, options = {}) {
+  // 调用方已按「有出场」筛过（有效评级分页 / 内存同构查询）。这里不能再按
+  // wins + losses 重算一遍：平局只加 matchCount、不加胜负，重算会把只打平局
+  // 的人从页内挤掉，名次与数据库的条件计数随之错位。
   const board = buildProjectLeaderboard(users, project)
-    .filter(row => (row.matchCount || 0) > 0)
     .map((row, index) => ({ ...row, rank: index + 1 }));
   const realNameById = new Map(users.map(user => [user._id, user.realName || '']));
   const realNameOf = (userId) => {
@@ -528,21 +549,16 @@ function projectTabs(activeProject) {
  * 数据库无法跨集合 join。把 gender 与 memberStatus 冗余进评级表之后，
  * 「本池 + 本项目性别 + 在册 + 按 elo 前 N」可以一条查询完成：
  *
- *   ① listTop       前 50 名（一页；同时充当搜索范围）
- *   ② countRanked   上榜总人数（聚合计数，不读文档）
- *   ③ listByUser    我在这几个池里的评级（点读，1 页）
- *   ④ users.listByIds 这 51 个人的昵称头像（1 批）
- *   ⑤ countRanked   比我高的人数 → 我的名次（榜外时）
- *   合计 ≈ 5 个 RPC，原为 120 页。
+ *   ① listEffectivePage  预览前 50（库内联表过滤，一页）
+ *   ② getEffectiveRating 我的有效评级与名次（榜外时补一行）
+ *   ③ listByIds          预览成员的评级补齐（fillRatings）
+ *   合计 ≈ 3 个 RPC（总数在库内 count）。
  *
- * 【名次仍由本地重算】数据库只按 elo + 胜场取「哪一批人」，名次用
- * buildRows 的完整比较器（elo → 胜率 → 胜场 → 时间 → 编号）算，口径与旧路径
- * 逐位一致——只有「第 50 与第 51 名 elo 完全相同」这一种情况可能取到不同的人。
- * 胜率是派生字段，不适合进索引，这也是它留在本地的原因。
+ * 【名次口径】数据库按完整排序键（elo → 胜率 → 胜场 → 最近比赛 → 编号）
+ * 排序并计数：预览页的页内序号就是名次，搜索页由库内条件计数返回原名次。
+ * buildRows 只负责展示形状与脱敏，不再本地重算名次。
  *
- * 【搜索范围变成前 50】`allRows` 原先下发全榜，页面搜索在它上面过滤。现在只给
- * 前 50 + 我自己：搜榜外的人会搜不到。这是有意的取舍——前 50 覆盖了「找我
- * 自己 / 找同学」绝大多数场景，而全量下发 2000 行本身也是流量负担。
+ * 默认浏览继续返回榜单预览，关键词搜索按当前评级池与权限独立分页。
  *
  * @param {Object} [payload] { project? }
  * @param {Object} ctx
@@ -564,6 +580,23 @@ async function getSchoolRanking(payload = {}, ctx) {
   const canReview = canSchoolAction(ctx, 'reviewMembers', ctx);
   const { pool, gender } = RANK_PROJECT_CONFIG[activeProject];
   const scopeRepo = ctx.repo.forScope(ctx);
+  const search = boardSearchOf(payload);
+  if (search?.error) return ok(refused(search.error));
+  if (search) {
+    const page = searchPageOf(await scopeRepo.memberRatings.listEffectivePage({
+      pool, gender, keyword: search.keyword, cursor: search.cursor, limit: SEARCH_PAGE_SIZE,
+      viewerId: myId, canSeeAllRealNames: canReview, privacyMaskEnabled: isPrivacyMaskEnabled(),
+    }));
+    if (!page.ok) return ok(page);
+    const userById = new Map(page.rows.map((doc) => [doc.userId, doc]));
+    const rankByUser = new Map(page.rows.map((doc) => [doc.userId, doc.rank]));
+    const rows = buildRows(membersFromRatingDocs(page.rows, userById), activeProject, myId,
+      { keepAllRealNames: canReview }).map((row) => {
+      const rank = rankByUser.get(row.userId) ?? row.rank;
+      return { ...row, rank, medal: medalOf(rank) };
+    });
+    return ok({ ...page, rows });
+  }
 
   // 【回填巡检：显式诊断，不挂在默认读路径上】（第二十二轮 P3）
   // 榜单按 `memberStatus` 过滤，缺这个字段的老评级文档会被静默滤掉——少人比空榜
@@ -579,34 +612,27 @@ async function getSchoolRanking(payload = {}, ctx) {
     }
   }
 
-  const topDocs = await scopeRepo.memberRatings.listTop({
-    pool, gender, memberStatus: SCHOOL_MEMBER_STATUS.ACTIVE, limit: RANK_SEARCH_LIMIT,
+  const preview = await scopeRepo.memberRatings.listEffectivePage({
+    pool, gender, limit: RANK_PREVIEW_LIMIT, viewerId: myId,
+    canSeeAllRealNames: canReview, privacyMaskEnabled: isPrivacyMaskEnabled(),
   });
-  const total = await scopeRepo.memberRatings.countRanked({
-    pool, gender, memberStatus: SCHOOL_MEMBER_STATUS.ACTIVE,
-  });
-
-  // 我在本项目的那条评级：listByUser 一次取回全部池，再挑当前池。
-  // 未回填的文档没有 memberStatus，按「在册」对待（与旧路径口径一致）。
-  const myDocs = myId ? await scopeRepo.memberRatings.listByUser(myId) : [];
-  const myDoc = myDocs.find(doc => doc.pool === pool) || null;
-  const myEligible = Boolean(myDoc)
-    && (myDoc.memberStatus === undefined || myDoc.memberStatus === SCHOOL_MEMBER_STATUS.ACTIVE)
-    && (!gender || myDoc.gender === gender);
-
-  const ids = [...new Set([...topDocs.map(doc => doc.userId), myId].filter(Boolean))];
-  const userById = new Map((await ctx.repo.users.listByIds(ids)).map(user => [user._id, user]));
-
-  const allRows = buildRows(membersFromRatingDocs(topDocs, userById), activeProject, myId, { keepAllRealNames: canReview });
+  const topDocs = preview.rows || [];
+  const total = Number(preview.total) || 0;
+  const topUserById = new Map(topDocs.map((doc) => [doc.userId, doc]));
+  const allRows = buildRows(membersFromRatingDocs(topDocs, topUserById), activeProject, myId,
+    { keepAllRealNames: canReview }).slice(0, RANK_PREVIEW_LIMIT);
   let myRow = allRows.find(row => row.isMe) || null;
 
-  // 榜外也要给「我」一行：me 卡片要名次，搜索要能搜到自己。
-  if (!myRow && myEligible && (myDoc.matchCount || 0) > 0) {
-    const above = await scopeRepo.memberRatings.countRanked({
-      pool, gender, memberStatus: SCHOOL_MEMBER_STATUS.ACTIVE, minElo: myDoc.elo,
-    });
-    const rank = above + 1;
-    const meRows = buildRows(membersFromRatingDocs([myDoc], userById), activeProject, myId, { keepAllRealNames: canReview });
+  // 榜外才补查「我」的一行：已在预览前 N 里时直接复用，避免每次默认加载多跑 2 次全校聚合。
+  const myDoc = myId && !myRow ? await scopeRepo.memberRatings.getEffectiveRating({
+    userId: myId, pool, gender, viewerId: myId,
+    canSeeAllRealNames: true, privacyMaskEnabled: isPrivacyMaskEnabled(),
+  }) : null;
+  if (!myRow && myDoc) {
+    const rank = Number(myDoc.rank) || 1;
+    const meUserById = new Map([[myDoc.userId, myDoc]]);
+    const meRows = buildRows(membersFromRatingDocs([myDoc], meUserById), activeProject, myId,
+      { keepAllRealNames: canReview });
     if (meRows.length > 0) {
       myRow = { ...meRows[0], rank, medal: medalOf(rank) };
       allRows.push(myRow);
@@ -700,28 +726,50 @@ async function getSchoolMemberStats(payload = {}, ctx) {
   // 排行榜的次级判据（胜率 / 胜场 / 最近比赛）在积分榜这里拿不到（成员行不带
   // lastMatchTime），实际不参与比较，所以这里不需要复制整套 buildLeaderboard。
   const top = Number.isInteger(payload.top) && payload.top > 0 ? Math.min(payload.top, 50) : 0;
-  if (top > 0) {
+  const search = boardSearchOf(payload);
+  if (search?.error) return ok(refused(search.error));
+  if (top > 0 || search) {
     // 【面板不读评级】（2026-11-07 审查 P2）：先只拿会员行（积分在行上），
     // 排完序再给要下发的这几十个人补评级——2000 人的协会从「40 页评级」降到
     // 「2 页批读」。行对象仍是 `memberStatsRow` 的同一形状，客户端不用改。
-    const { members } = await loadScopeView(ctx, { needMatches: false, needRatings: false });
-    // 离校不过滤：面板原先把 status 硬写成 ACTIVE 再交给 buildPointsRows，
-    // 这里保持同一口径，避免「同一个榜在面板与排行榜上人数不同」。
-    const scored = members
-      .filter(member => Number(member.points || 0) > 0)
-      .sort((a, b) => (Number(b.points) - Number(a.points))
-        || (a._id < b._id ? -1 : a._id > b._id ? 1 : 0));
-    const total = scored.length;
-    const mine = scored.findIndex(member => member._id === ctx.actorId);
-    const picked = scored.slice(0, top);
-    const meMember = mine >= top ? scored[mine] : null;
-    // 只给「前 N + 榜外的我」补真实评级：≤ 51 人 × 池数，一次批读就够
-    await fillRatings(ctx, meMember ? [...picked, meMember] : picked);
+    const scopeRepo = ctx.repo.forScope(ctx);
+    const season = await loadSeason(ctx);
+    const page = searchPageOf(await scopeRepo.schoolMembers.listPointsPage({
+      season, association: ctx.association, keyword: search ? search.keyword : '',
+      cursor: search ? search.cursor : '', limit: search ? SEARCH_PAGE_SIZE : top,
+      viewerId: ctx.actorId, canSeeAllRealNames: canSeeRealName,
+      privacyMaskEnabled: isPrivacyMaskEnabled(),
+    }));
+    if (!page.ok) return ok(page);
+    const picked = page.rows.map((row) => ({ ...row, _id: row.userId, ratings: {} }));
+    // 名次按会员编号对齐，不按数组下标：后续任何一层过滤都不会把名次串位。
+    const rankByUser = new Map(page.rows.map((row) => [row.userId, row.rank]));
+    await fillRatings(ctx, picked);
+    if (search) {
+      return ok({ ...page, rows: picked.map((member) => ({
+        ...memberStatsRow(member, keepRealNameFor(member)), rank: rankByUser.get(member._id),
+      })) });
+    }
+    const inTop = ctx.actorId ? picked.find((member) => member._id === ctx.actorId) : null;
+    let meDto = null;
+    if (inTop) {
+      meDto = { ...memberStatsRow(inTop, true), rank: rankByUser.get(inTop._id) };
+    } else if (ctx.actorId) {
+      const me = await scopeRepo.schoolMembers.getPointsPosition({
+        season, association: ctx.association, userId: ctx.actorId,
+        viewerId: ctx.actorId, canSeeAllRealNames: true, privacyMaskEnabled: isPrivacyMaskEnabled(),
+      });
+      const meMember = me ? { ...me, _id: me.userId, ratings: {} } : null;
+      if (meMember) {
+        await fillRatings(ctx, [meMember]);
+        meDto = { ...memberStatsRow(meMember, true), rank: me.rank };
+      }
+    }
     return ok({
       ok: true,
-      top: picked.map((member, index) => ({ ...memberStatsRow(member, keepRealNameFor(member)), rank: index + 1 })),
-      me: mine >= 0 ? { ...memberStatsRow(scored[mine], true), rank: mine + 1 } : null,
-      total,
+      top: picked.map((member) => ({ ...memberStatsRow(member, keepRealNameFor(member)), rank: rankByUser.get(member._id) })),
+      me: meDto,
+      total: page.total,
       message: '',
     });
   }
@@ -1019,6 +1067,18 @@ async function getSchoolMemberProfile(payload = {}, ctx) {
 
   // 本人 / 审核角色才能看到完整实名与学号；其余视角按 D2 脱敏。
   const canSeeFullIdentity = userId === ctx.actorId || canSchoolAction(ctx, 'reviewMembers', ctx);
+  let transfer = null;
+  if (canSeeFullIdentity && memberDoc.transferredFrom) {
+    const sourceId = memberDoc.transferredFrom;
+    const [sourceSchool, sourceMember] = await Promise.all([
+      ctx.repo.schools.getById(sourceId),
+      memberDoc.transferredAt ? null : ctx.repo.schoolMembers.getById(schoolMemberKey(userId, sourceId)),
+    ]);
+    transfer = {
+      schoolName: sourceSchool?.name || sourceSchool?.shortName || sourceId,
+      at: memberDoc.transferredAt || (sourceMember?.transferredTo === ctx.schoolId ? sourceMember.transferredAt : '') || '',
+    };
+  }
   return ok({
     ok: true, found: true, message: '',
     // 本人账号 / 档案展示字段；权限档只作展示，服务端写路径另行判权。
@@ -1030,6 +1090,7 @@ async function getSchoolMemberProfile(payload = {}, ctx) {
       gender: member.gender || '',
       collegeId: (memberDoc && memberDoc.collegeId) || '',
       college: collegeName((memberDoc && memberDoc.collegeId) || ''),
+      ...(transfer ? { transfer } : {}),
       ...(canSeeFullIdentity ? { studentId: (memberDoc && memberDoc.studentId) || '' } : {}),
       points: Number(member.points || 0),
       permissionLabel: permissionLabelOf(role, membership),

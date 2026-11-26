@@ -62,8 +62,7 @@ const toIso = (now) => (now instanceof Date ? now.toISOString() : String(now));
  * 而不是加组。不分道项目（长跑、次数、趣味）按人数排，上限放到 20——跳绳 200 人
  * 分 10 批、长跑 300 人分 20 组都是正常的，用 6 挡不住。
  */
-const MAX_HEATS_LANE = 6;
-const MAX_HEATS_CAPACITY = 20;
+const MAX_HEATS = 60;
 
 function approvedOf(entries, eventKey) {
   return entries
@@ -102,12 +101,13 @@ async function drawMeetHeats(payload = {}, ctx) {
   const event = await ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey);
   // 三处都按本项目下推（2026-10-26 第五轮 B）：抽签只需要本项目的报名、
   // 本项目的发布快照与「本项目有没有录过分」。原来读一届全部，随项目数线性变慢。
-  const [entries, publications, existingScores] = await Promise.all([
+  const [entries, publications, existingScores, priorSessions] = await Promise.all([
     ctx.repo.forMeet(scope).sportsMeetEntries.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetPublications.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetScores.listByProject(eventKey),
+    ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
   ]);
-  if (!event || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
+  if (!event || event.status === 'deleted' || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
   if (!canManageMeet(ctx)) return refused('只有校级管理员及以上可以抽签分组');
   if (event.heatDraw || existingScores.length > 0) return refused('该项目已经分组或录分，不能重复抽签覆盖名单');
   if (event.scoreType === MEET_SCORE_TYPE.VERSUS) {
@@ -136,9 +136,8 @@ async function drawMeetHeats(payload = {}, ctx) {
   const needed = Math.max(1, Math.ceil(approved.length / heatCapacity));
   const heatCount = Number(payload.heatCount === undefined ? needed : payload.heatCount);
   if (heatCount < needed || heatCount > approved.length) return refused(`每组最多 ${heatCapacity} 人，需要至少 ${needed} 组，且不能产生空组`);
-  const maxHeats = heatMode === HEAT_MODE.LANE ? MAX_HEATS_LANE : MAX_HEATS_CAPACITY;
-  if (!Number.isInteger(heatCount) || heatCount < 1 || heatCount > maxHeats) {
-    return refused(`组（枪）数应为 1–${maxHeats} 的整数`);
+  if (!Number.isInteger(heatCount) || heatCount < 1 || heatCount > MAX_HEATS) {
+    return refused(`组（枪）数应为 1–${MAX_HEATS} 的整数`);
   }
 
   // 决赛只有一个场次，容量就是每批人数（分道项目的跑道数）。预赛组数 ×
@@ -186,6 +185,10 @@ async function drawMeetHeats(payload = {}, ctx) {
     ? '预赛'
     : (heatCount > 1 ? `决赛 第 ${index} 枪` : '决赛'));
 
+  // 场次、报名与评分写入均推进项目版本。事务内用该版本验证快照，
+  // 120 人按 2 道分 60 组时只写 60 条场次，避免逐组重读两种操作相加超预算。
+  const sessionById = new Map(priorSessions.map(doc => [doc._id, doc]));
+
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!liveMeet(fresh)) return refused('运动会不存在或已删除');
@@ -196,10 +199,10 @@ async function drawMeetHeats(payload = {}, ctx) {
     const existingSessions = [];
     for (let i = 1; i <= heatCount; i += 1) {
       const key = meetSessionKey(fresh.meetId, eventKey, isHeatFinal ? 'heat' : 'final', i);
-      existingSessions.push({ index: i, key, current: await tx.sportsMeetSessions.getById(key) });
+      existingSessions.push({ index: i, key, current: sessionById.get(key) });
     }
     const finalKey = isHeatFinal ? meetSessionKey(fresh.meetId, eventKey, 'final', 1) : '';
-    const finalDoc = isHeatFinal ? await tx.sportsMeetSessions.getById(finalKey) : null;
+    const finalDoc = isHeatFinal ? sessionById.get(finalKey) : null;
 
     for (const { index: i, key, current } of existingSessions) {
       await tx.sportsMeetSessions.set(key, {
@@ -284,7 +287,7 @@ async function advanceMeetEvent(payload = {}, ctx) {
     ctx.repo.forMeet(scope).sportsMeetResultRows.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetScores.listByProject(eventKey),
   ]);
-  if (!event || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
+  if (!event || event.status === 'deleted' || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
   if (!canManageMeet(ctx)) return refused('只有校级管理员及以上可以推进晋级');
   if (event.rounds !== 'heat_final') return refused('该项目没有预赛，不需要晋级');
 
@@ -529,7 +532,7 @@ async function drawMeetBracket(payload = {}, ctx) {
     ctx.repo.forMeet(scope).sportsMeetEntries.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
   ]);
-  if (!event || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
+  if (!event || event.status === 'deleted' || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
   if (!canManageMeet(ctx)) return refused('只有校级管理员及以上可以编排赛制');
   if (event.scoreType !== MEET_SCORE_TYPE.VERSUS) {
     return refused('只有胜负项目需要签表；数值型项目请用预赛分组');
@@ -767,7 +770,7 @@ async function setMeetMatchWinner(payload = {}, ctx) {
   if (winner && !session.entryKeys.includes(winner)) return refused('胜者必须是本场的参赛方');
 
   const event = events.find((row) => row._id === session.eventKey);
-  if (!event || event.scoreType !== MEET_SCORE_TYPE.VERSUS) return refused('该场次不是胜负项目的对阵');
+  if (!event || event.status === 'deleted' || event.scoreType !== MEET_SCORE_TYPE.VERSUS) return refused('该场次不是胜负项目的对阵');
   const bracket = event.bracket || null;
   const format = (bracket && bracket.format) || event.format || MEET_FORMAT.SINGLE_ELIM;
   let totalRounds = bracket ? Number(bracket.totalRounds) || 1 : 1;
@@ -887,7 +890,7 @@ async function getMeetBracket(payload = {}, ctx) {
     ctx.repo.forMeet(scope).sportsMeetEntries.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
   ]);
-  if (!event || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
+  if (!event || event.status === 'deleted' || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
   if (event.scoreType !== MEET_SCORE_TYPE.VERSUS) return refused('该项目不是胜负项目');
 
   const approved = approvedOf(entries, eventKey);
@@ -991,7 +994,7 @@ async function resetMeetDraw(payload = {}, ctx) {
     ctx.repo.forMeet(scope).sportsMeetPublications.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetScores.listByProject(eventKey),
   ]);
-  if (!event || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
+  if (!event || event.status === 'deleted' || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
   if (!canManageMeet(ctx) && !isChiefJudge(ctx, meet)) {
     return refused('只有校级管理员及以上或本届总裁判可以重排');
   }

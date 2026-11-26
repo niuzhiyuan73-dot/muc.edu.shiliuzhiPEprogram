@@ -11,6 +11,7 @@ const { memoryMatchPage } = require('../server/services/match-list-query.js');
 const { fieldValues } = require('../server/services/scoped-team-reads.js');
 const { memoryDirectoryPage, memoryDirectoryCount } = require('../server/services/account-directory.js');
 const { memoryPersonalPage } = require('../server/services/personal-sports-query.js');
+const { memorySchoolReadIO } = require('./school-memory-read-io.js');
 const { memoryOverviewIO } = require('../server/services/school-overview-reads.js');
 const { pageOfCollection } = require('../server/services/event-list-page.js');
 
@@ -185,6 +186,7 @@ function createSchoolMemoryRepo(seed = {}, options = {}) {
       cmd: command,
       memberPage: async (scope, opts) => memoryDirectoryPage(list('schoolMembers'), list('users'), scope, opts),
       memberCount: async (scope, opts) => memoryDirectoryCount(list('schoolMembers'), list('users'), scope, opts),
+      ...memorySchoolReadIO(repo, list),
       personalPage: async (source, auth, query) => memoryPersonalPage(list, source, auth, query),
       matchPage: async (scope, opts) => memoryMatchPage(list('matches'), scope, opts),
       read,

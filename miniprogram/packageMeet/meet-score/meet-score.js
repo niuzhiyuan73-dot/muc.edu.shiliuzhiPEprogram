@@ -68,7 +68,7 @@ Page(withScoreDraftExperience({
   onLoad(options = {}) {
     this.unloaded = false;
     this.update({
-      schoolId: session.getSchoolId() || 'muc',
+      schoolId: options.schoolId || session.getSchoolId() || 'muc',
       meetId: String(options.meetId || ''),
     });
     return this.reload().then(() => {
@@ -192,7 +192,7 @@ Page(withScoreDraftExperience({
     try {
       let result = await this.client().getMeetSessionScores({ sessionKey, judgeId });
       const judges = (result.session && result.session.judges) || [];
-      if (this.data.canManage && !judgeId && judges.length) {
+      if (this.data.canPublish && !judgeId && judges.length) {
         judgeId = judges[0].judgeId;
         result = await this.client().getMeetSessionScores({ sessionKey, judgeId });
       }

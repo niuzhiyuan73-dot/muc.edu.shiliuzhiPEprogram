@@ -330,3 +330,116 @@ test('读成绩单不再逐人点读账号（第三轮审查 X-4）', async () =
   }
   assert.equal(pointReads, 0, `成绩单不该逐人点读账号（实际 ${pointReads} 次）`);
 });
+
+test('120 人按最少 2 道抽签，保留全体参赛记录并满足单事务预算', async () => {
+  const repo = createSchoolMemoryRepo({
+    schools: [{ _id: SCHOOL, schoolId: SCHOOL, status: 'active' }],
+    users, schoolMembers: members, schoolRoles: roles,
+  });
+  const created = await meetService.createSportsMeet({
+    name: '分组容量复核', year: 2026, startDate: '2026-10-24', endDate: '2026-10-25',
+  }, await ctxOf(repo, 'u_admin'));
+  const meetId = created.data.meet.meetId;
+  const admin = await ctxOf(repo, 'u_admin', meetId);
+  const configured = await meetService.configureMeetEvent({
+    templateId: 'sprint-100m', group: 'male', rounds: 'final', heatMode: 'lane', heatCapacity: 2,
+  }, admin);
+  assert.equal(configured.ok, true, configured.message);
+  const eventKey = configured.data.event.eventKey;
+  for (let i = 0; i < 120; i += 1) {
+    const id = `capacity-${i}`;
+    await repo.sportsMeetEntries.set(id, {
+      _id: id, schoolId: SCHOOL, meetId, eventKey, status: 'approved',
+      collegeId: String(i % 40), userIds: [id],
+    });
+  }
+  const { stats } = instrument(repo);
+  const { drawMeetHeats } = require('../src/server/services/meet-advance-service.js');
+  const result = await drawMeetHeats({ eventKey, seed: 25 }, admin);
+  assert.equal(result.ok, true, result.message);
+  assert.equal(result.data.heats.length, 60);
+  assert.equal(new Set(result.data.heats.flatMap(row => row.entryKeys)).size, 120);
+  assert.ok(stats.peak <= CLOUD_TX_BUDGET, `单事务 ${stats.peak} 次`);
+});
+
+function cancellationFixture(collegeCount) {
+  const meetId = 'meet_cancel_budget';
+  const eventKey = 'event_cancel_budget';
+  const rows = Array.from({ length: collegeCount }, (_, index) => ({
+    collegeId: `c${String(index + 1).padStart(2, '0')}`,
+    points: 10,
+    rank: 1,
+    userIds: [`u_c${index + 1}`],
+  }));
+  const repo = createSchoolMemoryRepo({
+    schools: [{ _id: SCHOOL, schoolId: SCHOOL, name: '中央民族大学', status: 'active' }],
+    users: [{ _id: 'u_admin', openId: 'o_admin', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL }],
+    schoolMembers: [{ _id: schoolMemberKey('u_admin', SCHOOL), schoolId: SCHOOL, userId: 'u_admin', status: 'active' }],
+    schoolRoles: [{ _id: schoolRoleKey('u_admin', SCHOOL), schoolId: SCHOOL, userId: 'u_admin', role: 'admin', status: 'active' }],
+    sportsMeets: [{ _id: meetId, schoolId: SCHOOL, meetId, name: '取消预算复核', status: 'running',
+      eventCount: 1, version: 1, scheduleRevision: 1, contentRevision: 1 }],
+    sportsMeetEvents: [{ _id: eventKey, schoolId: SCHOOL, meetId, eventKey, status: 'active', revision: 1, entryForm: 'single' }],
+    sportsMeetPublications: [{ _id: 'pub_cancel_budget', schoolId: SCHOOL, meetId, eventKey,
+      official: true, status: 'published', rows }],
+  });
+  return { repo, meetId, eventKey };
+}
+
+test('40 个学院取消项目仍在单事务预算内', async () => {
+  const { repo, meetId, eventKey } = cancellationFixture(40);
+  const probe = instrument(repo);
+  const result = await meetService.removeMeetEvent({ eventKey }, await ctxOf(repo, 'u_admin', meetId));
+  assert.equal(result.ok, true, result.message);
+  assert.ok(probe.stats.peak <= CLOUD_TX_BUDGET, `单事务 ${probe.stats.peak} 次`);
+  assert.equal((await repo.sportsMeetEvents.getById(eventKey)).status, 'deleted');
+});
+
+test('超过 40 个学院在事务前业务拒绝，不触发云端预算错误', async () => {
+  const { repo, meetId, eventKey } = cancellationFixture(50);
+  const probe = instrument(repo);
+  const result = await meetService.removeMeetEvent({ eventKey }, await ctxOf(repo, 'u_admin', meetId));
+  assert.equal(result.ok, false);
+  assert.match(result.message, /超过单次处理上限/);
+  assert.equal(probe.stats.perTx.length, 0, '超限取消不应进入事务');
+  assert.equal((await repo.sportsMeetEvents.getById(eventKey)).status, 'active');
+});
+
+test('超过 40 个学院并列第一在事务前业务拒绝', async () => {
+  const meetId = 'meet_publish_college_budget';
+  const eventKey = meetEventKey(meetId, 'sprint-100m', 'male');
+  const sessionKey = meetSessionKey(meetId, eventKey, 'final', 1);
+  const entries = Array.from({ length: 41 }, (_, index) => {
+    const id = `entry_${index + 1}`;
+    return { _id: id, schoolId: SCHOOL, meetId, eventKey, collegeId: `c${String(index + 1).padStart(2, '0')}`,
+      userIds: [`u_${index + 1}`], status: 'approved' };
+  });
+  const scores = entries.map((entry) => ({
+    _id: `score_${entry._id}`, schoolId: SCHOOL, meetId, eventKey, sessionKey,
+    entryKey: entry._id, judgeId: 'u_j1', state: 'submitted', scaled: 100,
+  }));
+  const repo = createSchoolMemoryRepo({
+    schools: [{ _id: SCHOOL, schoolId: SCHOOL, name: '中央民族大学', status: 'active' }],
+    users: [{ _id: 'u_admin', openId: 'o_admin', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL }],
+    schoolMembers: [{ _id: schoolMemberKey('u_admin', SCHOOL), schoolId: SCHOOL, userId: 'u_admin', status: 'active' }],
+    schoolRoles: [{ _id: schoolRoleKey('u_admin', SCHOOL), schoolId: SCHOOL, userId: 'u_admin', role: 'admin', status: 'active' }],
+    sportsMeets: [{ _id: meetId, schoolId: SCHOOL, meetId, name: '发布预算复核', status: 'running',
+      eventCount: 1, version: 1, scheduleRevision: 1, contentRevision: 1 }],
+    sportsMeetEvents: [{ _id: eventKey, schoolId: SCHOOL, meetId, eventKey, status: 'active', revision: 1,
+      scoreType: 'distance', order: 'desc', rounds: 'final', scored: true, entryForm: 'single' }],
+    sportsMeetEntries: entries,
+    sportsMeetScores: scores,
+    sportsMeetSessions: [{ _id: sessionKey, schoolId: SCHOOL, meetId, eventKey, round: 'final', index: 1,
+      entryKeys: entries.map((entry) => entry._id), status: 'running' }],
+    sportsMeetJudgeAssignments: [{ _id: 'assign_1', schoolId: SCHOOL, meetId, eventKey, sessionKey,
+      judgeId: 'u_j1', status: 'active', judgeAssignmentRevision: 0 }],
+  });
+  const admin = await ctxOf(repo, 'u_admin', meetId);
+  let transactions = 0;
+  const transaction = repo.transaction;
+  repo.transaction = (work) => { transactions += 1; return transaction(work); };
+
+  const result = await score.publishMeetResults({ eventKey }, admin);
+  assert.equal(result.ok, false);
+  assert.match(result.message, /超过单次处理上限/);
+  assert.equal(transactions, 0, '超限发布不应进入事务');
+});

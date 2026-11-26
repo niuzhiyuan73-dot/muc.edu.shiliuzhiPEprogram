@@ -24,6 +24,12 @@ const { COLLECTIONS } = require('../repository.js');
 const { attachSchoolRepository } = require('../school-repository.js');
 const { readPersonalSportsPage } = require('./personal-sports-page.js');
 const { readMemberPage, readMemberCount } = require('./member-page.js');
+const {
+  readMeetParticipantCounts, readMeetAwardeeCounts, readMeetOfficialCount,
+} = require('./meet-standing-counts.js');
+const {
+  readRatingPage, readRatingByUser, readPointsPage, readPointsPosition,
+} = require('./rank-page.js');
 const { matchListWhere } = require('../../lib/server/services/match-list-query.js');
 const { applyPatch } = require('../../lib/server/services/patch-utils.js');
 const { runTransactionWithRetry } = require('../../lib/server/services/tx-retry.js');
@@ -666,6 +672,34 @@ function buildCollections(scope, inTx, cmd) {
     memberCount: (schoolScope, options) => {
       if (inTx) throw new Error('事务内不允许查询会员目录');
       return readMemberCount(scope, cmd, schoolScope, options);
+    },
+    ratingPage: (schoolScope, options) => {
+      if (inTx) throw new Error('事务内不允许条件读取（memberRatings），请改用 getById');
+      return readRatingPage(scope, cmd, schoolScope, options);
+    },
+    ratingByUser: (schoolScope, options) => {
+      if (inTx) throw new Error('事务内不允许条件读取（memberRatings），请改用 getById');
+      return readRatingByUser(scope, cmd, schoolScope, options);
+    },
+    pointsPage: (schoolScope, options) => {
+      if (inTx) throw new Error('事务内不允许查询积分榜');
+      return readPointsPage(scope, cmd, schoolScope, options);
+    },
+    pointsPosition: (schoolScope, options) => {
+      if (inTx) throw new Error('事务内不允许查询积分榜');
+      return readPointsPosition(scope, cmd, schoolScope, options);
+    },
+    meetParticipantCounts: (meetScope) => {
+      if (inTx) throw new Error('事务内不允许统计运动会参赛人数');
+      return readMeetParticipantCounts(scope, meetScope);
+    },
+    meetAwardeeCounts: (meetScope) => {
+      if (inTx) throw new Error('事务内不允许统计运动会获奖人数');
+      return readMeetAwardeeCounts(scope, meetScope);
+    },
+    meetOfficialCount: (meetScope) => {
+      if (inTx) throw new Error('事务内不允许统计运动会正式成绩');
+      return readMeetOfficialCount(scope, meetScope);
     },
     matchPage: (schoolScope, options) => {
       if (inTx) throw new Error('事务内不允许条件读取（matches），请改用 getById');

@@ -75,7 +75,7 @@ function emptyResponse() {
 /**
  * 首页 BFF 聚合入口。
  *
- * @param {Object} [payload] { announcementLimit?, eventLimit?, eventFetchLimit?, guest? }
+ * @param {Object} [payload] { announcementLimit?, eventLimit?, eventFetchLimit? }
  * @param {Object} ctx 学校级上下文（由 buildMeetContext 构建，含 school / actor / schoolMember）
  * @returns {Promise<Object>}
  */
@@ -93,11 +93,11 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
   );
   const eventLimit = clampInt(payload.eventLimit, DEFAULT_EVENT_LIMIT, 1, 100);
   const eventFetchLimit = clampInt(payload.eventFetchLimit, Math.max(DEFAULT_EVENT_FETCH, Math.min(eventLimit, 20)), 1, 20);
-  const isGuest = payload.guest === true || !ctx.actorId;
+  const isGuest = !ctx.actorId;
 
-  // 游客允许看本校公告；已登录用户跨校只读浏览返回真实空聚合（不编数字）
+  // 游客允许看本校公告；已登录用户跨校只读浏览返回真实空聚合并标明无权查看（不编数字）
   const allowAnnouncements = isGuest || canReadLocalSchool(ctx);
-  if (!allowAnnouncements) return ok(emptyResponse());
+  if (!allowAnnouncements) return ok({ ...emptyResponse(), announcementRefused: true });
 
   // 并发点读本校各协会启用状态（按主键 6 次点读，0 次 .list()）
   const associations = allAssociations();
@@ -111,17 +111,17 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
     return Boolean(doc && doc.schoolId === ctx.schoolId && doc.association === assoc.id && doc.status === 'active');
   });
 
-  if (enabledAssociations.length === 0) return ok(emptyResponse());
-
-  const primaryAssoc = enabledAssociations[0].id;
-  const primaryScoped = ctx.repo.forScope({ schoolId: ctx.schoolId, association: primaryAssoc });
-
-  // 1. 公告（学校级只读 1 次，仅已发布）
+  // 公告在存储上带协会戳，读路径按 schoolId + association 过滤。首页与公告页
+  // 保持同一口径：优先首个**启用**协会；零启用时回退注册表首个协会，保证
+  // 「协会全停用」的学校仍能读到学校公告，而不是得到假空态。
+  const announcementAssociation = (enabledAssociations[0] || associations[0]).id;
+  const announcementScoped = ctx.repo.forScope({ schoolId: ctx.schoolId, association: announcementAssociation });
   let announcements = [];
   let annTotal = 0;
   let annHasMore = false;
+  let announcementError = false;
   try {
-    const annPage = await primaryScoped.announcements.listPage({
+    const annPage = await announcementScoped.announcements.listPage({
       limit: announcementPageLimit,
       status: ANNOUNCEMENT_STATUS.PUBLISHED,
     });
@@ -135,19 +135,36 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
     annTotal = Number(annPage.total || 0);
     annHasMore = Boolean(annPage.hasMore);
   } catch (err) {
+    announcementError = true;
     console.warn(`[home-bff] 读取 ${ctx.schoolId} 公告失败`, err && err.message);
   }
 
-  // 游客只看公告（§11.8）
+  // 游客只看公告（§11.8）。公告读取失败也返回 announcementError 标志，
+  // 与登录态同一错误语义：前端已经消费该标志决定是否展示重试与是否写缓存。
   if (isGuest) {
     return ok({
       ok: true,
       announcements: { announcements, total: annTotal, hasMore: annHasMore },
       upcomingEvents: [],
+      announcementError,
       summary: null,
       message: '',
     });
   }
+
+  if (enabledAssociations.length === 0) {
+    return ok({
+      ok: true,
+      announcements: { announcements, total: annTotal, hasMore: annHasMore },
+      upcomingEvents: [],
+      announcementError,
+      summary: null,
+      message: '',
+    });
+  }
+
+  const primaryAssoc = enabledAssociations[0].id;
+  const primaryScoped = ctx.repo.forScope({ schoolId: ctx.schoolId, association: primaryAssoc });
 
   // 2. 各启用协会并发取近期赛事 + 赛事/比赛总数（全走 listPage / homeSummary，0 次 .list()）
   const perAssoc = await Promise.all(enabledAssociations.map(async (assoc) => {
@@ -223,6 +240,8 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
   }));
 
   const readable = perAssoc.filter(item => item.ok);
+  // 公告与各协会都失败时也不抛裸异常：前端已消费 announcementError 决定重试与缓存，
+  // 抛错会让这条字段丢失，反而拿不到「为什么是空态」的原因。
   const mergedUpcoming = readable
     .flatMap(item => item.events)
     .filter(event => event.isSignup === true || event.isOngoing === true)
@@ -279,6 +298,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
     ok: true,
     announcements: { announcements, total: annTotal, hasMore: annHasMore },
     upcomingEvents,
+    announcementError,
     summary,
     message: '',
   });

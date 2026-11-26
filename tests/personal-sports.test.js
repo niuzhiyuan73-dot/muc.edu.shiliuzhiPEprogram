@@ -212,7 +212,9 @@ test('云数据库聚合契约：每个来源先限定学校/本人或授权，�
     const api = new Proxy({}, { get: (_obj, method) => method === 'end' ? async () => ({ list: [{ _id: 'one' }, { _id: 'two' }] }) : value => { trace.push([method, value]); return api; } });
     const db = { collection: name => { assert.ok(name); return { aggregate: () => api }; } };
     const result = await readPersonalSportsPage(db, { aggregate }, source, auth, { asOf: NOW.toISOString(), limit: 1 });
-    assert.equal(trace[0][0], 'match'); assert.equal(trace[0][1].schoolId, 'muc', source);
+    assert.equal(trace[0][0], 'match');
+    if (source === 'meetResult') assert.deepEqual(trace[0][1], { status: 'published', 'rows.userIds': 'u' });
+    else assert.equal(trace[0][1].schoolId, 'muc', source);
     assert.equal(result.rows.length, 1); assert.equal(result.hasMore, true);
     assert.ok(trace.findIndex(row => row[0] === 'group') < trace.findIndex(row => row[0] === 'limit'));
     assert.equal(trace.find(row => row[0] === 'limit')[1], 2);
@@ -251,4 +253,29 @@ test('排序时间用实际字段：actedAt 与 hubEvent.finishedAt', () => {
   const college = JSON.stringify(queryPlan('collegeExperience', auth, query));
   assert.match(college, /\$hubEvent\.finishedAt/, '学院赛经历应按 finishedAt 排序');
   assert.doesNotMatch(college, /\$hubEvent\.finishTime/, '不能再引用不存在的 finishTime');
+});
+
+test('转校后护照只继续显示本人旧校正式成绩，并使用当届学院快照', async () => {
+  const scopes = { schoolId: 'buaa', meetId: 'old-meet', eventKey: 'old-event' };
+  const { meetCollegeKey } = require('../src/shared/utils/meet-scope');
+  const f = fixture({
+    sportsMeets: [{ _id: scopes.meetId, schoolId: 'buaa', status: 'finished' }],
+    sportsMeetEvents: [{ ...scopes, _id: scopes.eventKey, status: 'active', name: '百米决赛' }],
+    sportsMeetColleges: [{ ...scopes, _id: meetCollegeKey(scopes.meetId, 'orig'), collegeId: 'orig', name: '原学院' }],
+    sportsMeetPublications: [
+      { ...scopes, _id: 'official', status: 'published', official: true, schoolName: '当届原校',
+        rows: [{ entryKey: 'mine', userIds: ['u'], collegeId: 'orig', status: 'result', rank: 1 },
+          { entryKey: 'other', userIds: ['v'], collegeId: 'orig', status: 'result', rank: 2 }] },
+      { ...scopes, _id: 'legacy-official', status: 'published', schoolName: '当届原校',
+        rows: [{ entryKey: 'mine-legacy', userIds: ['u'], collegeId: 'orig', status: 'result', rank: 2 }] },
+      { ...scopes, _id: 'heat', status: 'published', official: false,
+        rows: [{ entryKey: 'mine-heat', userIds: ['u'], status: 'result', rank: 1 }] },
+    ],
+  });
+  const page = await f.call({ section: 'passport', project: 'meet' });
+  assert.equal(page.items.length, 2);
+  assert.ok(page.items.every(item => item.target.schoolId === 'buaa'));
+  assert.ok(page.items.every(item => item.honor === true && /当届原校.*原学院/.test(item.subtitle)));
+  await patch(f.repo.sportsMeets, scopes.meetId, { status: 'deleted' });
+  assert.equal((await f.call({ section: 'passport', project: 'meet' })).items.length, 0);
 });

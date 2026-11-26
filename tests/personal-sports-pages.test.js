@@ -160,12 +160,22 @@ test('首页个人安排不请求游客数据；换校立即移除旧卡片，�
   await p.refreshPersonal(); assert.equal(p.data.personal, null); assert.equal(p.data.personalError, '');
 }));
 
-test('运动会待办深链打开真实场次编号；学校审核页面沿用当前浏览学校', async () => {
+test('运动会待办深链打开真实场次编号并保留学校范围；学校审核页面沿用当前浏览学校', async () => {
   const p = instantiate(loadPage('meet-score'));
   p.reload = async () => p.setData({ tasks: [{ sessionKey: '场次:100%' }], events: [] });
   let opened = ''; p.openSession = async id => { opened = id; };
-  await p.onLoad({ meetId: 'meet', sessionKey: encodeURIComponent('场次:100%') }); assert.equal(opened, '场次:100%');
+  await p.onLoad({ meetId: 'meet', schoolId: 'old-school', sessionKey: encodeURIComponent('场次:100%') });
+  assert.equal(opened, '场次:100%');
+  assert.equal(p.data.schoolId, 'old-school');
   session.setSchoolId('buaa');
   const school = instantiate(loadPage('school-identity')); school.reload = async () => {};
   await school.onLoad(); assert.equal(school.data.schoolId, 'buaa');
 });
+
+test('个人体育运动会录分深链只编码一次并携带学校范围', async () => withWx(async ({ navigations }) => {
+  assert.equal(openSportsTarget({ kind: 'meet_score', meetId: 'meet:100%', schoolId: 'old:school', sessionKey: '场次:100%' }), true);
+  const url = new URL(`https://example.test${navigations[0]}`);
+  assert.equal(url.searchParams.get('meetId'), 'meet:100%');
+  assert.equal(url.searchParams.get('schoolId'), 'old:school');
+  assert.equal(url.searchParams.get('sessionKey'), '场次:100%');
+}));

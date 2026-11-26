@@ -92,7 +92,7 @@
     <view wx:else class="my-rank-hint">{{view.meHint}}</view>
 
     <!-- ========== 按名字找会员 ========== -->
-    <!-- 只是把下面的积分榜过一遍，不重新排名；搜索范围是全量，
+    <!-- 按关键词查询全榜，保留原名次，
          前十之外的人也能被搜到 -->
     <view class="search-bar">
       <input
@@ -113,7 +113,9 @@
         <view class="rank-head-count">{{playerCountText}}</view>
       </view>
 
-      <view wx:if="{{empty}}" class="empty-note">{{emptyNote}}</view>
+      <view wx:if="{{searchLoading}}" class="empty-note">正在搜索…</view>
+      <button wx:elif="{{searchError}}" class="btn btn-outline" bindtap="onMoreBoardSearch">{{searchError}}，点此重试</button>
+      <view wx:elif="{{empty}}" class="empty-note">{{emptyNote}}</view>
 
       <!-- 点一行就去看这个人的完整战绩 -->
       <view
@@ -143,6 +145,7 @@
           <view class="rank-note">{{item.noteText}}</view>
         </view>
       </view>
+      <button wx:if="{{searchCursor && !searchError}}" class="btn btn-outline" disabled="{{searchLoading}}" bindtap="onMoreBoardSearch">加载更多</button>
     </view>
 
     <view wx:if="{{isMock}}" class="mock-note">

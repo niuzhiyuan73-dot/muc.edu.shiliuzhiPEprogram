@@ -67,7 +67,7 @@ Page({
   onLoad(options = {}) {
     this.unloaded = false;
     this.update({
-      schoolId: session.getSchoolId() || 'muc',
+      schoolId: options.schoolId || session.getSchoolId() || 'muc',
       meetId: String(options.meetId || ''),
     });
     return this.reload();
@@ -98,7 +98,7 @@ Page({
     try {
       const [board, entries, meet, leads] = await Promise.all([
         this.client().listMeetCollegeEvents(this.scopePayload()),
-        this.client().listMeetEntries({}),
+        this.client().listMeetEntries(this.scopePayload()),
         // 报名窗口状态：截止之后页面不能再写「可报名」，点了才被拒
         this.client().getSportsMeet({ meetId: this.data.meetId }),
         // 部长名单只有管理员能取；非管理员这里会失败，按空处理
@@ -270,7 +270,7 @@ Page({
     }
     this.update({ busy: true, error: '', notice: '' });
     try {
-      await this.client().submitMeetCollegeEntry({ eventKey: activeEventKey, userIds: picked });
+      await this.client().submitMeetCollegeEntry({ eventKey: activeEventKey, userIds: picked, ...this.scopePayload() });
       this.update({ busy: false, notice: '已提交，等待校级审核', activeEventKey: '', applicants: [], picked: [] });
       return this.reload();
     } catch (err) {
@@ -380,6 +380,6 @@ Page({
   },
 
   onOpenDetail() {
-    return wx.navigateTo({ url: `/packageMeet/meet-detail/meet-detail?meetId=${this.data.meetId}` });
+    return wx.navigateTo({ url: `/packageMeet/meet-detail/meet-detail?meetId=${encodeURIComponent(this.data.meetId)}&schoolId=${encodeURIComponent(this.data.schoolId)}` });
   },
 });

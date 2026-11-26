@@ -119,6 +119,12 @@ function buildScoped(repo, io, inTx, options) {
         return io.query(key, { ...expected, eventKey: projectKey });
       };
     }
+    if (key === 'sportsMeetParticipantClaims') {
+      result[key].listClaimsByIds = (ids) => {
+        if (inTx) throw new Error('事务内不允许批读参赛声明');
+        return io.byIds(key, ids, expected);
+      };
+    }
     if (key === 'sportsMeetScores' || key === 'sportsMeetJudgeAssignments') {
       result[key].listBySession = (sessionKey) => {
         if (typeof sessionKey !== 'string' || !sessionKey) return Promise.resolve([]);
@@ -219,7 +225,22 @@ function buildScoped(repo, io, inTx, options) {
     };
   }
 
+  if (result.sportsMeetEntries) {
+    result.sportsMeetEntries.participantCountsByCollege = () => {
+      if (inTx) throw new Error('事务内不允许统计运动会参赛人数');
+      return io.meetParticipantCounts(expectedOf('sportsMeetEntries'));
+    };
+  }
+
   if (result.sportsMeetPublications) {
+    result.sportsMeetPublications.awardeeCountsByCollege = () => {
+      if (inTx) throw new Error('事务内不允许统计运动会获奖人数');
+      return io.meetAwardeeCounts(expectedOf('sportsMeetPublications'));
+    };
+    result.sportsMeetPublications.countOfficial = () => {
+      if (inTx) throw new Error('事务内不允许统计运动会正式成绩');
+      return io.meetOfficialCount(expectedOf('sportsMeetPublications'));
+    };
     result.sportsMeetPublications.listByParticipant = (userId) => {
       if (inTx) throw new Error('事务内不允许条件读取（sportsMeetPublications），请改用 getById');
       if (typeof userId !== 'string' || !userId) return Promise.resolve([]);
@@ -280,6 +301,18 @@ function buildScoped(repo, io, inTx, options) {
       if (inTx) throw new Error('事务内不允许条件读取（memberRatings），请改用 getById');
       return io.count('memberRatings', rankedWhere(options));
     };
+    // 权威有效评级：账号 active/本校 + 会籍 active + 评级池/性别/场次/在册状态。
+    // 分页、总数与完整排序键之前的人数都在数据库适配器内完成。
+    result.memberRatings.listEffectivePage = (options = {}) => {
+      if (inTx) throw new Error('事务内不允许条件读取（memberRatings），请改用 getById');
+      if (!io.ratingPage) throw new Error('有效评级分页适配器未接入');
+      return io.ratingPage(scope, options);
+    };
+    result.memberRatings.getEffectiveRating = (options = {}) => {
+      if (inTx) throw new Error('事务内不允许条件读取（memberRatings），请改用 getById');
+      if (!io.ratingByUser) throw new Error('有效评级适配器未接入');
+      return io.ratingByUser(scope, options);
+    };
   }
 
   if (!inTx) result.transaction = (fn) => repo.transaction((tx) => fn(surfaceOf(tx, scope)));
@@ -295,6 +328,17 @@ function buildScoped(repo, io, inTx, options) {
       if (inTx) throw new Error('事务内不允许查询会员目录');
       if (!io.memberCount) throw new Error('会员目录计数适配器未接入');
       return io.memberCount(scope, options);
+    };
+    // 积分榜与积分搜索共用：数据库内完成资格、积分、关键词、keyset 与名次计数。
+    result.schoolMembers.listPointsPage = (options = {}) => {
+      if (inTx) throw new Error('事务内不允许查询积分榜');
+      if (!io.pointsPage) throw new Error('积分分页适配器未接入');
+      return io.pointsPage(scope, options);
+    };
+    result.schoolMembers.getPointsPosition = (options = {}) => {
+      if (inTx) throw new Error('事务内不允许查询积分榜');
+      if (!io.pointsPosition) throw new Error('积分名次适配器未接入');
+      return io.pointsPosition(scope, options);
     };
   }
 

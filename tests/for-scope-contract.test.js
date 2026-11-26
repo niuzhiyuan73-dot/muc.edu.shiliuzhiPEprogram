@@ -99,7 +99,8 @@ test('受范围仓储的集合方法面就是约定的那一套（钉住契约�
     if (key === 'memberRatings') {
       // listByIds（2026-10-26 只读审查 P2-6）：按「学校 + 协会 + 人 + 池」的
       // 确定性主键批读，替掉「查一个人也整表读全校评级」。
-      expected = [...expected, 'listTop', 'countRanked', 'listByUser', 'listByIds'];
+      expected = [...expected, 'listTop', 'countRanked', 'listByUser', 'listByIds',
+        'listEffectivePage', 'getEffectiveRating'];
     }
     // 名录页给每一行算权限标签：20 行 × 2 次点读 → 两条 listByIds（H-5）。
     // schoolMembers 同理：比赛列表只要「这页参赛者属于哪个学院」（第三轮 X-3）。
@@ -111,7 +112,8 @@ test('受范围仓储的集合方法面就是约定的那一套（钉住契约�
       // 名册分页、待审计数、学号判重的下推读，替掉「整校读回来再过滤」。
       // countDirectory（2026-10-29 第十一轮审计 P2-9）：与 listDirectoryPage 同一套
       // 过滤的聚合计数，供首页概况与身份页总数使用，替掉「拉全量再数长度」。
-      expected = [...expected, 'listDirectoryPage', 'countDirectory', 'listByStatus', 'countByStatus', 'listByStudentId'];
+      expected = [...expected, 'listDirectoryPage', 'countDirectory', 'listByStatus', 'countByStatus', 'listByStudentId',
+        'listPointsPage', 'getPointsPosition'];
     }
     if (key === 'teams' || key === 'teamEvents') expected = [...expected, 'listByIds'];
     if (key === 'teamMembers') expected = [...expected, 'listByUser', 'listByTeams'];

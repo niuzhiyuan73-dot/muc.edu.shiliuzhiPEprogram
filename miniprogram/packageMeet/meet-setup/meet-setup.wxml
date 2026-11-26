@@ -134,6 +134,15 @@
         >不限</view>
       </view>
 
+      <view class="meet-form-row">
+        <text class="meet-form-label">计入学院总分</text>
+        <switch checked="{{item.scored}}" data-index="{{index}}" bindchange="onScoredChange" />
+      </view>
+      <view wx:if="{{item.scored}}" class="meet-form-row">
+        <text class="meet-form-label">1–8 名积分</text>
+        <input class="meet-points-input" value="{{item.pointsText}}" placeholder="9/7/6/5/4/3/2/1"
+          data-index="{{index}}" bindinput="onPointsInput" bindblur="onPointsBlur" />
+      </view>
       <!-- 赛制（轮次/分组/签表）不在这里定：它取决于报名人数，放到报名截止后的编排页 -->
       <view class="meet-form-row">
         <text class="meet-form-hint">轮次与赛制在报名截止后、赛程编排页设置</text>

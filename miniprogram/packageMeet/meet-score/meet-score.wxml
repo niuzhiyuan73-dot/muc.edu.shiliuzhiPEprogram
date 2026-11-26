@@ -42,7 +42,7 @@
 
         <view class="meet-hint">{{scoreFormatHint}}</view>
         <view class="meet-hint">本场裁判：{{sessionJudgeNames}}</view>
-        <picker wx:if="{{canManage && scoringJudges.length}}" range="{{scoringJudges}}" range-key="name" value="{{scoringJudgeIndex}}" bindchange="onPickScoringJudge"><view class="meet-hint">代录裁判：{{scoringJudges[scoringJudgeIndex].name}}（点击切换）</view></picker>
+        <picker wx:if="{{canPublish && scoringJudges.length}}" range="{{scoringJudges}}" range-key="name" value="{{scoringJudgeIndex}}" bindchange="onPickScoringJudge"><view class="meet-hint">代录裁判：{{scoringJudges[scoringJudgeIndex].name}}（点击切换）</view></picker>
         <view wx:if="{{!canEnterSession}}" class="meet-warn">你没有被指派到这个场次，不能录入成绩</view>
         <view wx:if="{{scoreItems.length === 0}}" class="meet-hint">该场次还没有通过审核的参赛记录</view>
         <view wx:for="{{scoreItems}}" wx:for-item="row" wx:key="entryKey" class="meet-score-row">

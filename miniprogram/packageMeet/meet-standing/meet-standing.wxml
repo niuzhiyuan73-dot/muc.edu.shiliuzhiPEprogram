@@ -32,12 +32,14 @@
           <text class="meet-college">学院</text>
           <text class="meet-total">总分</text>
           <text class="meet-medal">奖牌</text>
+          <text class="meet-medal">参赛 / 获奖</text>
         </view>
         <view wx:for="{{board}}" wx:key="collegeId" class="meet-tr">
           <text class="meet-rank">{{item.rank}}</text>
           <text class="meet-college">{{item.collegeName}}</text>
           <text class="meet-total">{{item.total}}</text>
           <text class="meet-medal">{{item.gold || item.silver || item.bronze ? (item.gold ? '金' + item.gold : '') + (item.silver ? ' 银' + item.silver : '') + (item.bronze ? ' 铜' + item.bronze : '') : '—'}}</text>
+          <text class="meet-medal">{{item.participantCount}} / {{item.awardeeCount}}</text>
         </view>
       </view>
 

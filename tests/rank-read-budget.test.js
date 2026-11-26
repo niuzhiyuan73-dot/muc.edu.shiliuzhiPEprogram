@@ -72,7 +72,7 @@ function spyScope(repo) {
     const surface = raw(input);
     const collection = surface.memberRatings;
     if (collection) {
-      for (const method of ['list', 'listTop', 'countRanked', 'listByUser']) {
+      for (const method of ['list', 'listTop', 'countRanked', 'listByUser', 'listEffectivePage', 'getEffectiveRating']) {
         if (typeof collection[method] !== 'function') continue;
         const original = collection[method];
         collection[method] = (...args) => {
@@ -94,16 +94,15 @@ async function callRanking(repo, payload = {}, actor = 'm55') {
 }
 
 describe('榜单读量：条件下推', () => {
-  test('不再整表读评级：走 listTop / countRanked / listByUser', async () => {
+  test('默认榜走有效评级分页，不再整表读或内存回退', async () => {
     const repo = fixture();
     const calls = spyScope(repo);
     const data = await callRanking(repo, {});
     assert.equal(data.ok, true, data.message);
 
-    assert.ok(!calls.some(call => call.method === 'list'),
-      '整表读 memberRatings 回来了——那是这轮要消掉的 80 页');
-    assert.ok(calls.some(call => call.method === 'listTop'), '要用 listTop 取前 N');
-    assert.ok(calls.some(call => call.method === 'countRanked'), '要用聚合计数拿总人数');
+    assert.ok(!calls.some(call => call.method === 'list'), '整表读 memberRatings 回来了');
+    assert.ok(calls.some(call => call.method === 'listEffectivePage'), '要用有效评级分页取前 N');
+    assert.ok(calls.some(call => call.method === 'getEffectiveRating'), '榜外本人要取有效评级');
   });
 
   test('前 10 行按 elo 降序，人数是聚合计数（不是取回来再数）', async () => {
@@ -150,6 +149,44 @@ describe('榜单读量：条件下推', () => {
     assert.equal(data.total, 59, '转出的人不占名次');
     assert.ok(!data.rows.some(row => row.userId === 'm02'), 'm02 不该出现在榜上');
     assert.equal(data.rows[1].userId, 'm03', '后面的人顺位递补');
+  });
+
+  test('权威账号与会籍过滤残留评级，搜索与默认榜计数一致', async () => {
+    const repo = fixture();
+    const user = await repo.users.getById('m02');
+    await repo.users.set('m02', { ...user, platformStatus: 'disabled', primarySchoolId: '' });
+    const member = await repo.schoolMembers.getById(schoolMemberKey('m02', SCHOOL));
+    await repo.schoolMembers.set(member._id, { ...member, status: SCHOOL_MEMBER_STATUS.LEFT });
+
+    const search = await callRanking(repo, { project: 'men_singles', keyword: 'm02' });
+    assert.equal(search.total, 0);
+    assert.deepEqual(search.rows, []);
+
+    const board = await callRanking(repo, { project: 'men_singles' });
+    assert.equal(board.total, 59);
+    assert.ok(!board.rows.some(row => row.userId === 'm02'));
+  });
+
+  test('榜外失效评级不进入默认总人数和后续会员名次', async () => {
+    const repo = fixture();
+    const user = await repo.users.getById('m55');
+    await repo.users.set('m55', { ...user, platformStatus: 'disabled', primarySchoolId: '' });
+    const member = await repo.schoolMembers.getById(schoolMemberKey('m55', SCHOOL));
+    await repo.schoolMembers.set(member._id, { ...member, status: SCHOOL_MEMBER_STATUS.LEFT });
+
+    const data = await callRanking(repo, { project: 'men_singles' }, 'm56');
+    assert.equal(data.total, 59);
+    assert.equal(data.me.rank, 55);
+  });
+
+  test('关键词搜索走数据库分页原语，不再拉取完整评级池', async () => {
+    const repo = fixture();
+    const calls = spyScope(repo);
+    const data = await callRanking(repo, { project: 'men_singles', keyword: 'm55' });
+    assert.equal(data.total, 1);
+    assert.equal(data.rows[0].rank, 55);
+    assert.ok(calls.some(call => call.method === 'listEffectivePage'));
+    assert.ok(!calls.some(call => call.method === 'list'));
   });
 
   test('新库榜单不执行旧数据回填巡检', async () => {

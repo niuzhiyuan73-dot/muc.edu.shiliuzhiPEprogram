@@ -165,7 +165,9 @@ test('同一项目组别重复配置是覆盖，不重复计数', async () => {
   await meetService.configureMeetEvent({ templateId: 'sprint-100m', group: 'male', perCollegeLimit: 3 }, ctx);
   const again = await meetService.configureMeetEvent({ templateId: 'sprint-100m', group: 'female', perCollegeLimit: 3 }, ctx);
   assert.equal(again.data.eventCount, 2);
-  const third = await meetService.configureMeetEvent({ templateId: 'sprint-100m', group: 'male', perCollegeLimit: 2 }, ctx);
+  const third = await meetService.configureMeetEvent({
+    templateId: 'sprint-100m', group: 'male', perCollegeLimit: 2, expectedRevision: 1,
+  }, ctx);
   assert.equal(third.data.eventCount, 2, '同项目组别重复配置不应再加一项');
   assert.equal(third.data.event.perCollegeLimit, 2);
 });
@@ -294,7 +296,7 @@ test('项目模板搜索：46 项、别名命中、可按分类筛选', async ()
   assert.equal(shows.data.items[0].defaultScored, false, '展示类默认不计分（N16）');
 });
 
-test('删除草稿：软删除，列表不再出现；已发布的拒绝删除', async () => {
+test('草稿与已发布运动会均可软删除，列表不再出现', async () => {
   const repo = makeRepo();
   const meetId = await createDraft(repo);
   const deleted = await meetService.deleteSportsMeet({}, await ctxOf(repo, 'u_admin', meetId));
@@ -310,9 +312,13 @@ test('删除草稿：软删除，列表不再出现；已发布的拒绝删除',
   const ctx = await ctxOf(repo2, 'u_admin', liveId);
   await meetService.configureMeetEvent({ templateId: 'sprint-100m', group: 'male' }, ctx);
   await meetService.publishMeetRegistration(WINDOW, ctx);
-  const refused = await meetService.deleteSportsMeet({}, ctx);
-  assert.equal(refused.ok, false);
-  assert.match(refused.message, /撤销发布/);
+  assert.equal((await meetService.deleteSportsMeet({}, ctx)).ok, true);
+  assert.equal((await repo2.sportsMeets.getById(liveId)).status, 'deleted');
+  assert.equal((await meetService.getSportsMeet({ meetId: liveId }, ctx)).ok, false);
+  const audits = (await repo2.auditLogs.list()).filter(row => row.action === 'deleteSportsMeet');
+  assert.equal(audits.length, 1, '整届删除必须留审计');
+  assert.equal(audits[0].meetId, liveId);
+  assert.equal(audits[0].actorId, 'u_admin');
 });
 
 test('协议 2 的 meet 分支：不带 association 也能分发', async () => {

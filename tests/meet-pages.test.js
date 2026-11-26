@@ -20,7 +20,9 @@ const ROOT = path.join(__dirname, '..');
 const MINI = path.join(ROOT, 'miniprogram');
 // 页面已按域拆进分包，路径一律从 app.json 查，见 helpers/page-registry.js
 const { pagePathOf, pageFileOf, isRegistered } = require('./helpers/page-registry.js');
-const { instantiate } = require('./helpers/page-harness.js');
+const { instantiate, withWx } = require('./helpers/page-harness.js');
+const meetClient = require('../miniprogram/packageMeet/services/meet.js');
+const schoolSession = require('../miniprogram/services/school-session.js');
 
 const PAGES = ['meet-list', 'meet-detail', 'meet-setup', 'meet-college', 'meet-schedule', 'meet-score', 'meet-standing'];
 
@@ -49,6 +51,15 @@ function handlersOf(name) {
   const names = new Set();
   for (const match of source.matchAll(/(?:bind|catch)[a-z]*="([A-Za-z0-9_]+)"/g)) names.add(match[1]);
   return [...names];
+}
+
+function configuredEvent(overrides = {}) {
+  return {
+    key: 'sprint-100m|male', templateId: 'sprint-100m', group: 'male',
+    name: '100 米', groupLabel: '男子', entryForm: 'single', scored: true, revision: 0,
+    members: 1, membersUnlimited: false, limit: 3, limitUnlimited: false, pointsText: '',
+    saved: true, ...overrides,
+  };
 }
 
 test('运动会七个页面都已注册，且 js/json/wxml/wxss 齐备', () => {
@@ -142,6 +153,286 @@ test('详情页与向导页的关键动作存在', () => {
     'openSession', 'loadEventSessions', 'onPickScoreSession', 'onNextSession']) {
     assert.equal(typeof scorePage[method], 'function', `录分页缺少 ${method}`);
   }
+});
+
+
+test('总裁判可见代录裁判切换器', () => {
+  const source = fs.readFileSync(pageFileOf('meet-score', '.wxml'), 'utf8');
+  assert.match(source, /wx:if="\{\{canPublish && scoringJudges.length\}\}"/);
+  assert.doesNotMatch(source, /wx:if="\{\{canManage && scoringJudges.length\}\}"/);
+});
+
+test('总裁判从服务数据获得代录裁判名单，并可按裁判切换录分', async () => {
+  const page = instantiate(loadPage('meet-score'));
+  const judges = [
+    { judgeId: 'judge-1', name: '甲裁判' },
+    { judgeId: 'judge-2', name: '乙裁判' },
+  ];
+  const scoreCalls = [];
+  page.client = () => ({
+    getMyMeetJudgeTasks: async () => ({ items: [] }),
+    getMeetSchedule: async () => ({
+      canManage: false,
+      canPublish: true,
+      items: [{
+        eventKey: 'event-1', name: '100 米', group: 'male', scoreType: 'time', rounds: 'final',
+        sessions: [{ sessionKey: 'session-1', round: 'final', index: 1, roundLabel: '决赛', entryKeys: [] }],
+      }],
+    }),
+    getMeetSessionScores: async (payload) => {
+      scoreCalls.push(payload);
+      return { session: { eventKey: 'event-1', judges }, items: [], canEnter: true };
+    },
+    listMeetEventSessions: async () => ({ items: [] }),
+  });
+
+  await page.reload();
+  assert.equal(page.data.canManage, false);
+  assert.equal(page.data.canPublish, true);
+
+  await page.onOpenSession({ currentTarget: { dataset: { sessionKey: 'session-1' } } });
+  assert.deepEqual(page.data.scoringJudges, judges);
+  assert.equal(page.data.scoringJudgeId, 'judge-1');
+  assert.equal(page.data.scoringJudgeIndex, 0);
+  assert.deepEqual(scoreCalls, [
+    { sessionKey: 'session-1', judgeId: '' },
+    { sessionKey: 'session-1', judgeId: 'judge-1' },
+  ]);
+
+  await page.onPickScoringJudge({ detail: { value: '1' } });
+  assert.equal(page.data.scoringJudgeId, 'judge-2');
+  assert.equal(page.data.scoringJudgeIndex, 1);
+  assert.deepEqual(scoreCalls[2], { sessionKey: 'session-1', judgeId: 'judge-2' });
+});
+
+test('详情页四个跨校入口编码传递学校范围', async () => withWx(async ({ navigations }) => {
+  const page = instantiate(loadPage('meet-detail'));
+  const meetId = 'meet:100%/&+';
+  const schoolId = 'school:旧/&+%';
+  page.setData({ meetId, schoolId });
+  const routes = [
+    ['onOpenSchedule', '/packageMeet/meet-schedule/meet-schedule', ''],
+    ['onOpenCollege', '/packageMeet/meet-college/meet-college', ''],
+    ['onOpenBasic', '/packageMeet/meet-setup/meet-setup', '1'],
+    ['onOpenSetup', '/packageMeet/meet-setup/meet-setup', ''],
+  ];
+
+  for (const [method, pagePath, step] of routes) {
+    await page[method]();
+    const url = new URL(`https://example.test${navigations[navigations.length - 1]}`);
+    assert.equal(url.pathname, pagePath, method);
+    assert.equal(url.searchParams.get('meetId'), meetId, method);
+    assert.equal(url.searchParams.get('schoolId'), schoolId, method);
+    assert.equal(url.searchParams.get('step') || '', step, method);
+  }
+  assert.equal(navigations.length, routes.length);
+}));
+
+test('跨校目标页优先采用 options.schoolId，并用该范围请求服务数据', async () => {
+  const previousGetSchoolId = schoolSession.getSchoolId;
+  const previousForScope = meetClient.forScope;
+  const schoolId = 'school:target&+';
+  const meetId = 'meet:target&+';
+  const calls = [];
+  const methods = {
+    listSportsEventTemplates: async () => ({ items: [], categories: [] }),
+    getSportsMeet: async () => ({ meet: { status: 'draft', registration: { open: true } }, events: [] }),
+    getMeetSchedule: async () => ({ items: [], canManage: false }),
+    listMeetCollegeEvents: async () => ({ collegeId: 'college-1', items: [], byAdmin: false }),
+    listMeetEntries: async () => ({ items: [] }),
+    listMeetCollegeLeads: async () => ({ items: [] }),
+  };
+  schoolSession.getSchoolId = () => 'session-school';
+  meetClient.forScope = (scope) => Object.fromEntries(Object.entries(methods).map(([name, method]) => [name,
+    async (payload) => {
+      calls.push({ name, scope: { ...scope }, payload });
+      return method(payload);
+    }]));
+
+  try {
+    const cases = [
+      { name: 'meet-schedule', options: {}, expected: ['getMeetSchedule'] },
+      { name: 'meet-college', options: {}, expected: ['listMeetCollegeEvents', 'listMeetEntries', 'getSportsMeet'] },
+      { name: 'meet-setup', options: { step: '1' }, expected: ['getSportsMeet', 'listSportsEventTemplates'] },
+      { name: 'meet-setup', options: {}, expected: ['getSportsMeet', 'listSportsEventTemplates'] },
+    ];
+    for (const item of cases) {
+      const page = instantiate(loadPage(item.name));
+      const start = calls.length;
+      await page.onLoad({ meetId, schoolId, ...item.options });
+      assert.equal(page.data.schoolId, schoolId, item.name);
+      assert.equal(page.data.meetId, meetId, item.name);
+
+      const pageCalls = calls.slice(start);
+      assert.ok(pageCalls.length > 0, `${item.name} 未请求服务数据`);
+      for (const call of pageCalls) {
+        assert.equal(call.scope.schoolId, schoolId, `${item.name}.${call.name}`);
+        if (call.name !== 'listSportsEventTemplates') {
+          assert.equal(call.scope.meetId, meetId, `${item.name}.${call.name}`);
+        }
+      }
+      for (const method of item.expected) {
+        assert.ok(pageCalls.some((call) => call.name === method), `${item.name} 未调用 ${method}`);
+      }
+    }
+  } finally {
+    schoolSession.getSchoolId = previousGetSchoolId;
+    meetClient.forScope = previousForScope;
+  }
+});
+
+test('跨校运动会详情跳转录分页时保留学校范围', async () => withWx(async ({ navigations }) => {
+  const page = instantiate(loadPage('meet-detail'));
+  page.setData({ meetId: 'meet:100%', schoolId: 'old:school' });
+  await page.onOpenScore();
+  const url = new URL(`https://example.test${navigations[0]}`);
+  assert.equal(url.searchParams.get('meetId'), 'meet:100%');
+  assert.equal(url.searchParams.get('schoolId'), 'old:school');
+}));
+
+test('跨校学院工作台跳转详情时保留学校范围并编码编号', async () => withWx(async ({ navigations }) => {
+  const page = instantiate(loadPage('meet-college'));
+  page.setData({ meetId: 'meet:100%/&+', schoolId: 'old:school/&+' });
+  await page.onOpenDetail();
+  const url = new URL(`https://example.test${navigations[0]}`);
+  assert.equal(url.searchParams.get('meetId'), 'meet:100%/&+');
+  assert.equal(url.searchParams.get('schoolId'), 'old:school/&+');
+}));
+
+test('跨校赛程页跳转录分时保留学校范围并编码编号', async () => withWx(async ({ navigations }) => {
+  const page = instantiate(loadPage('meet-schedule'));
+  page.setData({ meetId: 'meet:100%/&+', schoolId: 'old:school/&+' });
+  await page.onOpenScore();
+  const url = new URL(`https://example.test${navigations[0]}`);
+  assert.equal(url.searchParams.get('meetId'), 'meet:100%/&+');
+  assert.equal(url.searchParams.get('schoolId'), 'old:school/&+');
+}));
+
+
+test('编辑即标记未保存，完成等待非防抖在途请求且不重复提交', async () => withWx(async () => {
+  const page = instantiate(loadPage('meet-setup'));
+  const meetId = 'meet:100%/&+';
+  const schoolId = 'school:旧/&+%';
+  page.setData({ meetId, schoolId, picked: [configuredEvent()], pickedCount: 1 });
+  const redirects = [];
+  const calls = [];
+  global.wx.redirectTo = ({ url }) => redirects.push(url);
+
+  let releaseSave;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  page.client = () => ({ configureMeetEvent: (payload) => {
+    calls.push(payload);
+    markStarted();
+    return new Promise((resolve) => { releaseSave = resolve; });
+  } });
+
+  const saving = page.applyChange(0, { limit: 5 });
+  assert.equal(page.data.picked[0].saved, false, '编辑后必须立即显示未保存');
+  const completing = page.onSubmit();
+  const repeated = page.onSubmit();
+  await started;
+  assert.equal(page.data.busy, true);
+  assert.equal(redirects.length, 0, '保存未完成不能跳转');
+  await repeated;
+  assert.equal(calls.length, 1, '重复点击完成不能额外提交');
+
+  releaseSave({ event: { revision: 1 } });
+  await Promise.all([saving, completing]);
+  assert.equal(calls.length, 1, '在途保存完成后不能再重试同一份改动');
+  assert.equal(page.data.picked[0].saved, true);
+  assert.equal(page.data.busy, false);
+  assert.equal(redirects.length, 1);
+  const url = new URL(`https://example.test${redirects[0]}`);
+  assert.equal(url.searchParams.get('meetId'), meetId);
+  assert.equal(url.searchParams.get('schoolId'), schoolId);
+}));
+
+test('在途保存返回后，新输入的积分仍保持未保存并在失焦时重新入库', async () => withWx(async () => {
+  const page = instantiate(loadPage('meet-setup'));
+  page.setData({ picked: [configuredEvent()], pickedCount: 1 });
+  const calls = [];
+  let releaseSave;
+  let first = true;
+  const started = new Promise((resolve) => {
+    page.client = () => ({ configureMeetEvent: (payload) => {
+      calls.push(payload);
+      if (!first) return Promise.resolve({ event: { revision: 2 } });
+      first = false;
+      resolve();
+      return new Promise((resolve) => { releaseSave = resolve; });
+    } });
+  });
+
+  const saving = page.onScoredChange({ currentTarget: { dataset: { index: 0 } }, detail: { value: false } });
+  await started;
+  page.onPointsInput({ currentTarget: { dataset: { index: 0 } }, detail: { value: '9,7,6,5,4,3,2,1' } });
+  releaseSave({ event: { revision: 1 } });
+  await saving;
+  assert.equal(page.data.picked[0].saved, false, '旧请求不能把新输入标成已保存');
+
+  await page.onPointsBlur({ currentTarget: { dataset: { index: 0 } } });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].personalPoints, [9, 7, 6, 5, 4, 3, 2, 1]);
+  assert.equal(calls[1].expectedRevision, 1);
+  assert.equal(page.data.picked[0].saved, true);
+}));
+
+test('延迟保存失败时完成等待重试，显示失败且不跳转', async () => withWx(async () => {
+  const page = instantiate(loadPage('meet-setup'));
+  page.setData({ meetId: 'meet-1', schoolId: 'school-1', picked: [configuredEvent()], pickedCount: 1 });
+  const redirects = [];
+  const errors = [];
+  global.wx.redirectTo = ({ url }) => redirects.push(url);
+  global.wx.showModal = ({ content }) => errors.push(content);
+
+  let rejectSave;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  let calls = 0;
+  page.client = () => ({ configureMeetEvent: async () => {
+    calls += 1;
+    if (calls === 1) {
+      markStarted();
+      return new Promise((_resolve, reject) => { rejectSave = reject; });
+    }
+    throw new Error('网络中断');
+  } });
+
+  const saving = page.applyChange(0, { limit: 5 });
+  const completing = page.onSubmit();
+  await started;
+  assert.equal(redirects.length, 0, '失败的保存尚未返回，不能提前跳转');
+  rejectSave(new Error('网络中断'));
+  await Promise.all([saving, completing]);
+
+  assert.equal(calls, 2, '首次失败后只重试一次');
+  assert.equal(redirects.length, 0);
+  assert.equal(page.data.busy, false);
+  assert.equal(page.data.picked[0].saved, false);
+  assert.equal(page.data.picked[0].saveError, '网络中断');
+  assert.match(page.data.error, /还有 1 项没有保存成功/);
+  assert.ok(errors.some((message) => message.includes('网络中断')), '保存失败必须弹出可见提示');
+  assert.ok(errors.some((message) => message.includes('还有 1 项没有保存成功')));
+}));
+
+test('同一项目配置串行提交，并携带最新版本', async () => {
+  const page = instantiate(loadPage('meet-setup'));
+  page.setData({ picked: [configuredEvent()], pickedCount: 1 });
+  const calls = [];
+  let active = 0, peak = 0;
+  page.client = () => ({ configureMeetEvent: async payload => {
+    active += 1; peak = Math.max(peak, active); calls.push(payload);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    active -= 1;
+    return { event: { revision: calls.length } };
+  } });
+  await Promise.all([
+    page.onScoredChange({ currentTarget: { dataset: { index: 0 } }, detail: { value: true } }),
+    page.onScoredChange({ currentTarget: { dataset: { index: 0 } }, detail: { value: false } }),
+  ]);
+  assert.equal(peak, 1);
+  assert.deepEqual(calls.map(row => [row.expectedRevision, row.scored]), [[0, false], [1, false]]);
 });
 
 
@@ -305,5 +596,28 @@ test('meet-detail 发布报名与开放补报窗口的提交格式与服务端�
   await detail.onSubmitLateWindow();
   assert.equal(detail.data.error, '');
   assert.equal(detail.data.notice, '补报窗口已开放');
+});
+
+test('meet-college 代报场景提交名单必须携带选中的学院编号', async () => {
+  const page = instantiate(loadPage('meet-college'));
+  const submitted = [];
+  page.setData({
+    meetId: 'meet-1',
+    schoolId: 'muc',
+    collegeId: 'c02',
+    activeEventKey: 'ev-1',
+    activeEvent: { eventKey: 'ev-1', members: 1 },
+    picked: ['u_stu_1'],
+  });
+  page.reload = async () => {};
+  page.client = () => ({
+    submitMeetCollegeEntry: async (payload) => {
+      submitted.push(payload);
+      return { ok: true };
+    },
+  });
+
+  await page.onSubmitEntry();
+  assert.deepEqual(submitted, [{ eventKey: 'ev-1', userIds: ['u_stu_1'], collegeId: 'c02' }]);
 });
 

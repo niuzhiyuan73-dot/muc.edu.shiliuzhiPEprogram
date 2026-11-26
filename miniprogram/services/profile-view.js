@@ -212,6 +212,8 @@ async function loadSchoolMemberView(api, options = {}) {
       permission: data.user.permission || '',
       statusLabel: '正常',
       joinDateText: '',
+      transferText: data.user.transfer ? [`原学校 ${data.user.transfer.schoolName}`,
+        data.user.transfer.at ? formatDate(data.user.transfer.at) : ''].filter(Boolean).join(' · ') : '',
       points: data.user.points || 0,
       showPoints: true,
     },

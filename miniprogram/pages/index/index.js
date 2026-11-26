@@ -256,7 +256,7 @@ Page({
       // 否则一次网络抖动会让接下来 10 秒都不再重试
       this.lastLoadedAt = Date.now();
       this.lastScopeKey = this.scopeKey();
-      this.saveCache(view);
+      if (!view.announcementError && !view.announcementRefused) this.saveCache(view);
       this.setData({
         loading: false,
         refreshing: false,

@@ -135,6 +135,7 @@ test('荣誉读取正式发布快照，派生索引旧值不影响更正结果',
     schools: [{ _id: 'muc', schoolId: 'muc', status: 'active' }],
     users: [{ _id: 'admin', platformStatus: 'active', platformRole: 'admin' }],
     sportsMeets: [{ _id: 'meet', schoolId: 'muc', status: 'finished' }],
+    sportsMeetEvents: [{ _id: 'event', schoolId: 'muc', meetId: 'meet', status: 'active' }],
     sportsMeetPublications: [{ _id: 'pub', schoolId: 'muc', meetId: 'meet', eventKey: 'event',
       version: 2, status: 'published', official: true, rows: [
         { entryKey: 'entry', userIds: ['admin'], rank: 2, points: 7, status: 'result' },
