@@ -808,6 +808,19 @@ describe('7. 榜单 DTO 实名脱敏接线', () => {
     const mine = (await rank.getSchoolMemberProfile({ userId: 'viewer' }, ctx)).data;
     assert.equal(mine.user.nickName, '赵明宇');
   });
+
+  test('协会成员名录出参实名脱敏：他人掩码、本人完整（与榜单同口径）', async () => {
+    const repo = rankFixture();
+    const memberSvc = require('../src/server/services/association-member-service.js');
+    const ctx = await buildSchoolContext({ repo, actorId: 'viewer', scope: SCOPE });
+    const res = await memberSvc.listAssociationMembers({}, ctx);
+    assert.equal(res.ok, true);
+    const other = res.data.members.find(row => row.userId === 'other');
+    const me = res.data.members.find(row => row.userId === 'viewer');
+    assert.ok(other && me, '名录应包含两个会员');
+    assert.equal(other.realName, '王*明', '普通成员不得从成员名录拿到他人完整实名');
+    assert.equal(me.realName, '赵明宇', '本人可见完整实名');
+  });
 });
 
 test('UGC_FAIL_CLOSED=on 时，检测器返回非 0 errCode 必须拦截', async () => {
@@ -927,6 +940,23 @@ test('已登录用户伪造 guest 也不能读取外校公告', async () => {
   assert.equal(result.data.ok, true);
   assert.equal(result.data.announcementRefused, true);
   assert.deepEqual(result.data.announcements.announcements, []);
+});
+
+test('已注册但尚未入校 / 申请待审的账号不是“跨校”：首页照常给公告与赛事', async () => {
+  const seed = createSchoolDemoSeed();
+  seed.users.push({ _id: 'no_school', openId: 'openid_no_school', nickName: '未入校',
+    platformStatus: 'active', platformRole: 'member' });
+  const repo = createSchoolMemoryRepo(seed);
+  const result = (await handleSchoolRequest({
+    protocolVersion: 2,
+    schoolId: 'muc',
+    action: 'getSchoolHomeSummary',
+    payload: {},
+  }, { repo, openId: 'openid_no_school' })).data;
+  assert.equal(result.ok, true);
+  assert.notEqual(result.announcementRefused, true, '无学籍账号不应被当成跨校浏览者');
+  assert.ok(Array.isArray(result.upcomingEvents));
+  assert.ok(result.summary, '未入校账号也应看到学校概况，而不是整页空聚合');
 });
 
 test('首页公告仓储故障与空公告区分，游客得到错误而本校会员保留其他摘要', async () => {

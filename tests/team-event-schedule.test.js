@@ -336,6 +336,42 @@ test('整轮顺延 —— 只挪未发布且有时间的场次，已发布的跳
   assert.equal(pending.matchTimeText, '10-21 15:00');
 });
 
+test('整轮顺延 —— 同一 requestId 重放只挪一次；版本不符拒绝', async () => {
+  const repo = fixtureFor(4, 5);
+  const { eventId, matches } = await drawnEvent(repo, { teamCount: 4 });
+  for (const row of matches) {
+    await call(repo, 'updateTeamMatchSchedule', { matchId: row.matchId, matchTime: '2026-10-21 14:00' });
+  }
+  const before = (await call(repo, 'listTeamMatches', { eventId })).matches;
+  const base = await repo.teamEvents.getById(eventId);
+
+  const payload = {
+    eventId, round: 1, shiftMinutes: 60, requestId: 'shift_r1', expectRevision: base.revision,
+  };
+  const first = await call(repo, 'updateTeamRoundSchedule', payload);
+  assert.equal(first.ok, true, first.message);
+  assert.equal(first.shifted, 2);
+
+  // 超时重试（同一 requestId）：直接返回上次回执，不再挪第二次。
+  const replay = await call(repo, 'updateTeamRoundSchedule', payload);
+  assert.equal(replay.ok, true, replay.message);
+  assert.equal(replay.shifted, first.shifted);
+
+  const after = (await call(repo, 'listTeamMatches', { eventId })).matches;
+  for (const row of matches) {
+    const prior = before.find(item => item.matchId === row.matchId).matchTime;
+    const now = after.find(item => item.matchId === row.matchId).matchTime;
+    assert.equal(now, new Date(Date.parse(prior) + 60 * 60000).toISOString(), '重放不得再挪一次');
+  }
+
+  // 新的请求使用过期版本：拒绝，避免覆盖期间别人做的改动。
+  const stale = await call(repo, 'updateTeamRoundSchedule', {
+    eventId, round: 1, shiftMinutes: 30, requestId: 'shift_r2', expectRevision: base.revision,
+  });
+  assert.equal(stale.ok, false);
+  assert.match(stale.message, /刷新/);
+});
+
 test('整轮顺延 —— 分钟数越界、没有可挪的场次都拒绝', async () => {
   const repo = fixtureFor(4, 5);
   const { eventId } = await drawnEvent(repo, { teamCount: 4 });

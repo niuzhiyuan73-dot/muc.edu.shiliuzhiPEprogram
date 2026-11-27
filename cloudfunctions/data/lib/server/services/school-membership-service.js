@@ -41,6 +41,73 @@ const ROSTER_PAGE_MAX = 200;
  */
 const APPLICATIONS_PAGE_MAX = 200;
 
+/**
+ * 撤销某人在某校的全部在任运动会授权（学院部长 / 总裁判）。
+ *
+ * 与注销路径同口径：读清单在事务外、逐条在事务内重读后再写，避免把读清单之后
+ * 新加的任命漏掉或误撤（重读时校验 schoolId / userId / active）。独立事务、
+ * 失败由调用方决定是否吞掉——它只做数据卫生，不承载权限判定（权限已随归属切换失效）。
+ *
+ * @param {Object} repo 顶层仓储
+ * @param {{schoolId:string, userId:string, actorId:string, now:(Date|string|number)}} params
+ * @returns {Promise<{leads:number, meets:number}>}
+ */
+async function revokeMeetAuthorizations(repo, { schoolId, userId, actorId, now }) {
+  if (!schoolId || !userId) return { leads: 0, meets: 0 };
+  const [leadRows, meetRows] = await Promise.all([
+    repo.sportsMeetCollegeLeads.listBySchool(schoolId),
+    repo.sportsMeets.listBySchool(schoolId),
+  ]);
+  const activeLeads = (leadRows || []).filter(doc => doc
+    && doc.schoolId === schoolId
+    && doc.userId === userId
+    && doc.status === MEET_COLLEGE_LEAD_STATUS.ACTIVE);
+  const activeMeets = (meetRows || []).filter(doc => doc
+    && doc.schoolId === schoolId
+    && doc.chiefJudge
+    && doc.chiefJudge.userId === userId
+    && doc.chiefJudge.status === 'active');
+  if (activeLeads.length === 0 && activeMeets.length === 0) return { leads: 0, meets: 0 };
+
+  const nowIso = new Date(now || Date.now()).toISOString();
+  let leads = 0;
+  let meets = 0;
+  await repo.transaction(async (tx) => {
+    // 同一集合的点读必须先于该集合首次写入（云开发事务约束，与注销路径同口径）：
+    // 先把在任授权读齐，再统一写，避免逐条「读-写」交错。
+    const leadsToRevoke = [];
+    for (const lead of activeLeads) {
+      const key = meetCollegeLeadKey(schoolId, lead.collegeId);
+      const fresh = await tx.sportsMeetCollegeLeads.getById(key);
+      if (fresh && fresh.schoolId === schoolId && fresh.userId === userId
+        && fresh.status === MEET_COLLEGE_LEAD_STATUS.ACTIVE) {
+        leadsToRevoke.push({ key, doc: fresh });
+      }
+    }
+    const meetsToRevoke = [];
+    for (const meet of activeMeets) {
+      const fresh = await tx.sportsMeets.getById(meet._id);
+      if (fresh && fresh.schoolId === schoolId && fresh.chiefJudge
+        && fresh.chiefJudge.userId === userId && fresh.chiefJudge.status === 'active') {
+        meetsToRevoke.push({ key: meet._id, doc: fresh });
+      }
+    }
+    for (const { key, doc } of leadsToRevoke) {
+      await tx.sportsMeetCollegeLeads.set(key, { ...doc,
+        status: MEET_COLLEGE_LEAD_STATUS.REVOKED,
+        revokedBy: actorId, revokedAt: nowIso, updatedAt: nowIso });
+      leads += 1;
+    }
+    for (const { key, doc } of meetsToRevoke) {
+      await tx.sportsMeets.set(key, { ...doc,
+        chiefJudge: { ...doc.chiefJudge, status: 'revoked', revokedBy: actorId, revokedAt: nowIso },
+        version: Number(doc.version || 1) + 1, updatedAt: nowIso });
+      meets += 1;
+    }
+  });
+  return { leads, meets };
+}
+
 function createSchoolHandlers({ claimKey }) {
   const refused = (message) => ({ ok: false, account: null, message });
   const freshContext = (tx, ctx) => buildSchoolContext({ repo: tx, actorId: ctx.actorId,
@@ -166,8 +233,10 @@ function createSchoolHandlers({ claimKey }) {
       const approved = payload.decision === 'approve';
       if (approved) {
         if (user.primarySchoolId && user.primarySchoolId !== fresh.schoolId) return refused('申请人已有其他学校身份');
+        // transferred 也算「已占用」：转走者的学号仍留在原校学籍行上，不能让
+        // 另一个账号拿它重新审批（同一账号 row.userId === user._id 不受影响）。
         if (priorMembers.some(row => row.userId !== user._id && row.studentId === application.studentId &&
-            ['active', 'left', 'disabled'].includes(row.status))) return refused('该学号已被其他账号使用');
+            ['active', 'left', 'disabled', 'transferred'].includes(row.status))) return refused('该学号已被其他账号使用');
         const college = await tx.colleges.getById(collegeKey(fresh.schoolId, application.collegeId));
         if (!college || college.schoolId !== fresh.schoolId || college.status !== 'active') return refused('申请学院已失效');
         const claimId = claimKey(fresh.schoolId, application.studentId);
@@ -358,7 +427,8 @@ function createSchoolHandlers({ claimKey }) {
         }
         // 目标学校这一侧：学号占用与学院复核，与首次入会同一把尺子
         if (priorMembers.some(row => row.userId !== user._id && row.studentId === application.studentId &&
-            [SCHOOL_MEMBER_STATUS.ACTIVE, SCHOOL_MEMBER_STATUS.LEFT, SCHOOL_MEMBER_STATUS.DISABLED].includes(row.status))) {
+            [SCHOOL_MEMBER_STATUS.ACTIVE, SCHOOL_MEMBER_STATUS.LEFT,
+              SCHOOL_MEMBER_STATUS.DISABLED, SCHOOL_MEMBER_STATUS.TRANSFERRED].includes(row.status))) {
           return refused('该学号已被其他账号使用');
         }
         const college = await tx.colleges.getById(collegeKey(fresh.schoolId, application.collegeId));
@@ -432,11 +502,33 @@ function createSchoolHandlers({ claimKey }) {
       return { ok: true, account: next, moved, message: '' };
     });
 
-    // 转校成功之后把他从原学校的球队里摘掉。
-    // 放在事务外：球队清理是多协会循环 + 整表读，塞进上面那个事务会把
-    // 一次转校变成「先锁一堆表」；而它失败也不该把已经通过的转校回滚——
-    // 转校是主事实，球队残留可以再清一次。
+    // 转校成功之后的收尾都放在事务外：球队清理、评级副本恢复、旧校运动会授权
+    // 撤销都会多读几份集合，塞进上面那个事务会把一次转校放大到撞 100 次操作上限；
+    // 而且它们失败也不该把已经通过的转校回滚——转校是主事实，残留可以再清一次。
     if (result && result.ok && result.moved) {
+      // 【转校转回：恢复目标校评级副本】目标校此前可能留有该用户的评级文档
+      // （上次转出时被置为 transferred）。school_members 这里是 active，但评级
+      // 不 active 会让榜单继续把他排除在外。只写**已存在**的文档、不建新档；
+      // 独立事务、失败仅记日志（下次结算/回填纠正）。
+      try {
+        await ctx.repo.transaction(tx => syncRatingProfileInTransaction(tx, {
+          userId: payload.userId, schoolId: ctx.schoolId,
+          memberStatus: SCHOOL_MEMBER_STATUS.ACTIVE, now: ctx.now,
+        }));
+      } catch (err) {
+        console.error('[reviewSchoolTransfer] 目标校评级副本恢复失败，榜单可能暂缺该会员', err && err.message);
+      }
+      // 【旧校运动会授权随转出撤销】学院部长 / 总裁判与注销同一口径：不撤销会
+      // 阻塞旧校后续任命（“该学院已有学院部长”），旧校赛程也会把转走的人显示成
+      // 现任总裁判。权限上已随 primarySchoolId 切走而失效，这里只做数据卫生。
+      try {
+        await revokeMeetAuthorizations(ctx.repo, {
+          schoolId: result.moved.fromSchoolId, userId: payload.userId,
+          actorId: ctx.actorId, now: ctx.now,
+        });
+      } catch (err) {
+        console.error('[reviewSchoolTransfer] 旧校运动会授权清理失败', err && err.message);
+      }
       try {
         result.teams = await detachUserFromTeams(ctx.repo, {
           schoolId: result.moved.fromSchoolId,
@@ -677,6 +769,11 @@ function createSchoolHandlers({ claimKey }) {
       // 从前这里是 countByStatus：只数「学籍 active」，不排除账号停用 / 已转校的人，
       // 于是同一所学校在首页显示 1200 人、在本页显示 1215 人。改成与名录分页同一套
       // 目录过滤（countDirectory）后，两处数字一致，且仍是一次聚合 RPC。
+      //
+      // 【已知边界】countDirectory 要求账号已回填目录派生字段（directoryVersion），
+      // 本页的翻页仍按学籍游标读、不查该字段：未回填的旧账号会出现在列表里但不计入
+      // total。账号目录迁移脚本跑完即一致；在那之前不要改成 listDirectoryPage——
+      // 它会换掉游标语义，老客户端手里的学籍游标会直接失效。
       scoped.schoolMembers.countDirectory({}),
     ]);
     const collegeNameById = new Map(colleges.map(row => [row.collegeId, row.name]));

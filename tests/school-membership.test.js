@@ -5,7 +5,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createMemoryRepo } = require('./helpers/memory-repo');
 const { createSchoolDemoSeed } = require('../src/mock/school-seed.js');
-const { schoolMemberKey, schoolRoleKey, schoolAssociationKey, collegeKey } = require('../src/shared/utils/school');
+const { schoolMemberKey, schoolRoleKey, schoolAssociationKey, collegeKey, memberRatingKey } = require('../src/shared/utils/school');
 const { handleSchoolRequest } = require('../cloudfunctions/data/src/core/school-request');
 
 function fixture() {
@@ -326,6 +326,36 @@ test('转校：目标学校通过后，归属切换、原校身份转出、历�
     { collegeId: 'c01', studentId: 'MUC002' }, 'new1', 'muc')).data;
   assert.equal(back.ok, false, '已有其他学校身份时不能直接入会');
   assert.match(back.message, /转校/);
+});
+
+test('转校转回：目标校评级副本恢复 active（否则榜单少人）', async () => {
+  const { RATING_POOL } = require('../src/shared/utils/constants');
+  const repo = fixture();
+  await join(repo, 'new1', 'muc', 'MUC001');
+  // 原校先有一份评级（模拟他已经打过球），转出时应被置 transferred
+  const mucRatingId = memberRatingKey('new1', RATING_POOL.SINGLES, { schoolId: 'muc', association: 'pkb' });
+  await repo.memberRatings.set(mucRatingId, {
+    _id: mucRatingId, schoolId: 'muc', association: 'pkb', userId: 'new1', pool: RATING_POOL.SINGLES,
+    elo: 1500, startElo: 1450, matchCount: 3, wins: 2, losses: 1, gender: 'M', memberStatus: 'active',
+  });
+
+  // muc -> buaa：原校评级应转出
+  const toB = (await request(repo, 'applySchoolTransfer',
+    { collegeId: 'c01', studentId: 'BUAA001' }, 'new1', 'buaa')).data;
+  assert.equal((await request(repo, 'reviewSchoolTransfer',
+    { userId: 'new1', decision: 'approve', revision: toB.account.revision },
+    'mock_openid_buaa_admin', 'buaa')).data.ok, true);
+  assert.equal((await repo.memberRatings.getById(mucRatingId)).memberStatus, 'transferred', '转出后原校评级应转出');
+
+  // buaa -> muc：转回后原校评级必须恢复 active，否则榜单继续把他排除在外
+  const backToMuc = (await request(repo, 'applySchoolTransfer',
+    { collegeId: 'c01', studentId: 'MUC002' }, 'new1', 'muc')).data;
+  assert.equal(backToMuc.ok, true, backToMuc.message);
+  const approvedBack = (await request(repo, 'reviewSchoolTransfer',
+    { userId: 'new1', decision: 'approve', revision: backToMuc.account.revision },
+    'mock_openid_muc_admin', 'muc')).data;
+  assert.equal(approvedBack.ok, true, approvedBack.message);
+  assert.equal((await repo.memberRatings.getById(mucRatingId)).memberStatus, 'active', '转回后原校评级应恢复 active');
 });
 
 test('转校：驳回 / 撤回都留在原校；重复申请幂等；学号被占拒绝', async () => {

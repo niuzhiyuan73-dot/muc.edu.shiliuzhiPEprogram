@@ -435,6 +435,51 @@ test('同一项目配置串行提交，并携带最新版本', async () => {
   assert.deepEqual(calls.map(row => [row.expectedRevision, row.scored]), [[0, false], [1, false]]);
 });
 
+test('取消勾选排在同一项目的保存之后，避免在途写入把项目重新建出来', async () => {
+  const page = instantiate(loadPage('meet-setup'));
+  page.setData({ meetId: 'meet-1', schoolId: 'school-1',
+    picked: [configuredEvent()], pickedCount: 1, templates: [] });
+  const calls = [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  page.client = () => ({
+    configureMeetEvent: async () => { calls.push('configure'); await gate; return { event: { revision: 1 } }; },
+    removeMeetEvent: async () => { calls.push('remove'); return { ok: true }; },
+  });
+  const saving = page.applyChange(0, { members: 3 });
+  const removing = page.onToggleGroup({
+    currentTarget: { dataset: { templateId: 'sprint-100m', group: 'male' } },
+  });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(calls, ['configure'], '删除不得抢在在途保存之前');
+  release();
+  await Promise.all([saving, removing]);
+  assert.deepEqual(calls, ['configure', 'remove']);
+  assert.equal(page.data.picked.length, 0);
+});
+
+test('继续配置：本地改过选择后，分类重读不覆盖；赛事只读一次', async () => {
+  const page = instantiate(loadPage('meet-setup'));
+  const row = { ...configuredEvent(), saved: true, revision: 2 };
+  page.setData({ meetId: 'meet-1', schoolId: 'school-1', isContinue: true,
+    picked: [row], pickedCount: 1, keyword: '', activeCategory: '' });
+  page.pickedTouched = true;
+  const calls = [];
+  const previous = meetClient.forScope;
+  meetClient.forScope = () => ({
+    listSportsEventTemplates: async () => ({ items: [], categories: [] }),
+    getSportsMeet: async () => { calls.push('get'); return { events: [] }; },
+  });
+  try {
+    await page.loadTemplates();
+    assert.equal(page.data.picked.length, 1, '本地已改的选择不能被服务端回填覆盖');
+    await page.loadTemplates();
+    assert.deepEqual(calls, ['get'], '已配置项目只读一次，切分类不重复请求');
+  } finally {
+    meetClient.forScope = previous;
+  }
+});
+
 
 test('底部操作报错弹出可见提示，选择状态可供 WXML 直接索引', () => {
   const {updateMeetPage}=require('../miniprogram/packageMeet/utils/meet-ui.js');
@@ -544,7 +589,10 @@ test('三个运动会页面只注册一次卸载处理，并取消待发请求�
   }
 
   await new Promise(resolve => setTimeout(resolve, 425));
-  assert.deepEqual(calls, []);
+  // meet-setup 的「即时保存」不能因为返回上一页丢掉刚输入的人数：onUnload 会**同步**
+  // 记为一次保存（不是延迟请求）。其余页面的待发关键字请求与卸载后的 setData 仍然必须为零。
+  assert.deepEqual(calls, ['save'], '只允许 meet-setup 在卸载时同步落盘一次');
+  assert.ok(!calls.includes('setData'), '卸载后不得再写页面数据');
 });
 
 test('meet-detail 发布报名与开放补报窗口的提交格式与服务端校验一致', async () => {

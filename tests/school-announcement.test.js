@@ -195,6 +195,21 @@ test('跨校隔离：buaa 名下读不到 muc 的公告，也管不了；外校�
   assert.equal(mucView.announcements[0].archived, false);
 });
 
+test('游客可读本校已发布公告；跨校登录用户仍被拒', async () => {
+  const repo = fixture();
+  await publish(repo, 'r1', { title: '公开公告一号' });
+  // 游客（无账号）与首页 BFF 的游客分支同一口径：只看已发布、不给管理入口
+  const guestView = await call(repo, 'listSchoolAnnouncements', {}, { actor: null });
+  assert.equal(guestView.ok, true, guestView.message);
+  assert.equal(guestView.canManage, false);
+  assert.deepEqual(guestView.announcements.map(row => row.title), ['公开公告一号']);
+  // 跨校登录用户仍被拒：公开读不改变跨校隔离
+  const crossRead = await call(repo, 'listSchoolAnnouncements', {},
+    { actor: 'demo_buaa_member', schoolId: 'muc' });
+  assert.equal(crossRead.ok, false);
+  assert.match(crossRead.message, /没有读取协会空间/);
+});
+
 test('编号带范围：同一请求编号在不同学校互不覆盖', async () => {
   const repo = fixture();
   const mucOne = await publish(repo, 'r1');

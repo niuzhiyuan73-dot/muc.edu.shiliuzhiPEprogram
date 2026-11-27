@@ -107,11 +107,17 @@ function announcementSummary(doc, canManage) {
 /* ------------------------------------------------------------------ 读 */
 
 async function listSchoolAnnouncements(payload = {}, ctx) {
-  if (!canReadAssociationSpace(ctx)) {
+  const canManage = canPublishAnnouncement(ctx);
+  // 【游客公开读】公告是全校公开内容：游客（无账号）与首页 BFF 的游客分支同一口径，
+  // 可读本校**已发布**公告（下架/草稿仍只对有管理权的人可见）。已登录但非本校在册
+  // 的跨校浏览者**仍拒绝**——跨校隔离由既有用例钉住，不能借公告列表绕过。缺了这条
+  // 游客分支，游客在首页点进公告页会直接「公告读取失败」，与首页能看公告自相矛盾。
+  const isGuest = !ctx.actorId;
+  const publicRead = isGuest && Boolean(ctx.school && ctx.school.status === 'active');
+  if (!canReadAssociationSpace(ctx) && !publicRead) {
     return ok({ ok: false, code: 'FORBIDDEN', announcements: [], canManage: false, categories: [],
       message: '没有读取协会空间的权限' });
   }
-  const canManage = canPublishAnnouncement(ctx);
   const limit = Number.isInteger(payload.limit) && payload.limit > 0
     ? Math.min(payload.limit, ANNOUNCEMENT_LIST_MAX) : ANNOUNCEMENT_LIST_LIMIT;
   const status = typeof payload.status === 'string' ? payload.status : '';

@@ -15,9 +15,13 @@ const requestPattern = /^[a-zA-Z0-9_-]{1,64}$/;
 const entryKey = (eventId, teamId) => schoolKey('ten', eventId, teamId);
 const canRead = ctx => ctx.actorId && canReadAssociationSpace(ctx);
 const isFootball = ctx => teamSportStrategyFor(ctx.association)?.sportFormat === 'football11';
+// 与内核同一兼容口径：`sportFormat` 是 T-01 之后才写到单场比赛上的字段，
+// 更早创建的足球比赛没有它（undefined）。这里若要求严格相等，旧比赛会全部
+// 被挡成「赛事运动规则与协会不符」，而列表/详情仍能按协会适配器显示比分——
+// 表现在能看、点进去却报规则不符。缺失视为同格式，显式写错仍拒绝。
 const validEvent = (ctx, event, match) => scoped(event, ctx)
   && teamSportStrategyFor(ctx.association, event)?.sportFormat === 'football11'
-  && (!match || match.sportFormat === 'football11');
+  && (!match || match.sportFormat === undefined || match.sportFormat === 'football11');
 const canEdit = (ctx, match) => canManageAssociationSpace(ctx) || match.recorderId === ctx.actorId;
 const placementText = n => ({ 1: '冠军', 2: '亚军', 3: '季军' }[n] || (n ? `第 ${n} 名` : ''));
 const recordText = r => `${r.wins} 胜 ${r.draws} 平 ${r.losses} 负 · 点球 ${r.shootoutWins} 胜 ${r.shootoutLosses} 负`;

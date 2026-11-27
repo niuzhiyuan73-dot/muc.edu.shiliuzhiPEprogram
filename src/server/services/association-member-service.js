@@ -6,15 +6,18 @@
  * 不复用跨校只读的 canReadSchool——外校人不能靠成员页把别校名单拉走。
  *
  * 【隐私口径】只下发 userId / nickName / realName / avatarUrl / collegeId /
- * collegeName / permissionLabel。realName 只参与搜索匹配、不作为主渲染字段；
- * 学号、手机号、OpenID、平台角色一律不下发（与 getSchoolMembers 一致）。
+ * collegeName / permissionLabel。**出参实名按 D2 脱敏**：本人与空间管理者看完整
+ * 值，其余成员只看首尾保留的掩码值（与榜单、成绩、学校名录同一口径）；目录
+ * 派生字段仅用于服务端检索，不改变对外展示。学号、手机号、OpenID、平台角色
+ * 一律不下发（与 getSchoolMembers 一致）。
  * ============================================================
  */
 
 const { normalizeKeyword } = require('./association-member.js');
 const { loadColleges } = require('./college-directory.js');
-const { canReadAssociationSpace } = require('./association-space-permission.js');
+const { canReadAssociationSpace, canManageAssociationSpace } = require('./association-space-permission.js');
 const { permissionLabelOf } = require('./school-permission.js');
+const { maskRealName, maskPublicNickName } = require('../../shared/utils/privacy-mask.js');
 const {
   schoolMemberKey, schoolRoleKey, schoolMembershipKey,
   SCHOOL_MEMBER_STATUS, PLATFORM_STATUS,
@@ -53,13 +56,23 @@ async function listAssociationMembers(payload = {}, ctx) {
   ]);
   const roleById = new Map(roleDocs.map(doc => [doc._id, doc]));
   const membershipById = new Map(membershipDocs.map(doc => [doc._id, doc]));
-  const members = page.members.map((member, index) => ({
-    ...member,
-    permissionLabel: permissionLabelOf(
-      roleById.get(roleKeys[index]) || null,
-      membershipById.get(membershipKeys[index]) || null,
-    ),
-  }));
+  // 【实名脱敏（D2）】本接口下发的 realName / nickName 是**出参**，与榜单、成绩、
+  // 学校名录同一口径：本人与空间管理者看完整值，其余成员只看脱敏值。目录派生
+  // 字段只用于服务端检索，不改变这里对外的展示值。少了这一层，成员页签会把
+  // 全协会成员的完整真实姓名下发并直接渲染在昵称旁。
+  const canSeeAllNames = canManageAssociationSpace(ctx);
+  const members = page.members.map((member, index) => {
+    const canSeeFull = canSeeAllNames || member.userId === ctx.actorId;
+    return {
+      ...member,
+      nickName: maskPublicNickName(member.nickName, member.realName, { canSeeFull }),
+      realName: canSeeFull ? (member.realName || '') : maskRealName(member.realName || ''),
+      permissionLabel: permissionLabelOf(
+        roleById.get(roleKeys[index]) || null,
+        membershipById.get(membershipKeys[index]) || null,
+      ),
+    };
+  });
 
   return ok({ ok: true, members, nextCursor: page.nextCursor, hasMore: page.hasMore,
     keyword: page.keyword, message: '' });

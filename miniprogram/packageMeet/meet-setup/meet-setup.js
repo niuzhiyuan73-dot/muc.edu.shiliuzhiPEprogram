@@ -89,6 +89,14 @@ Page({
 
   onLoad(options = {}) {
     this.unloaded = false;
+    this.pickedTouched = false;
+    this.saveQueues = {};
+    this.inputTimers = {};
+    this.removingKeys = new Set();
+    this.templatesSeq = 0;
+    this.configuredPromise = null;
+    this.configuredFailed = false;
+    this.configuredErrorShown = false;
     const meetId = String(options.meetId || '');
     // 带 step=1 进入 = 改草稿基本信息（详情页「编辑基本信息」）：仍从第一步开始，
     // 但保存时走 updateMeetDraft 而不是 createSportsMeet。
@@ -112,6 +120,8 @@ Page({
   async loadMeetBasics(meetId) {
     try {
       const result = await meet.forScope({ schoolId: this.data.schoolId, meetId }).getSportsMeet({ meetId });
+      // 同一份详情既回填基本信息，也供项目回填复用，不再为「已配置项目」重复读一次。
+      this.configuredPromise = Promise.resolve(result);
       const doc = result.meet || {};
       this.update({
         name: doc.name || '',
@@ -125,12 +135,31 @@ Page({
     }
   },
 
+  onHide() {
+    // 切后台也可能再也回不来：先把防抖里的输入落盘，别等 onUnload。
+    this.flushPendingSaves();
+  },
+
   onUnload() {
     this.unloaded = true;
+    // updateMeetPage 在 unloaded 后不再 setData，但请求本身要继续发出去。
+    this.flushPendingSaves();
+  },
+
+  /** 把还在防抖里的未保存行立即发出去（不等待、不阻塞卸载）。 */
+  flushPendingSaves() {
     if (this.inputTimers) {
       Object.values(this.inputTimers).forEach((timer) => clearTimeout(timer));
       this.inputTimers = null;
     }
+    const dirty = (this.data.picked || [])
+      .filter(row => row && !row.saved && !this.isRemoving(row.key));
+    for (const row of dirty) this.persist(row).catch(() => {});
+  },
+
+  /** 正在取消勾选的行：不能再被「未保存重试」重新写回去。 */
+  isRemoving(key) {
+    return Boolean(this.removingKeys && this.removingKeys.has(key));
   },
 
   update(values) {
@@ -146,27 +175,51 @@ Page({
     return meet.forScope({ schoolId: this.data.schoolId, meetId: this.data.meetId });
   },
 
+  /**
+   * 继续配置时读取服务端已保存的项目（只读一次）。
+   *
+   * 缓存 Promise 而不是「第一次才读」的布尔：分类切换可能在首次读取返回前就发生，
+   * 后来的请求也要等同一份结果，否则先回的空结果会把回填挤掉。
+   */
+  ensureConfiguredEvents() {
+    if (!this.data.isContinue || !this.data.meetId) return Promise.resolve(null);
+    if (!this.configuredPromise) {
+      this.configuredPromise = this.client().getSportsMeet({})
+        .catch(() => { this.configuredFailed = true; return null; });
+    }
+    return this.configuredPromise;
+  },
+
   async loadTemplates() {
+    const seq = this.templatesSeq = (this.templatesSeq || 0) + 1;
+    // 请求发出时的筛选条件：连续切分类时，旧响应不许覆盖新列表。
+    const keyword = this.data.keyword;
+    const category = this.data.activeCategory;
     this.update({ loading: true, error: '' });
     try {
       const [result, existing] = await Promise.all([
         meet.forScope({ schoolId: this.data.schoolId })
-          .listSportsEventTemplates({ keyword: this.data.keyword, category: this.data.activeCategory }),
-        // 继续配置必须回填：否则一进来「已选 0 项」，看起来像之前什么都没保存
-        // 只在首次进入时回填：之后每次切分类都重新拉会覆盖本地刚改的设置
-        this.data.meetId && !this.prefilled ? this.client().getSportsMeet({}) : Promise.resolve(null),
+          .listSportsEventTemplates({ keyword, category }),
+        this.ensureConfiguredEvents(),
       ]);
-      const byId = new Map(result.items.map((item) => [item.templateId, item]));
-      const picked = existing ? this.pickedFromEvents(existing.events, byId) : this.data.picked;
-      if (existing) this.prefilled = true;
+      if (this.unloaded || seq !== this.templatesSeq) return;
+      const byId = new Map(((result && result.items) || []).map(item => [item.templateId, item]));
+      // 只在玩家还没动过选择时用服务端回填；一旦本地改过，屏幕上的选择就是真相，
+      // 分类切换/搜索重读不得把它覆盖掉（新建流程没有回填，天然不受影响）。
+      const picked = existing && !this.pickedTouched
+        ? this.pickedFromEvents(existing.events, byId) : this.data.picked;
+      const configuredError = this.configuredFailed && !this.configuredErrorShown;
+      if (configuredError) this.configuredErrorShown = true;
       this.update({
         loading: false,
-        categories: result.categories,
-        templates: decorateTemplates(result.items, picked),
+        categories: (result && result.categories) || [],
+        templates: decorateTemplates((result && result.items) || [], picked),
         picked,
         pickedCount: picked.length,
+        ...(configuredError ? { error: '读取已配置项目失败，请返回后重试' } : {}),
       });
     } catch (err) {
+      if (this.unloaded || seq !== this.templatesSeq) return;
       this.update({ loading: false, error: (err && err.message) || '项目库加载失败' });
     }
   },
@@ -266,24 +319,40 @@ Page({
   async onToggleGroup(event) {
     const { templateId, group } = event.currentTarget.dataset;
     const key = `${templateId}|${group}`;
-    const picked = [...this.data.picked];
-    const index = picked.findIndex((row) => row.key === key);
+    this.pickedTouched = true;
+    this.removingKeys = this.removingKeys || new Set();
+    if (this.removingKeys.has(key)) return;
+    const index = this.data.picked.findIndex((row) => row.key === key);
 
     if (index >= 0) {
-      const row = picked[index];
+      // 取消必须排在该 key 的保存队列之后：create/update 还在途时先删，随后那条
+      // 写请求会把项目重新建出来（屏幕已取消、草稿里却还在）。
+      const row = this.data.picked[index];
+      this.clearInputTimer(key);
+      this.removingKeys.add(key);
       this.update({ savingKey: key, error: '' });
+      const previous = this.saveQueues?.[key] || Promise.resolve();
+      const run = previous.catch(() => {}).then(() => {
+        const latest = this.data.picked.find(item => item.key === key);
+        return latest ? this.client().removeMeetEvent({ eventKey: latest.eventKey }) : true;
+      });
+      this.saveQueues = this.saveQueues || {};
+      this.saveQueues[key] = run.catch(() => {});
       try {
-        await this.client().removeMeetEvent({ eventKey: row.eventKey });
+        await run;
       } catch (err) {
+        this.removingKeys.delete(key);
         this.update({ savingKey: '', error: (err && err.message) || '移除失败' });
         return;
       }
-      picked.splice(index, 1);
+      this.removingKeys.delete(key);
+      // 用「此刻」的列表做减法：等待期间其他地方勾上/取消的行不能被这份旧快照覆盖。
+      const remaining = this.data.picked.filter((item) => item.key !== key);
       this.update({
         savingKey: '',
-        picked,
-        pickedCount: picked.length,
-        templates: decorateTemplates(this.data.templates, picked),
+        picked: remaining,
+        pickedCount: remaining.length,
+        templates: decorateTemplates(this.data.templates, remaining),
       });
       return;
     }
@@ -312,7 +381,7 @@ Page({
       saved: false,
       editVersion: 0,
     };
-    picked.push(row);
+    const picked = [...this.data.picked, row];
     this.update({
       picked,
       pickedCount: picked.length,
@@ -332,6 +401,12 @@ Page({
     this.saveQueues = this.saveQueues || {};
     this.saveQueues[key] = run.catch(() => {});
     return run;
+  },
+
+  clearInputTimer(key) {
+    if (!this.inputTimers || !this.inputTimers[key]) return;
+    clearTimeout(this.inputTimers[key]);
+    delete this.inputTimers[key];
   },
 
   async persistNow(row) {
@@ -390,85 +465,98 @@ Page({
     this.update({ picked });
   },
 
+  /** 按 row key 找行：勾选/删除会让下标漂移，输入与防抖都不能再用 index 定位。 */
+  rowOf(event) {
+    const dataset = (event && event.currentTarget && event.currentTarget.dataset) || {};
+    if (typeof dataset.key === 'string' && dataset.key) {
+      return this.data.picked.find((row) => row.key === dataset.key) || null;
+    }
+    const index = Number(dataset.index);
+    return Number.isInteger(index) ? (this.data.picked[index] || null) : null;
+  },
+
   /** 改了一行之后：先写库，再刷新界面 */
-  async applyChange(index, patch, { debounce = false } = {}) {
-    const picked = [...this.data.picked];
-    const row = { ...picked[index], ...patch, saved: false, editVersion: Number(picked[index].editVersion || 0) + 1 };
-    picked[index] = row;
+  async applyChange(target, patch, { debounce = false } = {}) {
+    // 兼容旧调用（按下标）与页面事件（按 row）：两者最终都归一到 key。
+    const row = typeof target === 'number' ? this.data.picked[target] : target;
+    if (!row || !row.key) return undefined;
+    this.pickedTouched = true;
+    const key = row.key;
+    const picked = this.data.picked.map((item) => item.key === key
+      ? { ...item, ...patch, saved: false, editVersion: Number(item.editVersion || 0) + 1 }
+      : item);
+    const next = picked.find((item) => item.key === key);
     this.update({ picked });
     if (!debounce) {
-      await this.persist(row);
-      return row;
+      await this.persist(next);
+      return next;
     }
     this.inputTimers = this.inputTimers || {};
-    if (this.inputTimers[index]) clearTimeout(this.inputTimers[index]);
-    this.inputTimers[index] = setTimeout(() => {
-      delete this.inputTimers[index];
-      const latest = this.data.picked[index];
+    this.clearInputTimer(key);
+    this.inputTimers[key] = setTimeout(() => {
+      delete this.inputTimers[key];
+      const latest = this.data.picked.find((item) => item.key === key);
       if (latest) this.persist(latest);
     }, 250);
-    return row;
+    return next;
   },
 
   /** 人数与限额：允许直接输入，不再只能点加减 */
   onMembersInput(event) {
-    const index = Number(event.currentTarget.dataset.index);
+    const row = this.rowOf(event);
     const value = Number(event.detail.value);
-    const row = this.data.picked[index];
     if (!row || !Number.isFinite(value) || row.fixedMembers) return;
     const members = Math.max(0, Math.min(MEET_ENTRY_MAX_MEMBERS, Math.trunc(value)));
-    this.applyChange(index, { members, membersUnlimited: members === 0 }, { debounce: true });
+    this.applyChange(row, { members, membersUnlimited: members === 0 }, { debounce: true });
   },
 
   onScoredChange(event) {
-    return this.applyChange(Number(event.currentTarget.dataset.index), { scored: event.detail.value });
+    return this.applyChange(this.rowOf(event), { scored: event.detail.value });
   },
 
   onPointsInput(event) {
-    const index = Number(event.currentTarget.dataset.index);
-    const picked = this.data.picked.map((row, position) => position === index
-      ? { ...row, pointsText: event.detail.value, saved: false, editVersion: Number(row.editVersion || 0) + 1 } : row);
+    const row = this.rowOf(event);
+    if (!row) return;
+    this.pickedTouched = true;
+    const picked = this.data.picked.map((item) => item.key === row.key
+      ? { ...item, pointsText: event.detail.value, saved: false, editVersion: Number(item.editVersion || 0) + 1 } : item);
     this.update({ picked });
   },
 
   onPointsBlur(event) {
-    const index = Number(event.currentTarget.dataset.index);
-    const row = this.data.picked[index];
+    const row = this.rowOf(event);
     if (row && !row.saved) return this.persist(row);
   },
 
   onLimitInput(event) {
-    const index = Number(event.currentTarget.dataset.index);
+    const row = this.rowOf(event);
     const value = Number(event.detail.value);
-    const row = this.data.picked[index];
     if (!row || !Number.isFinite(value)) return;
     const limit = Math.max(0, Math.min(20, Math.trunc(value)));
-    this.applyChange(index, { limit, limitUnlimited: limit === 0 }, { debounce: true });
+    this.applyChange(row, { limit, limitUnlimited: limit === 0 }, { debounce: true });
   },
 
   onToggleMembersUnlimited(event) {
-    const index = Number(event.currentTarget.dataset.index);
-    const row = this.data.picked[index];
+    const row = this.rowOf(event);
     if (!row || row.fixedMembers) return;
     // 取消「不限」时给一个合理默认值，避免人数停在 0 让报名端无从校验
     const next = row.membersUnlimited ? (row.entryForm === 'single' ? 1 : 10) : 0;
-    this.applyChange(index, { membersUnlimited: !row.membersUnlimited, members: next });
+    this.applyChange(row, { membersUnlimited: !row.membersUnlimited, members: next });
   },
 
   onToggleLimitUnlimited(event) {
-    const index = Number(event.currentTarget.dataset.index);
-    const row = this.data.picked[index];
+    const row = this.rowOf(event);
     if (!row) return;
-    this.applyChange(index, {
+    this.applyChange(row, {
       limitUnlimited: !row.limitUnlimited,
       limit: row.limitUnlimited ? 1 : 0,
     });
   },
 
   onStep(event) {
-    const { index, field, delta } = event.currentTarget.dataset;
-    const row = this.data.picked[Number(index)];
+    const row = this.rowOf(event);
     if (!row) return;
+    const { field, delta } = event.currentTarget.dataset;
     const next = Number(row[field]) + Number(delta);
     if (field === 'members') {
       if (row.fixedMembers || row.entryForm === 'single') return;
@@ -476,7 +564,7 @@ Page({
     }
     if (field === 'limit' && (next < 0 || next > 20)) return;
     if (field === 'advanceCount' && (next < 1 || next > 50)) return;
-    this.applyChange(Number(index), { [field]: next });
+    this.applyChange(row, { [field]: next });
   },
 
   /** 等待所有项目的最新保存队列落定；期间新加入的编辑也继续等待。 */
@@ -500,24 +588,25 @@ Page({
     this.update({ busy: true, error: '' });
     try {
       if (this.inputTimers) {
-        const pendingIndexes = Object.keys(this.inputTimers);
-        pendingIndexes.forEach((idx) => {
-          clearTimeout(this.inputTimers[idx]);
-          delete this.inputTimers[idx];
+        const pendingKeys = Object.keys(this.inputTimers);
+        pendingKeys.forEach((key) => {
+          clearTimeout(this.inputTimers[key]);
+          delete this.inputTimers[key];
         });
-        for (const idx of pendingIndexes) {
-          const row = this.data.picked[Number(idx)];
-          if (row) await this.persist(row);
+        for (const key of pendingKeys) {
+          const row = this.data.picked.find((item) => item.key === key);
+          if (row && !row.saved) await this.persist(row);
         }
       }
       // 非防抖改动可能已经在途；不能只看 saved 快照，否则会把它们误判为失败并重复提交。
       await this.waitForSaveQueues();
-      const failed = this.data.picked.filter((row) => !row.saved);
+      // 正在取消的行不参与「未保存重试」：它的删除排在队列里，重试会把它再建回来。
+      const failed = this.data.picked.filter((row) => !row.saved && !this.isRemoving(row.key));
       if (failed.length > 0) {
         // 逐项重试一次：多数是网络抖动，重试就能过
         for (const row of failed) await this.persist(row);
         await this.waitForSaveQueues();
-        const stillFailed = this.data.picked.filter((row) => !row.saved);
+        const stillFailed = this.data.picked.filter((row) => !row.saved && !this.isRemoving(row.key));
         if (stillFailed.length > 0) {
           this.update({ error: `还有 ${stillFailed.length} 项没有保存成功，请检查后重试` });
           return undefined;

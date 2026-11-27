@@ -37,16 +37,6 @@ function timeValue(value) {
   return Number.isFinite(time) ? time : 0;
 }
 
-function canReadLocalSchool(ctx) {
-  if (!ctx || !ctx.actor || ctx.actor.platformStatus !== 'active') return false;
-  if (ctx.actor.platformRole === 'admin') return true;
-  return Boolean(
-    ctx.actor.primarySchoolId === ctx.schoolId
-    && ctx.schoolMember
-    && ctx.schoolMember.status === 'active'
-  );
-}
-
 function displaySignupCount(doc) {
   const results = Array.isArray(doc.results) ? doc.results.length : 0;
   return Math.max(Number(doc.signupCount || 0), results);
@@ -95,9 +85,17 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
   const eventFetchLimit = clampInt(payload.eventFetchLimit, Math.max(DEFAULT_EVENT_FETCH, Math.min(eventLimit, 20)), 1, 20);
   const isGuest = !ctx.actorId;
 
-  // 游客允许看本校公告；已登录用户跨校只读浏览返回真实空聚合并标明无权查看（不编数字）
-  const allowAnnouncements = isGuest || canReadLocalSchool(ctx);
-  if (!allowAnnouncements) return ok({ ...emptyResponse(), announcementRefused: true });
+  // 闸门只拦「已明确属于另一所学校」的在册账号（跨校只读浏览）：返回真实空聚合
+  // 并标明无权查看，不编数字。其余都放行——
+  //   · 游客（无账号）与首页 BFF 的公开分支同口径；
+  //   · 已注册但尚未入校 / 申请待审的账号（primarySchoolId 为空）不是「跨校」，
+  //     否则他们连公告和近期赛事都看不到，会把「还没办完身份」误当成「学校没内容」；
+  //   · 本校在册会员与平台管理员照常（平台管理员可跨校读）。
+  // 赛事与概况本身只要求有效账号（canReadSchool 同一口径），不会因这条闸门跨校泄露。
+  const isPlatformAdmin = Boolean(ctx.actor && ctx.actor.platformRole === 'admin');
+  const belongsToOtherSchool = Boolean(ctx.actor && ctx.actor.primarySchoolId
+    && ctx.actor.primarySchoolId !== ctx.schoolId) && !isPlatformAdmin;
+  if (belongsToOtherSchool) return ok({ ...emptyResponse(), announcementRefused: true });
 
   // 并发点读本校各协会启用状态（按主键 6 次点读，0 次 .list()）
   const associations = allAssociations();
@@ -111,9 +109,10 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
     return Boolean(doc && doc.schoolId === ctx.schoolId && doc.association === assoc.id && doc.status === 'active');
   });
 
-  // 公告在存储上带协会戳，读路径按 schoolId + association 过滤。首页与公告页
-  // 保持同一口径：优先首个**启用**协会；零启用时回退注册表首个协会，保证
-  // 「协会全停用」的学校仍能读到学校公告，而不是得到假空态。
+  // 公告已移入 SCHOOL_ONLY 档，**读路径只按 schoolId 过滤**（association 只用于让
+  // forScope 通过范围校验，并不参与公告的增减）。首页与公告页保持同一口径：优先
+  // 首个**启用**协会；零启用时回退注册表首个协会，保证「协会全停用」的学校仍能
+  // 读到学校公告，而不是得到假空态。
   const announcementAssociation = (enabledAssociations[0] || associations[0]).id;
   const announcementScoped = ctx.repo.forScope({ schoolId: ctx.schoolId, association: announcementAssociation });
   let announcements = [];

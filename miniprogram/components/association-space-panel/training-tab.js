@@ -18,34 +18,52 @@ module.exports = {
     loadTrainings() {
       if (!this.api) return Promise.resolve();
       this.trainingLoaded = true;
+      // 请求序号：快速切筛选时旧响应不得覆盖新列表（否则高亮「已结束」、
+      // 列表却是「进行中」，游标也随之错位）。与成员页签同一写法。
+      const seq = this.trainingSeq = (this.trainingSeq || 0) + 1;
+      const stale = () => seq !== this.trainingSeq;
       this.setData({ trainingLoading: true, trainingError: '' });
       return this.api.listTrainings({ state: this.data.trainingFilter, limit: TRAINING_PAGE })
         .then((result) => {
+          if (stale()) return true;
+          const failed = !result.ok;
           this.setData({
             trainingLoading: false,
-            trainingError: result.ok ? '' : (result.message || '训练加载失败'),
-            trainings: (result.trainings || []).map((row) => this.describeTraining(row)),
-            trainingCursor: result.nextCursor || '',
-            trainingHasMore: Boolean(result.hasMore),
+            trainingError: failed ? (result.message || '训练加载失败') : '',
+            trainings: failed ? [] : (result.trainings || []).map((row) => this.describeTraining(row)),
+            trainingCursor: failed ? '' : (result.nextCursor || ''),
+            trainingHasMore: failed ? false : Boolean(result.hasMore),
             canManage: result.canManage === undefined ? this.data.canManage : Boolean(result.canManage),
           });
+          return !failed;
         })
-        .catch((err) => this.setData({ trainingLoading: false, trainingError: err.message || '训练加载失败' }));
+        .catch((err) => {
+          if (stale()) return false;
+          this.setData({ trainingLoading: false, trainingError: err.message || '训练加载失败' });
+          return false;
+        });
     },
 
     onLoadMoreTrainings() {
       if (this.data.trainingLoading || !this.data.trainingHasMore || !this.api) return undefined;
+      const seq = this.trainingSeq = (this.trainingSeq || 0) + 1;
+      const stale = () => seq !== this.trainingSeq;
       this.setData({ trainingLoading: true });
       return this.api.listTrainings({ state: this.data.trainingFilter, limit: TRAINING_PAGE, cursor: this.data.trainingCursor })
         .then((result) => {
+          if (stale()) return undefined;
           this.setData({
             trainingLoading: false,
             trainings: this.data.trainings.concat((result.trainings || []).map((row) => this.describeTraining(row))),
             trainingCursor: result.nextCursor || '',
             trainingHasMore: Boolean(result.hasMore),
           });
+          return undefined;
         })
-        .catch((err) => this.setData({ trainingLoading: false, trainingError: err.message || '训练加载失败' }));
+        .catch((err) => {
+          if (stale()) return;
+          this.setData({ trainingLoading: false, trainingError: err.message || '训练加载失败' });
+        });
     },
 
     onTrainingFilter(event) {
@@ -132,18 +150,22 @@ module.exports = {
     onPickTrainingDate(event) {
       const kind = event.currentTarget.dataset.kind;
       if (kind !== 'start' && kind !== 'end') return undefined;
+      // 内容变了：换请求编号，别让「已落库但回执丢失」的旧编号把重试卡死。
+      this.trainingRequestId = '';
       return this.setData({ [`trainingForm.${kind === 'start' ? 'date' : 'endDate'}`]: event.detail.value });
     },
 
     onPickTrainingTime(event) {
       const kind = event.currentTarget.dataset.kind;
       if (kind !== 'start' && kind !== 'end') return undefined;
+      this.trainingRequestId = '';
       return this.setData({ [`trainingForm.${kind === 'start' ? 'time' : 'endTime'}`]: event.detail.value });
     },
 
     onPickAudienceMode(event) {
       const mode = event.currentTarget.dataset.mode;
       if (mode !== 'all' && mode !== 'groups') return undefined;
+      this.trainingRequestId = '';
       return this.setData({
         'trainingForm.audienceMode': mode,
         trainingAudience: mode === 'all' ? [] : this.data.trainingAudience,
@@ -154,6 +176,7 @@ module.exports = {
     onToggleAudienceGroup(event) {
       const groupId = event.currentTarget.dataset.groupid;
       if (!groupId) return undefined;
+      this.trainingRequestId = '';
       const current = this.data.trainingAudience;
       const next = current.includes(groupId) ? current.filter((id) => id !== groupId) : current.concat(groupId);
       return this.setData({

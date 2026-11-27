@@ -1142,9 +1142,11 @@ Page(withDetailExperience({
 
   onInputShift(event) {
     if (this.data.scheduleBusy) return;
-    const patch = { 'shiftEditing.minutes': event.detail.value };
-    if (this.data.isFootball) patch['shiftEditing.requestId'] = `fb_shift_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-    this.setData(patch);
+    this.setData({
+      'shiftEditing.minutes': event.detail.value,
+      // 改了分钟数就是另一次操作：换新请求编号，避免服务端按上一次的回执原样返回。
+      'shiftEditing.requestId': `fb_shift_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`,
+    });
   },
 
   async onSubmitShift() {
@@ -1157,7 +1159,10 @@ Page(withDetailExperience({
         round: editing.round,
         stage: editing.stage,
         shiftMinutes: Number(editing.minutes),
-        ...(this.data.isFootball ? { requestId: editing.requestId, expectRevision: editing.revision } : {}),
+        // 两种运动都带：requestId 防止超时重试挪两次，expectRevision 防止覆盖
+        // 期间别人刚做的顺延/改赛程。
+        requestId: editing.requestId,
+        expectRevision: editing.revision,
       });
       if (!result || result.ok !== true) {
         this.setData({

@@ -92,13 +92,16 @@ Component({
           return undefined;
         }
         const events = result.events || [];
+        // 总数取服务端 total：面板只摆第一页（最多 100），用 events.length 当总数
+        // 会在赛事超过一页时把「还有 N 场」算少，用户永远看不到入口。
+        const total = Number.isFinite(Number(result.total)) ? Number(result.total) : events.length;
         this.setData({
           loading: false,
           error: '',
           canManage: result.canManage === true,
           events: events.slice(0, PANEL_LIMIT),
-          total: events.length,
-          more: Math.max(0, events.length - PANEL_LIMIT),
+          total,
+          more: Math.max(0, total - PANEL_LIMIT),
         });
         return undefined;
       } catch (err) {

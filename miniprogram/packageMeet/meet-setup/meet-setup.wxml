@@ -102,13 +102,13 @@
             value="{{item.membersUnlimited ? '' : item.members}}"
             placeholder="不限"
             disabled="{{item.membersUnlimited}}"
-            data-index="{{index}}"
+            data-key="{{item.key}}"
             bindinput="onMembersInput"
           />
           <text class="meet-form-unit">人</text>
           <view
             class="meet-chip {{item.membersUnlimited ? 'is-on' : ''}}"
-            data-index="{{index}}"
+            data-key="{{item.key}}"
             bindtap="onToggleMembersUnlimited"
           >不限</view>
         </block>
@@ -123,25 +123,25 @@
           value="{{item.limitUnlimited ? '' : item.limit}}"
           placeholder="不限"
           disabled="{{item.limitUnlimited}}"
-          data-index="{{index}}"
+          data-key="{{item.key}}"
           bindinput="onLimitInput"
         />
         <text class="meet-form-unit">{{item.limitUnit}}</text>
         <view
           class="meet-chip {{item.limitUnlimited ? 'is-on' : ''}}"
-          data-index="{{index}}"
+          data-key="{{item.key}}"
           bindtap="onToggleLimitUnlimited"
         >不限</view>
       </view>
 
       <view class="meet-form-row">
         <text class="meet-form-label">计入学院总分</text>
-        <switch checked="{{item.scored}}" data-index="{{index}}" bindchange="onScoredChange" />
+        <switch checked="{{item.scored}}" data-key="{{item.key}}" bindchange="onScoredChange" />
       </view>
       <view wx:if="{{item.scored}}" class="meet-form-row">
         <text class="meet-form-label">1–8 名积分</text>
         <input class="meet-points-input" value="{{item.pointsText}}" placeholder="9/7/6/5/4/3/2/1"
-          data-index="{{index}}" bindinput="onPointsInput" bindblur="onPointsBlur" />
+          data-key="{{item.key}}" bindinput="onPointsInput" bindblur="onPointsBlur" />
       </view>
       <!-- 赛制（轮次/分组/签表）不在这里定：它取决于报名人数，放到报名截止后的编排页 -->
       <view class="meet-form-row">

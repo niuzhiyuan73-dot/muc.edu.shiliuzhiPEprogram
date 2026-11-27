@@ -96,7 +96,9 @@ Page({
   async refresh() {
     this.setData({ loading: true, error: '' });
     try {
-      const result = await space.forScope(this.scope).listTeamEvents({});
+      // 从石榴籽杯进来时只列学院赛：页签语义是「本杯赛的赛事」，不是全协会赛事。
+      const result = await space.forScope(this.scope)
+        .listTeamEvents(this.data.cupMode ? { cupMode: this.data.cupMode } : {});
       if (!result.ok) {
         this.setData({ loading: false, error: result.message || '赛事列表加载失败' });
         return undefined;

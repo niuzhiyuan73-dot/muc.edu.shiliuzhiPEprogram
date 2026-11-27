@@ -164,9 +164,11 @@ async function hydrate(items, ctx) {
       const school = schoolById.get(item.historicalSchoolId);
       const college = item.historicalCollegeId
         && collegeById.get(meetCollegeKey(item.historicalMeetId, item.historicalCollegeId));
-      result.schoolName = item.schoolName || school?.name || school?.shortName || item.historicalSchoolId;
+      // 旧校/旧学院文档缺失时回落到可读文案，不把内部编号（schoolId / collegeId）
+      // 原样当展示名下发。
+      result.schoolName = item.schoolName || school?.name || school?.shortName || '原学校';
       result.collegeName = college?.schoolId === item.historicalSchoolId
-        ? college.name || item.historicalCollegeId : item.historicalCollegeId;
+        ? (college.name || '原学院') : '原学院';
       result.subtitle = [result.schoolName, result.collegeName, item.subtitle].filter(Boolean).join(' · ');
       delete result.historicalSchoolId;
       delete result.historicalCollegeId;

@@ -12,34 +12,51 @@ module.exports = {
     loadNotices() {
       if (!this.api) return Promise.resolve();
       this.noticeLoaded = true;
+      // 请求序号：与成员/训练页签同口径，卸载或重载后旧响应不得回写。
+      const seq = this.noticeSeq = (this.noticeSeq || 0) + 1;
+      const stale = () => seq !== this.noticeSeq;
       this.setData({ noticeLoading: true, noticeError: '' });
       return this.api.listAssociationNotices({ limit: NOTICE_PAGE })
         .then((result) => {
+          if (stale()) return true;
+          const failed = !result.ok;
           this.setData({
             noticeLoading: false,
-            noticeError: result.ok ? '' : (result.message || '通知加载失败'),
-            notices: (result.notices || []).map((row) => this.describeNotice(row)),
-            noticeCursor: result.nextCursor || '',
-            noticeHasMore: Boolean(result.hasMore),
+            noticeError: failed ? (result.message || '通知加载失败') : '',
+            notices: failed ? [] : (result.notices || []).map((row) => this.describeNotice(row)),
+            noticeCursor: failed ? '' : (result.nextCursor || ''),
+            noticeHasMore: failed ? false : Boolean(result.hasMore),
             canManage: result.canManage === undefined ? this.data.canManage : Boolean(result.canManage),
           });
+          return !failed;
         })
-        .catch((err) => this.setData({ noticeLoading: false, noticeError: err.message || '通知加载失败' }));
+        .catch((err) => {
+          if (stale()) return false;
+          this.setData({ noticeLoading: false, noticeError: err.message || '通知加载失败' });
+          return false;
+        });
     },
 
     onLoadMoreNotices() {
       if (this.data.noticeLoading || !this.data.noticeHasMore || !this.api) return undefined;
+      const seq = this.noticeSeq = (this.noticeSeq || 0) + 1;
+      const stale = () => seq !== this.noticeSeq;
       this.setData({ noticeLoading: true });
       return this.api.listAssociationNotices({ limit: NOTICE_PAGE, cursor: this.data.noticeCursor })
         .then((result) => {
+          if (stale()) return undefined;
           this.setData({
             noticeLoading: false,
             notices: this.data.notices.concat((result.notices || []).map((row) => this.describeNotice(row))),
             noticeCursor: result.nextCursor || '',
             noticeHasMore: Boolean(result.hasMore),
           });
+          return undefined;
         })
-        .catch((err) => this.setData({ noticeLoading: false, noticeError: err.message || '通知加载失败' }));
+        .catch((err) => {
+          if (stale()) return;
+          this.setData({ noticeLoading: false, noticeError: err.message || '通知加载失败' });
+        });
     },
 
     describeNotice(row) {
@@ -88,6 +105,8 @@ module.exports = {
     },
 
     onToggleNoticePinned(event) {
+      // 置顶属于发布内容的一部分：改了它就要换请求编号（理由见 onNoticeField）。
+      this.noticeRequestId = '';
       return this.setData({ 'noticeForm.pinned': Boolean(event.detail.value) });
     },
 

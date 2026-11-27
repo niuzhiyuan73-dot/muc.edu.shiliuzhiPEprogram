@@ -72,6 +72,8 @@ module.exports = {
     onTogglePick(event) {
       const userId = event.currentTarget.dataset.userid;
       if (!userId) return undefined;
+      // 选人属于建组内容：改了成员就换请求编号，避免旧编号 + 新内容被判「已使用」。
+      this.requestId = '';
       // 选中清单是唯一真值：候选列表可能只是搜索结果里的一页，
       // 拿它反推「谁被选了」会把当前没显示出来的人丢掉
       const selected = this.data.selectedMemberIds.includes(userId)

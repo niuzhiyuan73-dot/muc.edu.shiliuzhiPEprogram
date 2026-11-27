@@ -32,7 +32,10 @@ const IMMUTABLE_FIELDS = [
   'openId',
   'realName',
   // 性别与姓名、学号同类：它决定初始分与上哪张单打榜（见 constants.GENDER），
-  // 让本人随手改等于让他能挑起点分，必须由管理员核改
+  // 让本人随手改等于让他能挑起点分，因此不开放自助修改。**当前也没有管理员改档
+  // 入口**；若将来新增，必须同时把 member_ratings.gender 全池同步（见
+  // school-rating-service.syncRatingProfileInTransaction），否则未再参赛的池会
+  // 长期停留在旧性别、串错性别榜。
   'gender',
   'studentId',
   'college',

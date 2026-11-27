@@ -192,8 +192,12 @@ Component({
      */
     detached() {
       // 卸载后作废在途装载；否则 await 回来的 setData 会打到已销毁的组件上。
+      // 二级页签各自有请求序号，这里一并推进：成员/训练/通知在途请求也不得回写。
       this.destroyed = true;
       this.loadSeq = (this.loadSeq || 0) + 1;
+      this.memberSeq = (this.memberSeq || 0) + 1;
+      this.trainingSeq = (this.trainingSeq || 0) + 1;
+      this.noticeSeq = (this.noticeSeq || 0) + 1;
       this.cancelSearchTimers();
     },
   },
@@ -306,10 +310,13 @@ Component({
         // 训练是默认页签，首屏就得渲染出来；通知按需在首次切过去时再拉。
         await this.loadTrainings();
       } catch (err) {
+        // 与成功分支同一道守卫：旧请求的失败也不能盖掉后一次成功的装载。
+        if (this.destroyed || seq !== this.loadSeq) return undefined;
         console.error('[space] 加载失败', err);
         this.loaded = true;
         this.setData({ loading: false, loadError: err.message || '协会空间加载失败，请下拉重试',
           themeClass: currentThemeClass() });
+        return undefined;
       }
     },
 
@@ -396,6 +403,10 @@ Component({
           if (!result || !result.ok) throw new Error((result && result.message) || '操作失败');
           return reload ? reload() : undefined;
         })
+        .then((reloaded) => {
+          // 列表装载器返回 false 表示「写成功了、列表没刷出来」：不能只报成功。
+          if (reloaded === false) throw new Error('已保存，但列表刷新失败，请下拉重试');
+        })
         .then(() => this.setData({ groupBusy: false, notice: successText || '操作成功' }))
         .catch((err) => this.setData({ groupBusy: false, error: err.message || '操作失败，请重试' }));
     },
@@ -413,6 +424,10 @@ Component({
         .then((result) => {
           if (!result || !result.ok) throw new Error((result && result.message) || '操作失败');
           return this.refresh();
+        })
+        .then(() => {
+          // 写成功但整页重载失败时，不能只弹「已创建」——屏幕上是空的，用户会以为成功。
+          if (this.data.loadError) throw new Error(this.data.loadError);
         })
         .then(() => this.setData({ groupBusy: false, notice: successText || '操作成功' }))
         .catch((err) => this.setData({ groupBusy: false, error: err.message || '操作失败，请重试' }));
