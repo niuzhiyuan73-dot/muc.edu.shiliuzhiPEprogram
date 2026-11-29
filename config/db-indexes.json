@@ -53,6 +53,7 @@
     { "collection": "schoolMembers", "name": "by_school_status_user", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "status", "order": 1 }, { "field": "userId", "order": 1 }], "unique": false, "purpose": "成员目录关联账号" },
     { "collection": "schoolMembers", "name": "by_school_status_college", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "status", "order": 1 }, { "field": "collegeId", "order": 1 }, { "field": "_id", "order": 1 }], "unique": false, "purpose": "按学院筛选有效会籍" },
     { "collection": "schoolMembers", "name": "by_school_studentId", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "studentId", "order": 1 }], "unique": false, "purpose": "入会审批学号判重" },
+    { "collection": "schoolMembers", "name": "by_user", "fields": [{ "field": "userId", "order": 1 }], "unique": false, "purpose": "评级榜单资格复查（lookup localField=userId，按 userId 点查后过滤本校在册）" },
 
     { "collection": "memberships", "name": "by_user", "fields": [{ "field": "userId", "order": 1 }], "unique": false, "purpose": "我的协会高配角色" },
     { "collection": "memberships", "name": "by_scope_college_status", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "collegeId", "order": 1 }, { "field": "status", "order": 1 }, { "field": "_id", "order": 1 }], "unique": false, "purpose": "院队候选按目标学院分页读取" },
@@ -68,6 +69,7 @@
     { "collection": "associationTrainings", "name": "by_scope_start", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "startAt", "order": 1 }, { "field": "_id", "order": 1 }], "unique": false, "purpose": "协会训练游标分页" },
     { "collection": "trainingRegistrations", "name": "by_scope_user", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "userId", "order": 1 }], "unique": false, "purpose": "个人训练积分按人反查" },
     { "collection": "trainingRegistrations", "name": "by_scope_training", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "trainingId", "order": 1 }], "unique": false, "purpose": "训练详情页报名名单" },
+    { "collection": "trainingRegistrations", "name": "by_scope_id", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "_id", "order": 1 }], "unique": false, "purpose": "赛季积分物化重算的分页扫描：按 schoolId+association 过滤后用 _id 游标逐页推进" },
 
     { "collection": "memberRatings", "name": "by_scope_ranked", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "pool", "order": 1 }, { "field": "gender", "order": 1 }, { "field": "memberStatus", "order": 1 }, { "field": "elo", "order": -1 }], "unique": false, "purpose": "排行榜 TopN 与个人排名计数" },
     { "collection": "memberRatings", "name": "by_scope_pool_status_id", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "pool", "order": 1 }, { "field": "memberStatus", "order": 1 }, { "field": "_id", "order": 1 }], "unique": false, "purpose": "等级榜关键词查询按在册评级池扫描" },

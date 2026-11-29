@@ -204,3 +204,54 @@ test('分页契约：页大小 99 / 100 / 200 都能正确判断还有没有下�
   assert.equal(rest.hasMore, false);
 });
 
+
+test('分页扫描：逐页回调覆盖全部行，超上限直接报错', async () => {
+  const total = 205;
+  const rows = Array.from({ length: total }, (_, i) => ({
+    _id: `sm:muc:u${String(i).padStart(4, '0')}`,
+    schoolId: 'muc', userId: `u${String(i).padStart(4, '0')}`, status: 'active',
+  }));
+  const scoped = createRepo(database({ school_members: rows })).forScope({ schoolId: 'muc', association: 'pkb' });
+
+  const pages = [];
+  const seen = new Set();
+  const scanned = await scoped.schoolMembers.scan((page) => {
+    pages.push(page.length);
+    for (const row of page) seen.add(row._id);
+  }, { pageSize: 40 });
+
+  assert.equal(scanned, total, '扫描条数应等于范围内全部行');
+  assert.equal(seen.size, total, '分页不能重复或漏读');
+  assert.deepEqual(pages, [40, 40, 40, 40, 40, 5], '最后一页不足一页时立即停止');
+  await assert.rejects(
+    () => scoped.schoolMembers.scan(() => {}, { pageSize: 40, maxRows: 100 }),
+    /超过 100 条上限/,
+    '超过上限必须报错，不能静默截断',
+  );
+});
+
+
+test('readDoc 兼容 @cloudbase/node-sdk 非事务 doc.get 的数组返回', async () => {
+  const doc = { _id: 'x', schoolId: 'muc' };
+  const db = { command: {}, collection: () => ({ doc: () => ({ get: async () => ({ data: [doc] }) }) }) };
+  const repo = createRepo(db);
+  assert.deepEqual(await repo.matches.getById('x'), doc, '数组应解包成单条，不能把数组当文档');
+});
+
+test('范围守卫拒绝非归属键，并按集合补齐必需范围', async () => {
+  const { requireScope } = require('../src/server/services/school-collections');
+  // 业务键不是范围键：`{ eventId }` 过闸等于没有归属条件
+  assert.throws(() => requireScope('matches', { eventId: 'e1' }), /必须显式传/);
+  // 协会级集合缺 association
+  assert.throws(() => requireScope('matches', { schoolId: 'muc' }), /association/);
+  // 运动会集合缺 meetId
+  assert.throws(
+    () => requireScope('sportsMeetEntries', { schoolId: 'muc', association: 'pkb' }),
+    /meetId/,
+  );
+  // 合法输入只保留必需键：校级集合不会把 association 带进查询
+  assert.deepEqual(requireScope('matches', { schoolId: 'muc', association: 'pkb' }),
+    { schoolId: 'muc', association: 'pkb' });
+  assert.deepEqual(requireScope('schoolRoles', { schoolId: 'muc', association: 'pkb' }),
+    { schoolId: 'muc' });
+});

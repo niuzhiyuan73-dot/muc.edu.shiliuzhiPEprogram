@@ -61,6 +61,19 @@ describe('buildTrainingPointFacts —— 事实归一', () => {
     assert.equal(TRAINING_POINT_AMOUNT, 1);
   });
 
+  test('跨页复用时共享 seen：同一人同一训练只计一次', () => {
+    const trainings = [training('t1', at(0))];
+    const seen = new Set();
+    const firstPage = buildTrainingPointFacts({
+      trainings, registrations: [reg('t1', 'a'), reg('t1', 'a')], seen,
+    });
+    const secondPage = buildTrainingPointFacts({
+      trainings, registrations: [reg('t1', 'a')], seen,
+    });
+    assert.equal(firstPage.length, 1, '同一页内重复行去重');
+    assert.equal(secondPage.length, 0, '下一页再出现同一 (训练, 用户) 不得重复计分');
+  });
+
   test('未确认 / 未报名 / 训练取消 / 训练缺失，一律不产生事实', () => {
     const trainings = [training('t1', at(0)), training('t2', at(0), { status: 'canceled' })];
     const facts = buildTrainingPointFacts({

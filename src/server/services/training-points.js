@@ -54,16 +54,18 @@ const ATTENDANCE_STATUS = Object.freeze({
  * @param {Object} params
  * @param {Array<Object>} [params.trainings] 训练主记录列表
  * @param {Array<Object>} [params.registrations] 报名记录列表
+ * @param {Set<string>} [params.seen] 跨页去重集合：分批读取报名时由调用方持有，
+ *        下一次调用传回来，保证「同一训练同一用户」只计一次（见 season-points 的
+ *        分页重算）。不传则每次新建，单批调用的行为与原来完全一致。
  * @returns {Array<{sourceType:string, sourceId:string, userId:string, amount:number, effectiveAt:(string|null)}>}
  */
-function buildTrainingPointFacts({ trainings = [], registrations = [] } = {}) {
+function buildTrainingPointFacts({ trainings = [], registrations = [], seen = new Set() } = {}) {
   const byId = new Map();
   for (const training of trainings) {
     if (training && training._id) byId.set(training._id, training);
   }
 
   const facts = [];
-  const seen = new Set();
   for (const reg of registrations) {
     if (!reg) continue;
     if (reg.signupStatus !== TRAINING_SIGNUP_STATUS.REGISTERED) continue;

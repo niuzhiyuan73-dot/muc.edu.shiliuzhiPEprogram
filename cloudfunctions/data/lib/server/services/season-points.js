@@ -56,7 +56,8 @@
  */
 
 const { schoolMemberKey, scopeKey } = require('../../shared/utils/school.js');
-const { aggregatePoints, collectEventPointFacts } = require('./school-points-service.js');
+const { collectEventPointFacts } = require('./school-points-service.js');
+const { buildTrainingPointFacts, factsInSeason } = require('./training-points.js');
 const { runVersionedBatchJob } = require('./versioned-batch-job.js');
 
 /**
@@ -74,6 +75,22 @@ const { runVersionedBatchJob } = require('./versioned-batch-job.js');
  * 卡在两个协会同时结算的窗口上会把对方刚写的分数抹掉——正是本轮要修的 P0。
  */
 const TX_ROWS = 25;
+
+/**
+ * 一次重算最多分页扫多少条签到。
+ *
+ * 【为什么不是 1 万】签到是唯一会随年份线性增长的集合，而云端 `list()` 有
+ * 1 万条硬上限（`READ_CAP_EXCEEDED`）。一旦撞上，重算永远失败、代际永远对不齐，
+ * 于是每一次签到确认都要再赔一次注定失败的全量读（2026-11-28 复核）。
+ * 这里改成分页扫描：内存只留一页，上限抬到 3 万——按「50 人 × 每周 2 次 ×
+ * 30 周」估算，够一所学校用十年。真要更大，用环境变量抬高并在离线回填里跑。
+ */
+const REFRESH_FACT_MAX = (() => {
+  // 与 patch-utils 同一写法：小程序运行时没有 `process`，共享模块不能裸取。
+  if (typeof process === 'undefined' || !process || !process.env) return 30000;
+  const raw = Number(process.env.REFRESH_FACT_MAX);
+  return Math.max(1000, Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 30000);
+})();
 
 /** 会员行上的物化字段。抽成常量，免得读写两头各写一份字符串。 */
 // 按协会分键的积分：{ pkb: 22, tt: 82 }。**不能**退回单个数字，理由见文件头。
@@ -198,20 +215,33 @@ async function refreshAssociationPoints(ctx, options = {}) {
   const version = seasonVersionOf(season);
   const anchor = anchorOf(season);
 
-  // 三份事实 + 会员行：一次重算就是「读全部事实、只写变化的人」。
+  // 会员行 + 两份小事实整表读；签到另行分页扫描（见下）。
   // 这笔读原来发生在**每一次**打开榜单/成绩页，现在挪到写路径（结算、签到确认）。
-  const [events, trainings, registrations, rows] = await Promise.all([
+  const [events, trainings, rows] = await Promise.all([
     scope.events.list(),
     scope.associationTrainings.list(),
-    scope.trainingRegistrations.list(),
     scope.schoolMembers.list(),
   ]);
-  const pointsByUser = aggregatePoints({
-    events,
-    trainings,
-    trainingRegistrations: registrations,
-    resetTime: season.resetTime,
-  });
+  const pointsByUser = new Map();
+  const addPoints = (userId, amount) => {
+    if (typeof userId !== 'string' || !userId) return;
+    const value = Number(amount) || 0;
+    if (!value) return;
+    pointsByUser.set(userId, (pointsByUser.get(userId) || 0) + value);
+  };
+  for (const fact of collectEventPointFacts({ events, resetTime: season.resetTime })) {
+    addPoints(fact.userId, fact.amount);
+  }
+  // 签到是唯一会随年份线性增长的集合：分页扫描、逐页累加。内存只留一页，
+  // 不再要求「一次把整张表读进内存」，也就不会撞上 list() 的 1 万条硬上限。
+  const seen = new Set();
+  await scope.trainingRegistrations.scan((page) => {
+    const facts = factsInSeason(
+      buildTrainingPointFacts({ trainings, registrations: page, seen }),
+      season.resetTime,
+    );
+    for (const fact of facts) addPoints(fact.userId, fact.amount);
+  }, { pageSize: 100, maxRows: REFRESH_FACT_MAX });
 
   const nowIso = new Date(ctx.now || Date.now()).toISOString();
   const writes = [];
@@ -231,6 +261,15 @@ async function refreshAssociationPoints(ctx, options = {}) {
       continue;
     }
     writes.push({ userId, points: wanted });
+  }
+
+  // 回填/演练：只算不写，给部署脚本一个「先看清影响面」的入口。
+  // 这里仍会读全部事实（与正式重算同一份输入），但不会产生任何写与代际变更。
+  if (options.dryRun) {
+    return {
+      ok: true, version, written: 0, cleared: writes.filter(item => item.points === 0).length,
+      failed: 0, skipped: 0, stale: false, total: pointsByUser.size, planned: writes.length,
+    };
   }
 
   /**
@@ -514,8 +553,12 @@ async function refreshAfterWrite(ctx) {
   try {
     return await refreshAssociationPoints(ctx);
   } catch (err) {
-    console.error('[season-points] 物化重算失败，读取端将回退实时聚合', err && err.message);
-    return null;
+    // 不再静默返回 null：把 code 带回调用方与日志，部署后用日志能直接筛出
+    // READ_CAP_EXCEEDED / REFRESH_*，而不是只看到一句「物化失败」。
+    const code = (err && err.code) || 'REFRESH_FAILED';
+    console.error('[season-points] 物化重算失败，读取端将回退实时聚合',
+      code, err && err.message);
+    return { ok: false, code, message: (err && err.message) || '物化重算失败' };
   }
 }
 

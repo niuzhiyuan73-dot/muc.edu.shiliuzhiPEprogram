@@ -33,6 +33,7 @@ const {
 const { matchListCommandFilter } = require('../../lib/server/services/match-list-query.js');
 const { applyPatch } = require('../../lib/server/services/patch-utils.js');
 const { runTransactionWithRetry } = require('../../lib/server/services/tx-retry.js');
+const { requireScope, requireAssociationScope } = require('../../lib/server/services/school-collections.js');
 const { recordTxMetrics } = require('../core/observability.js');
 const { MATCH_STATUS } = require('../../lib/shared/utils/constants.js');
 
@@ -253,7 +254,12 @@ async function docAbsent(scope, name, id) {
 async function readDoc(scope, name, id) {
   try {
     const res = await scope.collection(name).doc(id).get();
-    return (res && res.data) || null;
+    // @cloudbase/node-sdk 的非事务 doc.get() 返回数组；wx-server-sdk 的包装层才归一成
+    // 对象。离线回填脚本直接喂 node-sdk 的 db，这里兼容两种形状，免得 readSeason
+    // 把真实赛季读成 undefined 后退回默认 version=0。
+    const data = res && res.data;
+    const doc = Array.isArray(data) ? data[0] : data;
+    return doc || null;
   } catch (err) {
     if (isMissingCollection(err)) {
       throw new Error(`数据库集合 ${name} 不存在（错误码 -502005）：请先在云开发控制台按 README §三 建齐全部集合`);
@@ -263,6 +269,41 @@ async function readDoc(scope, name, id) {
     if (await docAbsent(scope, name, id)) return null;
     throw err;
   }
+}
+
+/**
+ * 顶层范围守卫（协会级集合：`schoolId` + `association`）。
+ *
+ * 【为什么必须显式传】2026-11-27 复核：`byIds` / `listByEvent` 曾把范围条件的
+ * 拼装留给调用方，少传一次就是跨校读——与历史上 `byIds` 越权回归同一形状。
+ * 顶层仓储没有上下文，无法自行推导 schoolId/association，所以缺参时直接抛错，
+ * 让调用方改用 `forScope(...)` 的受范围方法，而不是静默返回别校数据。
+ *
+ * 校验口径（必需键、白名单、裁剪）统一收在 `school-collections.requireScope`，
+ * 内存端与云端共用同一份，避免「云端严、本地松」。
+ *
+ * @param {*} input
+ * @param {string} label
+ * @returns {{schoolId:string, association:string}}
+ */
+function requireSchoolScope(input, label) {
+  return requireAssociationScope(input, `顶层 ${label}`);
+}
+
+/**
+ * 批读的范围守卫：按集合类型校验必需键。
+ *
+ * 2026-11-28 加固：原实现只校验「值是非空字符串」，`{ eventId: 'e1' }` 也能
+ * 过闸（同样是字符串），于是 `byIds('matches', ids, { eventId })` 会变成没有
+ * 归属条件的查询。现在要求键名必须落在 `schoolId / association / meetId` 内，
+ * 且按集合补齐必需键（运动会要 meetId，校级集合只要 schoolId）。
+ *
+ * @param {string} key 逻辑集合名
+ * @param {*} input
+ * @returns {Object}
+ */
+function requireScopeFields(key, input) {
+  return requireScope(key, input, `按编号批读 ${key}`);
 }
 
 /**
@@ -520,9 +561,9 @@ function buildCollections(scope, inTx, cmd) {
       list: () => list('matches'),
       // 按赛事取比赛：抽签时会先在数据集里看过一遍全表，再单独取该赛事的
       // 比赛入签表。走条件查询，省掉一次整表翻页。
-      listByEvent: (eventId) => {
+      listByEvent: (eventId, schoolScope) => {
         if (inTx) throw new Error('事务内不允许条件读取（matches），请改用 getById');
-        return readWhere(scope, COLLECTIONS.matches, { eventId }, cmd);
+        return readWhere(scope, COLLECTIONS.matches, { ...requireSchoolScope(schoolScope, 'matches.listByEvent'), eventId }, cmd);
       },
       getById: (id) => readDoc(scope, COLLECTIONS.matches, id),
       insert: (doc) => col('matches').doc(doc._id).set({ data: withoutId(doc) }),
@@ -540,9 +581,9 @@ function buildCollections(scope, inTx, cmd) {
       list: () => list('eventSignups'),
       // 按赛事取报名名单：一场赛事的人数远在单页之内，但仍按同一套翻页
       // 办法实现，免得将来「一场比赛报了两百人」时静默少读一段。
-      listByEvent: (eventId) => {
+      listByEvent: (eventId, schoolScope) => {
         if (inTx) throw new Error('事务内不允许条件读取（eventSignups），请改用 getById');
-        return readWhere(scope, COLLECTIONS.eventSignups, { eventId }, cmd);
+        return readWhere(scope, COLLECTIONS.eventSignups, { ...requireSchoolScope(schoolScope, 'eventSignups.listByEvent'), eventId }, cmd);
       },
       getById: (id) => readDoc(scope, COLLECTIONS.eventSignups, id),
       insert: (doc) => col('eventSignups').doc(doc._id).set({ data: withoutId(doc) }),
@@ -559,9 +600,9 @@ function buildCollections(scope, inTx, cmd) {
     collegeEntries: {
       list: () => list('collegeEntries'),
       // 一场学院赛的名单按赛事过滤：与 eventSignups 同一套翻页办法
-      listByEvent: (eventId) => {
+      listByEvent: (eventId, schoolScope) => {
         if (inTx) throw new Error('事务内不允许条件读取（collegeEntries），请改用 getById');
-        return readWhere(scope, COLLECTIONS.collegeEntries, { eventId }, cmd);
+        return readWhere(scope, COLLECTIONS.collegeEntries, { ...requireSchoolScope(schoolScope, 'collegeEntries.listByEvent'), eventId }, cmd);
       },
       getById: (id) => readDoc(scope, COLLECTIONS.collegeEntries, id),
       insert: (doc) => col('collegeEntries').doc(doc._id).set({ data: withoutId(doc) }),
@@ -571,9 +612,9 @@ function buildCollections(scope, inTx, cmd) {
     ties: {
       list: () => list('ties'),
       // 一场学院赛的大场数远在单页之内，但仍按同一套翻页办法实现
-      listByEvent: (eventId) => {
+      listByEvent: (eventId, schoolScope) => {
         if (inTx) throw new Error('事务内不允许条件读取（ties），请改用 getById');
-        return readWhere(scope, COLLECTIONS.ties, { eventId }, cmd);
+        return readWhere(scope, COLLECTIONS.ties, { ...requireSchoolScope(schoolScope, 'ties.listByEvent'), eventId }, cmd);
       },
       getById: (id) => readDoc(scope, COLLECTIONS.ties, id),
       insert: (doc) => col('ties').doc(doc._id).set({ data: withoutId(doc) }),
@@ -582,9 +623,9 @@ function buildCollections(scope, inTx, cmd) {
 
     lineups: {
       list: () => list('lineups'),
-      listByEvent: (eventId) => {
+      listByEvent: (eventId, schoolScope) => {
         if (inTx) throw new Error('事务内不允许条件读取（lineups），请改用 getById');
-        return readWhere(scope, COLLECTIONS.lineups, { eventId }, cmd);
+        return readWhere(scope, COLLECTIONS.lineups, { ...requireSchoolScope(schoolScope, 'lineups.listByEvent'), eventId }, cmd);
       },
       getById: (id) => readDoc(scope, COLLECTIONS.lineups, id),
       insert: (doc) => col('lineups').doc(doc._id).set({ data: withoutId(doc) }),
@@ -605,10 +646,10 @@ function buildCollections(scope, inTx, cmd) {
        */
       listByIds: async (ids, scopeFields = null) => {
         if (inTx) throw new Error('事务内不允许条件读取（liveScores），请改用 getById');
+        const scopeCond = requireScope('liveScores', scopeFields, 'liveScores.listByIds');
         const uniq = [...new Set((Array.isArray(ids) ? ids : [])
           .filter(id => typeof id === 'string' && id))];
         if (uniq.length === 0) return [];
-        const scopeCond = scopeFields && typeof scopeFields === 'object' ? scopeFields : {};
         const out = [];
         for (let i = 0; i < uniq.length; i += PAGE_SIZE) {
           const chunk = uniq.slice(i, i + PAGE_SIZE);
@@ -782,15 +823,16 @@ function buildCollections(scope, inTx, cmd) {
      * 与 `list`/`query` 同一条底线。`scopeFields` 由仓储层按集合类型给
      * （学校级集合只有 schoolId，其余还要 association）。
      */
-    byIds: async (key, ids, scopeFields = {}) => {
+    byIds: async (key, ids, scopeFields = null) => {
       if (inTx) throw new Error(`事务内不允许条件读取（${key}），请改用 getById`);
+      const scopeCond = requireScopeFields(key, scopeFields);
       const uniq = [...new Set((Array.isArray(ids) ? ids : [])
         .filter((id) => typeof id === 'string' && id))];
       if (uniq.length === 0) return [];
       const out = [];
       for (let i = 0; i < uniq.length; i += PAGE_SIZE) {
         const chunk = uniq.slice(i, i + PAGE_SIZE);
-        const res = await col(key).where({ ...scopeFields, _id: cmd.in(chunk) }).limit(PAGE_SIZE).get();
+        const res = await col(key).where({ ...scopeCond, _id: cmd.in(chunk) }).limit(PAGE_SIZE).get();
         for (const doc of (res && res.data) || []) out.push(doc);
       }
       return out;
@@ -847,14 +889,16 @@ function buildCollections(scope, inTx, cmd) {
   // 把 forScope 结果存进 `repo` 再调用的写法；本地模拟仓储顶层与受范围两层
   // 都提供同名方法（school-memory-repo.js），云端必须对齐，否则又是「本地绿、
   // 云端 TypeError」。eventId 由 teamKey 派生（内含 schoolId + association），
-  // 按它查询天然带范围，不需要再拼 schoolId。
+  // 但顶层入口仍要求显式传范围——不把归属校验留给调用方。
   //
   // 必须放在 attachSchoolRepository **之后**：team* 属于 SCHOOL_COLLECTIONS，
   // 顶层对象由那一步创建（上面补齐循环的清单里没有它们）。
   for (const key of ['teamEventEntries', 'teamMatches', 'teamMatchStats']) {
-    repo[key].listByEvent = (eventId) => {
+    repo[key].listByEvent = (eventId, schoolScope) => {
       if (inTx) throw new Error(`事务内不允许条件读取（${key}），请改用 getById`);
-      return readWhere(scope, COLLECTIONS[key], { eventId }, cmd);
+      return readWhere(scope, COLLECTIONS[key], {
+        ...requireSchoolScope(schoolScope, `${key}.listByEvent`), eventId,
+      }, cmd);
     };
   }
 
@@ -937,7 +981,12 @@ function instrumentTransaction(transaction, cmd) {
             const result = await ref.update({ ...(arg || {}), data: wireData });
             if (reads.has(key)) {
               const prev = await reads.get(key);
-              const prevDoc = prev && prev.data ? prev.data : null;
+              const cached = prev && prev.data ? prev.data : null;
+              // 与 readDoc 同一口径：@cloudbase/node-sdk 的非事务点读返回数组。
+              // 事务内若把 `[doc]` 直接喂给 applyPatch，它会以空对象为底合并，
+              // 归属字段（schoolId 等）全部丢失，后续 owns() 会判成「不属于本范围」
+              // ——表现为静默少写一行，而不是报错。
+              const prevDoc = Array.isArray(cached) ? cached[0] : cached;
               if (prevDoc) {
                 const merged = applyPatch(prevDoc, plainData);
                 reads.set(key, Promise.resolve({ data: { ...merged, _id: id } }));

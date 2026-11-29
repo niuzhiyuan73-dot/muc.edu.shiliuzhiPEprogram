@@ -27,6 +27,11 @@ const {
 const NOW = new Date('2026-10-13T10:00:00Z');
 const DAY = 24 * 60 * 60 * 1000;
 const at = offset => new Date(NOW.getTime() + offset).toISOString();
+/** 跨校报名/对阵的归属字段是主办学校：读取时必须带赛事自身的范围。 */
+async function eventRows(repo, collection, eventId) {
+  const event = await repo.exchangeEvents.getById(eventId);
+  return repo[collection].listByEvent(eventId, { schoolId: event.schoolId, association: event.association });
+}
 
 /* ────────────────────────── 跨校邀请赛 ────────────────────────── */
 
@@ -59,7 +64,7 @@ async function exchangeReadyFour(repo) {
 }
 
 const pendingExchangeMatches = async (repo, eventId) =>
-  (await repo.exchangeMatches.listByEvent(eventId)).filter(row => row.status === 'pending');
+  (await eventRows(repo, 'exchangeMatches', eventId)).filter(row => row.status === 'pending');
 
 test('跨校邀请赛：名次确认之后，比分不可撤、不可重录', async () => {
   const repo = createSchoolMemoryRepo(createSchoolDemoSeed());

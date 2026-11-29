@@ -1,8 +1,17 @@
 /**
  * 榜单 / 积分搜索的数据库聚合分页。
  *
- * 有效评级与积分资格都在数据库内联表过滤；应用层只拿到当前页（多取一条）、
- * 总数和名次计数。游标携带完整排序键与边界姓名快照，边界改名或失效时要求重置。
+ * 有效评级先按评级行的 `memberStatus` 过滤，再按 `userId` 关联学籍表做一次
+ * 权威复查（历史脏行的副本可能停在 active），同时用账号的 `platformStatus`
+ * 与 `primarySchoolId` 做身份复查；账号的其余字段只用于展示。应用层只拿到
+ * 当前页（多取一条）、总数和名次计数。游标携带完整排序键与边界姓名快照，
+ * 边界改名或失效时要求重置。
+ *
+ * 【资格复查为什么还留着】榜单以学籍表为权威，`memberStatus` 只是会籍状态的
+ * 物化副本；历史脏行（会籍已失效、副本还停在 active）必须被排除，这是既有测试
+ * 钉住的行为。这里把关联改成 `schoolMembers.userId` 单列索引 + `$filter` 只留
+ * 本校 `status:'active'` 的行：每条评级一次索引点查（转校会留原校行，故必须
+ * 过滤），不再用 `let/$expr` 子管道逐条扫本校在册集合。
  */
 const { createHash } = require('crypto');
 const { COLLECTIONS } = require('../repository.js');
@@ -250,11 +259,6 @@ function ratingBase(db, command, scope, options) {
   const wins = $.ifNull(['$wins', 0]);
   const losses = $.ifNull(['$losses', 0]);
   const played = $.add([wins, losses]);
-  const memberMatch = { schoolId: scope.schoolId, status: 'active' };
-  if (options.onlyUserId) memberMatch.userId = options.onlyUserId;
-  let memberPipe = $.pipeline().match(memberMatch);
-  if (!options.onlyUserId) memberPipe = memberPipe.match(_.expr($.eq(['$userId', '$$uid'])));
-  memberPipe = memberPipe.limit(1).project({ _id: 1 });
   const names = options.keyword ? searchNameExpressions($, options) : null;
   const projectSpec = {
     _id: 0,
@@ -278,19 +282,25 @@ function ratingBase(db, command, scope, options) {
     sortWins: wins,
     sortLast: nonEmpty($, '$lastMatchTime', LAST_MATCH_SENTINEL),
   };
+  // 只留本校在册那一条：转校会保留原校的 transferred 行，不过滤会一评多行。
+  // 用 size 计数而不是 unwind：既天然去重，也不把整条 school_members 文档
+  // （studentId / seasonPointsByAssociation 等）拖进后续 $sort 的缓冲区。
+  const activeMembership = $.filter({
+    input: '$memberships',
+    as: 'member',
+    cond: $.and([
+      $.eq(['$$member.schoolId', $.literal(scope.schoolId)]),
+      $.eq(['$$member.status', 'active']),
+    ]),
+  });
   return db.collection(COLLECTIONS.memberRatings).aggregate()
     .match(match)
     .lookup({ from: COLLECTIONS.users, localField: 'userId', foreignField: '_id', as: 'account' })
     .unwind('$account')
     .match({ 'account.platformStatus': 'active', 'account.primarySchoolId': scope.schoolId })
-    .lookup({
-      from: COLLECTIONS.schoolMembers,
-      let: { uid: '$userId' },
-      pipeline: memberPipe.done(),
-      as: 'memberships',
-    })
-    .unwind('$memberships')
-    .project(projectSpec)
+    .lookup({ from: COLLECTIONS.schoolMembers, localField: 'userId', foreignField: 'userId', as: 'memberships' })
+    .project({ ...projectSpec, activeMembershipCount: $.size(activeMembership) })
+    .match({ activeMembershipCount: _.gt(0) })
     .addFields({ sortElo: $.ifNull(['$elo', 0]) });
 }
 
@@ -300,25 +310,29 @@ const RATING_OUTPUT = {
 };
 
 async function readRatingByUser(db, command, scope, options = {}) {
-  const query = { ...options, keyword: '', onlyUserId: options.userId };
-  const rows = rowsOf(await ratingBase(db, command, scope, query)
+  if (typeof options.userId !== 'string' || !options.userId) return null;
+  const $ = command.aggregate;
+  // 取本人这一行时限定 userId；算分母/名次时必须去掉 onlyUserId，否则 total 恒为 1。
+  const rowQuery = { ...options, keyword: '', onlyUserId: options.userId };
+  const rows = rowsOf(await ratingBase(db, command, scope, rowQuery)
     .match({ userId: options.userId }).limit(1).project(RATING_OUTPUT).end());
   const row = rows[0];
   if (!row) return null;
-  const before = await readRatingCountBefore(db, command, scope, { ...options, key: ratingKey(row) });
-  return { ...row, rank: num(before) + 1 };
-}
-
-async function readRatingCountBefore(db, command, scope, options = {}) {
-  const query = { ...options, keyword: '' };
-  const sig = signature(scope, 'rating', query);
-  const cursor = options.cursor ? decodeCursor(options.cursor, sig, RATING_FIELDS.length, [3, 4]) : null;
-  if (options.cursor && !cursor) return 0;
-  const key = cursor ? cursor.k : options.key;
-  if (!Array.isArray(key) || key.length !== RATING_FIELDS.length) return 0;
-  const rows = rowsOf(await ratingBase(db, command, scope, query)
-    .match(keysetQuery(command, key, RATING_FIELDS, true)).count('total').end());
-  return num(rows.length ? rows[0].total : 0);
+  // 一次两路 $group 同时拿 total 与“排在我前面的人数”，避免两次全池聚合，也避免
+  // 把 onlyUserId 带进分母（2026-11-27 复核 P0）。
+  const countQuery = { ...options, keyword: '' };
+  delete countQuery.onlyUserId;
+  const counts = rowsOf(await ratingBase(db, command, scope, countQuery).group({
+    _id: null,
+    total: $.sum(1),
+    before: $.sum($.cond({
+      if: compileKeysetExpression($, ratingKey(row), RATING_FIELDS, true),
+      then: 1,
+      else: 0,
+    })),
+  }).end());
+  const count = counts[0] || {};
+  return { ...row, rank: num(count.before) + 1, total: num(count.total) };
 }
 
 function ratingRankGroup($, rows, keyword) {
@@ -651,7 +665,6 @@ async function readPointsPage(db, command, scope, options = {}) {
 module.exports = {
   readRatingPage,
   readRatingByUser,
-  readRatingCountBefore,
   readPointsPage,
   readPointsPosition,
 };

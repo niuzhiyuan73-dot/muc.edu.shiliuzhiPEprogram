@@ -8,7 +8,7 @@ const { applyPatch, assertPatchScopeSafe, isPartialUpdateEnabled } = require('./
 
 // 集合清单与本地模拟仓储共用一份（src/server/services/school-collections.js）。
 const {
-  SCHOOL_ONLY, EVENT_SCOPED, SCOPED_COLLECTIONS, SCHOOL_COLLECTIONS,
+  SCHOOL_ONLY, EVENT_SCOPED, SCOPED_COLLECTIONS, SCHOOL_COLLECTIONS, requireAssociationScope,
 } = require('./school-collections.js');
 
 /**
@@ -22,6 +22,8 @@ function buildScoped(repo, io, inTx, options) {
   const result = { scope };
 
   const READ_PAGE_SIZE = 100;
+  /** 分页扫描的默认上限：只拦失控调用，正常重算远低于此。 */
+  const SCAN_MAX_ROWS = 50000;
   const readUpTo = async (key, where, size, afterId) => {
     const out = [];
     let cursor = typeof afterId === 'string' ? afterId : '';
@@ -100,6 +102,52 @@ function buildScoped(repo, io, inTx, options) {
         const current = await io.read(key, id);
         if (!owns(current)) throw new Error('记录不存在或不属于当前范围');
         await io.remove(key, id);
+      },
+      /**
+       * 分页扫描：逐页回调，内存只保留一页。
+       *
+       * 【为什么需要】`list()` 走的是 `readWhere`，云端有 1 万条硬上限；
+       * 赛季积分重算要读「本协会全部签到」，超过上限就整次失败，代际永远
+       * 对不齐（2026-11-28 复核）。这条原语让调用方按页累加，不再要求把
+       * 整张表一次读进内存。
+       *
+       * 【为什么放在共享内核】两端都通过 `io.top` 取页（云端 orderBy+limit，
+       * 内存端排序切片），不需要各自实现，也不会出现「云端能扫、本地不能扫」。
+       *
+       * @param {(rows:Array<Object>, offset:number)=>Promise<void>|void} visit 逐页回调
+       * @param {{pageSize?:number, maxRows?:number}} [options]
+       * @returns {Promise<number>} 实际扫描条数
+       */
+      scan: async (visit, options = {}) => {
+        if (inTx) throw new Error(`事务内不允许条件读取（${key}），请改用 getById`);
+        if (typeof visit !== 'function') throw new Error(`扫描 ${key} 需要一个逐页回调`);
+        const pageSize = Math.max(1, Math.min(Number(options.pageSize) || READ_PAGE_SIZE, READ_PAGE_SIZE));
+        const maxRows = Math.max(1, Number(options.maxRows) || SCAN_MAX_ROWS);
+        let cursor = '';
+        let total = 0;
+        for (;;) {
+          const where = { ...expected, ...(cursor ? { _id: io.cmd.gt(cursor) } : {}) };
+          const rows = await io.top(key, where, [{ field: '_id', direction: 'asc' }], pageSize);
+          if (!rows || rows.length === 0) break;
+          await visit(rows, total);
+          total += rows.length;
+          if (total > maxRows) {
+            const err = new Error(`扫描 ${key} 超过 ${maxRows} 条上限：请缩小范围，或提高调用方的扫描上限`);
+            err.code = 'SCAN_CAP_EXCEEDED';
+            throw err;
+          }
+          // 游标不前进就立即失败：某些假 DB / 桩会忽略 `_id >` 条件，那会变成
+          // 死循环而不是报错（排查时最难定位的一类）。
+          const next = rows[rows.length - 1]._id;
+          if (!next || next === cursor) {
+            const err = new Error(`扫描 ${key} 的游标没有前进（_id=${String(next)}），已中止`);
+            err.code = 'SCAN_CURSOR_STUCK';
+            throw err;
+          }
+          cursor = next;
+          if (rows.length < pageSize) break;
+        }
+        return total;
       },
     };
 
@@ -392,8 +440,18 @@ function attachSchoolRepository(repo, io, inTx) {
     };
   }
 
-  repo.exchangeSignups.listByEvent = (eventId) => io.query('exchangeSignups', { eventId });
-  repo.exchangeMatches.listByEvent = (eventId) => io.query('exchangeMatches', { eventId });
+  // 跨校邀请赛的两张从属表按赛事编号读取，但**归属字段是主办学校**：
+  // 客校报名行的 schoolId 写的是 event.schoolId（见 exchange-service 的报名写入），
+  // 所以这里不能用 ctx.schoolId 充当范围，必须由调用方传赛事自身的
+  // { schoolId: event.schoolId, association }。
+  // 2026-11-28：原先只按 eventId 查，把归属校验全留给调用方；与本轮其它 8 个
+  // EVENT_SCOPED 集合口径不一致，补上显式范围。
+  repo.exchangeSignups.listByEvent = (eventId, schoolScope) => io.query('exchangeSignups', {
+    ...requireAssociationScope(schoolScope, 'exchangeSignups.listByEvent'), eventId,
+  });
+  repo.exchangeMatches.listByEvent = (eventId, schoolScope) => io.query('exchangeMatches', {
+    ...requireAssociationScope(schoolScope, 'exchangeMatches.listByEvent'), eventId,
+  });
 
   repo.forScope = (input) => {
     const scope = schoolScope(input);

@@ -178,6 +178,7 @@ npm run test:watch        # 监听模式
 npm run test:py           # 导入工具的 Python 契约测试
 npm run sync:cloud        # 把纯逻辑镜像到 cloudfunctions/data/lib/
 npm run check:cloud-sync  # 只校验不写入（CI 用）
+npm run backfill:points -- --school=<id> [--apply]   # 赛季积分物化回填（部署后必跑）
 npm run hooks:install     # 一次性：提交前钩子指向 .githooks（扫 AppID / 环境 ID / 手机号 / 私钥）
 npm run check:secrets     # 已跟踪文件体检，发布前过一遍
 node tools/acceptance-audit.cjs   # 验收探针
@@ -223,9 +224,13 @@ python tools/md-to-docx.py docs/交接说明.md 交接说明.docx
    也能跑通，不必手工复制模板。
 2. **填环境 ID**：`miniprogram/config.js` 的 `CLOUD_ENV_ID`；`project.config.json` 填自己的小程序 AppID。
 3. **建集合**：按 [云开发控制台操作指南](docs/云开发控制台操作指南.md) 第三节建 53 个集合，权限全部设为「所有用户不可读写」。
-4. **部署云函数**：`npm run sync:cloud` → 开发者工具右键 `cloudfunctions/data` →「上传并部署：云端安装依赖」→ 创建第一个校级管理员。
+4. **部署云函数**：`npm run sync:cloud` → 开发者工具右键 `cloudfunctions/data` →「上传并部署：云端安装依赖」→ 创建第一个校级管理员 → 跑一次 `npm run backfill:points -- --school=<id>`（先 dry-run，再 `--apply`）。
 
 > **本批有存量账号迁移要求**：先按[安全与性能实施方案](docs/安全与性能优化-实施方案.md)备份迁移并补齐目录字段，按[索引清单](docs/数据库索引清单.md)第 2.4 节建新索引，再部署。
+>
+> **评级榜单的索引顺序（2026-11-28）**：榜单资格复查改成按 `school_members.userId` 点查，必须先建 `by_user` 索引并等状态「可用」，再部署 `data`。反序会让每条评级全表扫学籍表，比改前更慢。
+>
+> **赛季积分回填的索引顺序（2026-11-29）**：积分物化重算改为按 `_id` 游标分页扫描签到，必须先建 `training_registrations.by_scope_id`（`schoolId` + `association` + `_id`）并等状态「可用」，再部署 `data` 并跑 `npm run backfill:points`。缺索引时每页回表排序，几千条签到即会拖到超时。
 
 > **榜单搜索与跨校运动会荣誉**：先建立 `member_ratings.by_scope_pool_status_id` 与 `sports_meet_publications.by_rows_users_status`，等待可用后再同步镜像、部署 `data` 并更新小程序。
 >

@@ -32,7 +32,7 @@ const ARRAY_AGG_OPS = new Set([
   'eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'and', 'or', 'not', 'in',
   'ifNull', 'add', 'subtract', 'multiply', 'divide', 'concat', 'indexOfCP', 'substrCP', 'arrayElemAt',
 ]);
-const OBJECT_AGG_OPS = new Set(['cond', 'switch', 'dateFromString']);
+const OBJECT_AGG_OPS = new Set(['cond', 'switch', 'dateFromString', 'filter']);
 const RAW_MONGO_KEYS = new Set([
   '$gt', '$lt', '$gte', '$lte', '$ne', '$in', '$nin', '$exists',
   '$or', '$and', '$expr', '$sum', '$cond', '$addToSet', '$size', '$type', '$not',
@@ -300,7 +300,7 @@ test('云端仓储 forScope 与 forMeet 的七个新适配器方法均传入合�
   assert.equal(command.aggregate.size('$x').args[0], '$x');
 });
 
-test('等级榜表达式：仅关键词时投影脱敏检索串，schoolMembers 走 scoped pipeline，sortWinRate 整数化', async () => {
+test('等级榜表达式：仅关键词时投影脱敏检索串，学籍复查走 userId 索引 + $filter，sortWinRate 整数化', async () => {
   const { db, command, calls } = recordingDb();
   await readRatingPage(db, command, scope,
     { pool: 'singles', viewerId: '', keyword: '张', limit: 10 });
@@ -316,7 +316,14 @@ test('等级榜表达式：仅关键词时投影脱敏检索串，schoolMembers 
   assert.match(JSON.stringify(projectCall[1].searchReal), /"op":"literal","args":\[false\]/);
   assert.doesNotMatch(JSON.stringify(projectCall[1].searchNick), /"op":"not"/);
   const memberLookup = calls.find(call => call[0] === 'lookup' && call[1] && call[1].from === 'school_members');
-  assert.ok(memberLookup && Array.isArray(memberLookup[1].pipeline), 'schoolMembers 联表应走带学校与状态过滤的 pipeline');
+  assert.ok(memberLookup, '仍需按学籍表做权威复查');
+  assert.equal(memberLookup[1].localField, 'userId');
+  assert.equal(memberLookup[1].foreignField, 'userId');
+  assert.equal(memberLookup[1].pipeline, undefined, '不应再用 let/$expr 子管道');
+  const membershipProject = calls.find(call => call[0] === 'project' && call[1] && call[1].activeMembershipCount);
+  assert.ok(membershipProject, '用 $filter + size 只留本校在册行');
+  assert.match(JSON.stringify(membershipProject[1].activeMembershipCount), /"op":"size"/);
+  assert.match(JSON.stringify(membershipProject[1].activeMembershipCount), /"op":"filter"/);
   assertNoRawMongoOperators(calls);
 
   const noKeyword = recordingDb();
@@ -394,4 +401,21 @@ test('运动会参赛与获奖聚合排除 null 与空学院编号', async () =>
     args: [1, 2, 3, 4, 5, 6, 7, 8, '1', '2', '3', '4', '5', '6', '7', '8'],
   });
   assertNoRawMongoOperators(awardee.calls);
+});
+
+test('个人名次：分母取全池，统计管道不把 onlyUserId 带进 total', async () => {
+  const row = { userId: 'u1', elo: 1800, wins: 2, losses: 1, sortLast: '2026-01-01T00:00:00.000Z' };
+  const { db, calls } = queuedDb([[row], [{ total: 60, before: 7 }]]);
+  const result = await readRatingByUser(db, strictCommand(), scope, { pool: 'singles', userId: 'u1' });
+
+  assert.equal(result.rank, 8);
+  assert.equal(result.total, 60, 'total 必须是全池，而不是只有本人');
+  assert.ok(calls.some(call => call[0] === 'group'), '分母与 before 应一次 group 完成');
+  const userLookups = calls.map((call, index) => [call, index])
+    .filter(([call]) => call[0] === 'lookup' && call[1] && call[1].from === 'users');
+  assert.equal(userLookups.length, 2, '取本人一行 + 统计各一条管道');
+  const countBaseMatch = calls[userLookups[1][1] - 1];
+  assert.equal(countBaseMatch[0], 'match');
+  assert.equal('userId' in countBaseMatch[1], false, '统计管道的基础 match 不得再带 userId');
+  assertNoRawMongoOperators(calls);
 });

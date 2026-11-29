@@ -13,6 +13,7 @@
     "test:py": "python -m unittest tools.test_import_matches",
     "sync:cloud": "node tools/sync-cloud-lib.js",
     "check:cloud-sync": "node tools/sync-cloud-lib.js --check",
+    "backfill:points": "node tools/backfill-season-points.js",
     "gen:theme": "node tools/gen-assoc-theme.js",
     "check:theme": "node tools/gen-assoc-theme.js --check",
     "hooks:install": "git config core.hooksPath .githooks",

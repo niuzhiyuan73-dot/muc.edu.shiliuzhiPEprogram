@@ -30,6 +30,8 @@ const { fieldValues } = require('../../src/server/services/scoped-team-reads');
 const { memoryDirectoryPage, memoryDirectoryCount } = require('../../src/server/services/account-directory');
 const { memoryPersonalPage } = require('../../src/server/services/personal-sports-query');
 const { memorySchoolReadIO } = require('../../src/mock/school-memory-read-io');
+// 范围守卫与生产端共用一份：替身不能比云端宽松，否则「本地绿、云端红」。
+const { requireScope } = require('../../src/server/services/school-collections.js');
 
 function clone(doc) {
   return doc === null || typeof doc !== 'object' ? doc : { ...doc };
@@ -202,9 +204,12 @@ function createMemoryRepo(seed = {}) {
 
       matches: {
         list: () => list('matches'),
-        listByEvent: (eventId) => {
+        listByEvent: (eventId, schoolScope) => {
           if (inTx) throw new Error('事务内不允许条件读取（matches），请改用 getById');
-          return [...target.matches.values()].filter((doc) => doc.eventId === eventId).map(clone);
+          if (!schoolScope?.schoolId || !schoolScope?.association) throw Object.assign(new Error('顶层 matches.listByEvent 必须显式传 { schoolId, association }'), { code: 'SCOPE_REQUIRED' });
+          return [...target.matches.values()].filter((doc) => doc.eventId === eventId
+            && doc.schoolId === schoolScope.schoolId
+            && doc.association === schoolScope.association).map(clone);
         },
         getById: (id) => read('matches', id),
         insert: async (doc) => {
@@ -232,10 +237,13 @@ function createMemoryRepo(seed = {}) {
 
       eventSignups: {
         list: () => list('eventSignups'),
-        listByEvent: (eventId) => {
+        listByEvent: (eventId, schoolScope) => {
           if (inTx) throw new Error('事务内不允许条件读取（eventSignups），请改用 getById');
+          const scopeFields = requireScope('eventSignups', schoolScope, '顶层 eventSignups.listByEvent');
           return [...target.eventSignups.values()]
-            .filter((doc) => doc.eventId === eventId)
+            .filter((doc) => doc.eventId === eventId
+              && doc.schoolId === scopeFields.schoolId
+              && doc.association === scopeFields.association)
             .map(clone);
         },
         getById: (id) => read('eventSignups', id),
@@ -264,10 +272,13 @@ function createMemoryRepo(seed = {}) {
 
       collegeEntries: {
         list: () => list('collegeEntries'),
-        listByEvent: (eventId) => {
+        listByEvent: (eventId, schoolScope) => {
           if (inTx) throw new Error('事务内不允许条件读取（collegeEntries），请改用 getById');
+          const scopeFields = requireScope('collegeEntries', schoolScope, '顶层 collegeEntries.listByEvent');
           return [...target.collegeEntries.values()]
-            .filter((doc) => doc.eventId === eventId)
+            .filter((doc) => doc.eventId === eventId
+              && doc.schoolId === scopeFields.schoolId
+              && doc.association === scopeFields.association)
             .map(clone);
         },
         getById: (id) => read('collegeEntries', id),
@@ -283,10 +294,13 @@ function createMemoryRepo(seed = {}) {
 
       ties: {
         list: () => list('ties'),
-        listByEvent: (eventId) => {
+        listByEvent: (eventId, schoolScope) => {
           if (inTx) throw new Error('事务内不允许条件读取（ties），请改用 getById');
+          const scopeFields = requireScope('ties', schoolScope, '顶层 ties.listByEvent');
           return [...target.ties.values()]
-            .filter((doc) => doc.eventId === eventId)
+            .filter((doc) => doc.eventId === eventId
+              && doc.schoolId === scopeFields.schoolId
+              && doc.association === scopeFields.association)
             .map(clone);
         },
         getById: (id) => read('ties', id),
@@ -302,10 +316,13 @@ function createMemoryRepo(seed = {}) {
 
       lineups: {
         list: () => list('lineups'),
-        listByEvent: (eventId) => {
+        listByEvent: (eventId, schoolScope) => {
           if (inTx) throw new Error('事务内不允许条件读取（lineups），请改用 getById');
+          const scopeFields = requireScope('lineups', schoolScope, '顶层 lineups.listByEvent');
           return [...target.lineups.values()]
-            .filter((doc) => doc.eventId === eventId)
+            .filter((doc) => doc.eventId === eventId
+              && doc.schoolId === scopeFields.schoolId
+              && doc.association === scopeFields.association)
             .map(clone);
         },
         getById: (id) => read('lineups', id),
@@ -419,12 +436,13 @@ function createMemoryRepo(seed = {}) {
       query: (key, where) => list(key).filter((doc) => matchWhere(doc, where)),
       // 按一批 _id 取（云端走 `_.in` 并按 PAGE_SIZE 切片）。**必须一起套范围条件**：
       // 主键可能来自调用方，只按 _id 查等于把归属校验交给了调用方。
-      byIds: async (key, ids, scopeFields = {}) => {
+      byIds: async (key, ids, scopeFields = null) => {
+        const scopeCond = requireScope(key, scopeFields, `按编号批读 ${key}`);
         const uniq = [...new Set((Array.isArray(ids) ? ids : [])
           .filter((id) => typeof id === 'string' && id))];
         if (uniq.length === 0) return [];
         return list(key).filter((doc) => uniq.includes(doc._id)
-          && Object.entries(scopeFields).every(([field, value]) => doc[field] === value));
+          && Object.entries(scopeCond).every(([field, value]) => doc[field] === value));
       },
       // 条件 + 排序 + 限量（与云端 io.top 同语义）：榜单取「按 elo 前 N」用。
       top: (key, where, order, limit, offset = 0) => {

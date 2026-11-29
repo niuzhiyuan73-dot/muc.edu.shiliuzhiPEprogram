@@ -67,6 +67,12 @@ const eventMatches = (event, ctx) => event && event.eventScope === 'inter_school
   Object.prototype.hasOwnProperty.call(event.invitations, ctx.schoolId);
 const canSee = (event, ctx) => eventMatches(event, ctx) &&
   (manages(ctx) || event.invitations[ctx.schoolId] === 'accepted' && participates(ctx));
+/**
+ * 跨校从属表（报名 / 对阵）的归属字段是**主办学校**。
+ * 客校写入的行 schoolId 也是 event.schoolId，所以按赛事读取时必须传赛事自身的
+ * 范围，不能拿 ctx.schoolId 顶替——否则客校读到的永远是空列表。
+ */
+const eventScope = event => ({ schoolId: event.schoolId, association: event.association });
 const isPlatformAdmin = ctx => Boolean(ctx.actor && ctx.actor.platformRole === PLATFORM_ROLE.ADMIN &&
   ctx.actor.platformStatus === PLATFORM_STATUS.ACTIVE);
 // 抽签、指定裁判、名次确认：平台管理员或参赛双方的校管理员。
@@ -430,7 +436,7 @@ async function lockExchangeRoster(payload = {}, ctx) {
   const snapshot = await ctx.repo.exchangeEvents.getById(payload.eventId);
   if (!eventMatches(snapshot, ctx) || snapshot.schoolId !== ctx.schoolId || !manages(ctx)) return ok(refused('只有主办学校可以锁定名单'));
   if (snapshot.status !== 'signup') return ok(refused('名单已锁定'));
-  const signups = (await ctx.repo.exchangeSignups.listByEvent(snapshot._id)).filter(row => row.status === 'signed');
+  const signups = (await ctx.repo.exchangeSignups.listByEvent(snapshot._id, eventScope(snapshot))).filter(row => row.status === 'signed');
   const reviewed = await reviewEntrants(ctx.repo, signups);
   return ok(await ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
@@ -487,7 +493,7 @@ async function drawExchangeEvent(payload = {}, ctx) {
   if (snapshot.status === 'canceled') return ok(refused('赛事已取消'));
   if (snapshot.status === 'signup') return ok(refused('请先锁定报名名单'));
   if (snapshot.status === 'finished') return ok(refused('赛事已结束，不能再抽签'));
-  const existing = await ctx.repo.exchangeMatches.listByEvent(snapshot._id);
+  const existing = await ctx.repo.exchangeMatches.listByEvent(snapshot._id, eventScope(snapshot));
   if (existing.some(match => match.status === 'active')) return ok(refused('已有比赛确认生效，不能再抽签'));
   const { rows, map } = entrantsOf(snapshot);
   if (rows.length < 2) return ok(refused('至少需要两名参赛者才能抽签'));
@@ -586,7 +592,7 @@ async function submitExchangeScore(payload = {}, ctx) {
       scoreA > 99 || scoreB > 99) return ok(refused('请填写有效的比分'));
   if (scoreA === scoreB) return ok(refused('淘汰赛不能打平'));
   const { map } = entrantsOf(snapshot);
-  const existing = await ctx.repo.exchangeMatches.listByEvent(snapshot._id);
+  const existing = await ctx.repo.exchangeMatches.listByEvent(snapshot._id, eventScope(snapshot));
   const preview = { ...match, scoreA, scoreB, winner: scoreA > scoreB ? match.playerA : match.playerB, status: 'active' };
   const ledger = existing.map(row => row._id === match._id ? preview : row);
   const built = planExchangeMatches({ event: snapshot, draw: snapshot.draw, entrantsById: map, matches: ledger });
@@ -642,7 +648,7 @@ async function confirmExchangeRanking(payload = {}, ctx) {
   if (!snapshot.draw) return ok(refused('请先抽签'));
   if (snapshot.status === 'finished') return ok(refused('名次已确认'));
   const { rows } = entrantsOf(snapshot);
-  const existing = await ctx.repo.exchangeMatches.listByEvent(snapshot._id);
+  const existing = await ctx.repo.exchangeMatches.listByEvent(snapshot._id, eventScope(snapshot));
   const placed = placementsFromExchange({ event: snapshot, draw: snapshot.draw, matches: existing });
   if (!placed.ok) return ok(refused(placed.message));
   const byUser = new Map(rows.map(row => [row.userId, row]));
@@ -712,10 +718,10 @@ async function getExchangeEvent(payload = {}, ctx) {
   const rows = locked
     ? (Array.isArray(event.roster) ? event.roster : [])
       .map(row => ({ ...row, checkInTime: checkIns[row.userId] || null }))
-    : (await ctx.repo.exchangeSignups.listByEvent(event._id)).filter(row => row.status === 'signed');
+    : (await ctx.repo.exchangeSignups.listByEvent(event._id, eventScope(event))).filter(row => row.status === 'signed');
   const byUser = new Map(rows.map(row => [row.userId, row]));
   const canManage = managesExchange(event, ctx);
-  const existingMatches = await ctx.repo.exchangeMatches.listByEvent(event._id);
+  const existingMatches = await ctx.repo.exchangeMatches.listByEvent(event._id, eventScope(event));
   // 全量投影：把「此刻应当存在的比赛」摆出来（含还未确定的对阵槽位之外的已定对阵）。
   // 展示用；名次确认用的是台账里已经确认的那份（见下 placement）。
   const matches = event.draw

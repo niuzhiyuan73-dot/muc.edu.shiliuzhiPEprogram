@@ -7,6 +7,11 @@ const handlers = require('../src/server/services/exchange-service');
 const { schoolMemberKey } = require('../src/shared/utils/school');
 const { EVENT_FORMAT_LABEL } = require('../src/shared/utils/constants');
 const NOW = new Date('2026-10-13T10:00:00Z');
+/** 跨校报名/对阵的归属字段是主办学校：读取时必须带赛事自身的范围。 */
+async function eventRows(repo, collection, eventId) {
+  const event = await repo.exchangeEvents.getById(eventId);
+  return repo[collection].listByEvent(eventId, { schoolId: event.schoolId, association: event.association });
+}
 const form = { title: '民大北航交流赛', location: '模拟球场', startTime: '2026-11-01T10:00:00Z',
   participantSchoolIds: ['muc', 'buaa'], quota: 4, schoolQuotas: { muc: 2, buaa: 2 }, requestId: 'test1' };
 function fixture() { return createSchoolMemoryRepo(createSchoolDemoSeed()); }
@@ -34,7 +39,7 @@ async function readyFour(repo, fields = {}) {
   return id;
 }
 async function schoolOf(repo, eventId, userId) {
-  const rows = await repo.exchangeSignups.listByEvent(eventId);
+  const rows = await eventRows(repo, 'exchangeSignups', eventId);
   return (rows.find(row => row.userId === userId) || {}).representedSchoolId;
 }
 
@@ -100,7 +105,7 @@ test('school quota is serialized across simultaneous registrations and cancel re
   await accept(repo, id);
   const results = await Promise.all([signup(repo, id), signup(repo, id, 'demo_muc_admin')]);
   assert.equal(results.filter(row => row.ok).length, 1);
-  const rows = await repo.exchangeSignups.listByEvent(id);
+  const rows = await eventRows(repo, 'exchangeSignups', id);
   const winner = rows[0].userId;
   assert.equal((await signup(repo, id, winner)).ok, true);
   assert.equal((await repo.exchangeEvents.getById(id)).signupCount, 1);
@@ -186,7 +191,7 @@ test('audit failure rolls back event creation, invitations and enrollment', asyn
   repo.transaction = fn => original(async tx => { tx.audit.append = async () => { throw new Error('injected'); }; return fn(tx); });
   await assert.rejects(signup(repo, id), /injected/);
   assert.equal((await repo.exchangeEvents.getById(id)).signupCount, 0);
-  assert.equal((await repo.exchangeSignups.listByEvent(id)).length, 0);
+  assert.equal((await eventRows(repo, 'exchangeSignups', id)).length, 0);
 });
 
 test('invalid dates, quotas and inactive schools are rejected without writes', async () => {
@@ -205,7 +210,7 @@ test('registration closes at start time and ignores client supplied user or repr
   const id = await create(repo);
   const result = await call(repo, 'signUpExchangeEvent', { eventId: id, userId: 'demo_buaa_member', representedSchoolId: 'buaa' }, 'demo_muc_member');
   assert.equal(result.ok, true);
-  const row = (await repo.exchangeSignups.listByEvent(id))[0];
+  const row = (await eventRows(repo, 'exchangeSignups', id))[0];
   assert.equal(row.userId, 'demo_muc_member');
   assert.equal(row.representedSchoolId, 'muc');
   assert.equal((await call(repo, 'signUpExchangeEvent', { eventId: id }, 'demo_muc_admin', 'muc', new Date(form.startTime))).ok, false);
@@ -225,7 +230,7 @@ test('draw is limited to managers of both schools and only after the roster lock
   const record = await repo.exchangeEvents.getById(id);
   assert.equal(record.status, 'drawn');
   assert.equal(record.draw.size, 2);
-  assert.equal((await repo.exchangeMatches.listByEvent(id)).length, 1);
+  assert.equal((await eventRows(repo, 'exchangeMatches', id)).length, 1);
   const detail = await call(repo, 'getExchangeEvent', { eventId: id });
   assert.equal(detail.matches.length, 1);
   assert.equal(detail.matches[0].canScore, true, '主办方管理员可确认任意一场比分');
@@ -236,7 +241,7 @@ test('score confirmation by a player advances the bracket and rejects invalid re
   const repo = fixture();
   const id = await readyFour(repo);
   await call(repo, 'drawExchangeEvent', { eventId: id, seedValue: 3 });
-  let rows = await repo.exchangeMatches.listByEvent(id);
+  let rows = await eventRows(repo, 'exchangeMatches', id);
   assert.equal(rows.filter(row => row.round === 1).length, 2);
   assert.equal(rows.filter(row => row.round === 2).length, 0);
   const first = rows.filter(row => row.round === 1).sort((a, b) => a.slot - b.slot)[0];
@@ -248,12 +253,12 @@ test('score confirmation by a player advances the bracket and rejects invalid re
   const scored = await call(repo, 'submitExchangeScore', { eventId: id, matchId: first._id, scoreA: 11, scoreB: 4 },
     first.playerA, await schoolOf(repo, id, first.playerA));
   assert.equal(scored.ok, true, scored.message);
-  rows = await repo.exchangeMatches.listByEvent(id);
+  rows = await eventRows(repo, 'exchangeMatches', id);
   assert.equal(rows.find(row => row._id === first._id).winner, first.playerA);
   const second = rows.filter(row => row.round === 1 && row._id !== first._id)[0];
   await call(repo, 'submitExchangeScore', { eventId: id, matchId: second._id, scoreA: 9, scoreB: 11 },
     second.playerB, await schoolOf(repo, id, second.playerB));
-  rows = await repo.exchangeMatches.listByEvent(id);
+  rows = await eventRows(repo, 'exchangeMatches', id);
   const final = rows.find(row => row.round === 2);
   assert.ok(final, '两场半决赛结束后应生成决赛');
   assert.equal(final.status, 'pending');
@@ -270,7 +275,7 @@ test('an assigned referee blocks players and can confirm the score, and only man
   const repo = fixture();
   const id = await readyFour(repo);
   await call(repo, 'drawExchangeEvent', { eventId: id, seedValue: 5 });
-  const rows = await repo.exchangeMatches.listByEvent(id);
+  const rows = await eventRows(repo, 'exchangeMatches', id);
   const match = rows.filter(row => row.round === 1).sort((a, b) => a.slot - b.slot)[0];
   assert.equal((await call(repo, 'assignExchangeReferee', { eventId: id, matchId: match._id, refereeId: 'demo_muc_member' },
     'demo_muc_member')).ok, false, '普通会员不能指定裁判');
@@ -292,12 +297,12 @@ test('ranking is derived from confirmed results and confirmed only by managers',
   const repo = fixture();
   const id = await readyFour(repo);
   await call(repo, 'drawExchangeEvent', { eventId: id, seedValue: 9 });
-  let rows = await repo.exchangeMatches.listByEvent(id);
+  let rows = await eventRows(repo, 'exchangeMatches', id);
   assert.equal((await call(repo, 'confirmExchangeRanking', { eventId: id })).ok, false, '还有比赛未确认不能定名次');
   for (const row of rows.filter(entry => entry.round === 1)) {
     await call(repo, 'submitExchangeScore', { eventId: id, matchId: row._id, scoreA: 11, scoreB: 6 });
   }
-  rows = await repo.exchangeMatches.listByEvent(id);
+  rows = await eventRows(repo, 'exchangeMatches', id);
   const final = rows.find(row => row.round === 2);
   await call(repo, 'submitExchangeScore', { eventId: id, matchId: final._id, scoreA: 11, scoreB: 8 });
   assert.equal((await call(repo, 'confirmExchangeRanking', { eventId: id }, 'demo_muc_member')).ok, false, '普通会员不能确认名次');
@@ -444,7 +449,7 @@ test('比分撤销已取消：已确认的交流赛比分不可退回待确认',
   const repo = fixture();
   const id = await readyFour(repo);
   await call(repo, 'drawExchangeEvent', { eventId: id, seedValue: 9 });
-  const rows = await repo.exchangeMatches.listByEvent(id);
+  const rows = await eventRows(repo, 'exchangeMatches', id);
   const semis = rows.filter(row => row.round === 1).sort((a, b) => (a._id < b._id ? -1 : 1));
   await call(repo, 'submitExchangeScore', { eventId: id, matchId: semis[0]._id, scoreA: 11, scoreB: 6 });
 
@@ -547,11 +552,11 @@ test('双败淘汰：胜者组 / 败者组 / 总决赛走完，名次排到第 4
   const id = await readyFour(repo, { format: 'double_elim' });
   const drawn = await call(repo, 'drawExchangeEvent', { eventId: id, seedValue: 11 });
   assert.equal(drawn.ok, true, drawn.message);
-  const stages = new Set((await repo.exchangeMatches.listByEvent(id)).map(row => row.stage));
+  const stages = new Set((await eventRows(repo, 'exchangeMatches', id)).map(row => row.stage));
   assert.deepEqual([...stages], ['wb'], '首轮长在胜者组上');
 
   const detail = await playAll(repo, id);
-  const all = await repo.exchangeMatches.listByEvent(id);
+  const all = await eventRows(repo, 'exchangeMatches', id);
   assert.equal(all.filter(row => row.stage === 'wb').length, 3);
   assert.equal(all.filter(row => row.stage === 'lb').length, 2);
   assert.equal(all.filter(row => row.stage === 'gf').length, 1);
@@ -569,7 +574,7 @@ test('循环赛：人人与所有人交手，打完才按积分表出名次', as
   const drawn = await call(repo, 'drawExchangeEvent', { eventId: id, seedValue: 13 });
   assert.equal(drawn.ok, true, drawn.message);
   // 一轮打完才放下一轮，所以刚开始只有一部分场次
-  assert.equal((await repo.exchangeMatches.listByEvent(id)).length, 2);
+  assert.equal((await eventRows(repo, 'exchangeMatches', id)).length, 2);
   assert.equal((await call(repo, 'confirmExchangeRanking', { eventId: id })).ok, false, '没打完不能定名次');
 
   const detail = await playAll(repo, id);
@@ -584,7 +589,7 @@ test('小组赛+淘汰：小组打完后自动接上淘汰签表，名次含小�
   const repo = fixture();
   const id = await readyFour(repo, { format: 'group_knockout', groupCount: 2, advancePerGroup: 2 });
   assert.equal((await call(repo, 'drawExchangeEvent', { eventId: id, seedValue: 17 })).ok, true);
-  assert.equal((await repo.exchangeMatches.listByEvent(id)).every(row => row.stage === 'group' && row.group !== undefined), true);
+  assert.equal((await eventRows(repo, 'exchangeMatches', id)).every(row => row.stage === 'group' && row.group !== undefined), true);
 
   const detail = await playAll(repo, id);
   const stages = new Set(detail.matches.map(row => row.stage));
@@ -754,7 +759,7 @@ test('跨校详情与指定裁判只按参赛校读名册（2026-10-26 第五轮
   const repo = fixture();
   const id = await readyFour(repo);
   await call(repo, 'drawExchangeEvent', { eventId: id, seedValue: 5 });
-  const rows = await repo.exchangeMatches.listByEvent(id);
+  const rows = await eventRows(repo, 'exchangeMatches', id);
   const match = rows.filter(row => row.round === 1).sort((a, b) => a.slot - b.slot)[0];
 
   // 记下每个被打开的范围：改造前的实现走的是基础仓储 list()（条件为空 = 全平台），

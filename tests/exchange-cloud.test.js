@@ -19,6 +19,11 @@ const { handleSchoolRequest } = require('../cloudfunctions/data/src/core/school-
 const handlers = require('../cloudfunctions/data/src/core/school-exchange-handlers');
 
 const NOW = new Date('2026-10-16T12:00:00Z');
+/** 跨校报名/对阵的归属字段是主办学校：读取时必须带赛事自身的范围。 */
+async function eventRows(repo, collection, eventId) {
+  const event = await repo.exchangeEvents.getById(eventId);
+  return repo[collection].listByEvent(eventId, { schoolId: event.schoolId, association: event.association });
+}
 const form = { title: '云端交流赛', location: '云端球场', startTime: '2026-12-01T10:00:00Z',
   participantSchoolIds: ['muc', 'buaa'], quota: 4, schoolQuotas: { muc: 2, buaa: 2 }, requestId: 'cloud1' };
 
@@ -52,7 +57,7 @@ for (const referee of [false, true]) {
       const repo = fixture();
       const eventId = await readyFour(repo);
       assert.equal((await call(repo, 'drawExchangeEvent', { eventId, seedValue: 11 })).ok, true);
-      const match = (await repo.exchangeMatches.listByEvent(eventId))
+      const match = (await eventRows(repo, 'exchangeMatches', eventId))
         .find(row => [row.playerA, row.playerB].includes('demo_muc_member'));
       assert.ok(match);
       if (referee) assert.equal((await call(repo, 'assignExchangeReferee', {
@@ -105,13 +110,13 @@ test('云端入口：报名 → 锁定 → 代签 → 抽签 → 录分 → 名�
 
   const drawn = await call(repo, 'drawExchangeEvent', { eventId: id, seedValue: 11 });
   assert.equal(drawn.ok, true, drawn.message);
-  let matches = (await repo.exchangeMatches.listByEvent(id)).filter(row => row.round === 1);
+  let matches = (await eventRows(repo, 'exchangeMatches', id)).filter(row => row.round === 1);
   assert.equal(matches.length, 2);
   for (const row of matches) {
     const scored = await call(repo, 'submitExchangeScore', { eventId: id, matchId: row._id, scoreA: 11, scoreB: 5 });
     assert.equal(scored.ok, true, scored.message);
   }
-  const final = (await repo.exchangeMatches.listByEvent(id)).find(row => row.round === 2);
+  const final = (await eventRows(repo, 'exchangeMatches', id)).find(row => row.round === 2);
   assert.ok(final, '两场半决赛确认后应在云入口生成决赛');
   await call(repo, 'submitExchangeScore', { eventId: id, matchId: final._id, scoreA: 11, scoreB: 7 });
 

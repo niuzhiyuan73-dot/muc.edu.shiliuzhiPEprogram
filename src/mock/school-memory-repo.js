@@ -4,7 +4,7 @@
  */
 const { compareCode } = require('../shared/utils/text-order.js');
 const { SCHOOL_COLLECTIONS, attachSchoolRepository } = require('../server/services/school-repository.js');
-const { EVENT_SCOPED, ALL_COLLECTIONS } = require('../server/services/school-collections.js');
+const { EVENT_SCOPED, ALL_COLLECTIONS, requireScope } = require('../server/services/school-collections.js');
 const { applyPatch } = require('../server/services/patch-utils.js');
 const { runTransactionWithRetry } = require('../server/services/tx-retry.js');
 const { memoryMatchPage } = require('../server/services/match-list-query.js');
@@ -215,13 +215,12 @@ function createSchoolMemoryRepo(seed = {}, options = {}) {
           : list(key);
         return rows.filter((doc) => matchWhere(doc, where));
       },
-      byIds: async (key, ids, scopeFields = {}) => {
+      byIds: async (key, ids, scopeFields = null) => {
         if (inTx) throw new Error(`事务内不允许条件读取（${key}），请改用 getById`);
+        const scopeCond = requireScope(key, scopeFields, `按编号批读 ${key}`); // 与云端同一守卫
         const uniq = [...new Set((Array.isArray(ids) ? ids : []).filter((id) => typeof id === 'string' && id))];
-        return uniq
-          .map((id) => getState()[key].get(id))
-          .filter((doc) => doc && Object.entries(scopeFields).every(([field, value]) => doc[field] === value))
-          .map(clone);
+        return uniq.map((id) => getState()[key].get(id)).filter((doc) => doc
+          && Object.entries(scopeCond).every(([field, value]) => doc[field] === value)).map(clone);
       },
       top: async (key, where, order, limit, offset = 0) => {
         const rows = list(key).filter((doc) => matchWhere(doc, where));
@@ -258,9 +257,10 @@ function createSchoolMemoryRepo(seed = {}, options = {}) {
       return (await built.memberships.list()).filter((doc) => doc.userId === userId);
     };
     for (const key of EVENT_SCOPED) {
-      built[key].listByEvent = async (eventId) => {
+      built[key].listByEvent = async (eventId, schoolScope) => {
         if (inTx) throw new Error(`事务内不允许条件读取（${key}），请改用 getById`);
-        return (await built[key].list()).filter((doc) => doc.eventId === eventId);
+        const scopeFields = requireScope(key, schoolScope, `顶层 ${key}.listByEvent`);
+        return (await built[key].list()).filter((doc) => doc.eventId === eventId && doc.schoolId === scopeFields.schoolId && doc.association === scopeFields.association);
       };
     }
     // 兼容 forScope 概览直挂方法（由 attachOverviewReads / pageOfCollection 在受范围面提供）

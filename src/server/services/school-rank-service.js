@@ -774,6 +774,16 @@ async function getSchoolMemberStats(payload = {}, ctx) {
     });
   }
 
+  // 空参全量分支：小范围保留兼容（老客户端仍可能不带参数），大范围直接拒绝。
+  // 原先任何在册会员都能一次拉整校（会员 + 评级 + 未物化时的赛事/训练/签到），
+  // 成本表只记 30 点；大库上这是比榜单贵得多的读放大。阈值与按编号批读上限对齐。
+  const activeMembers = await ctx.repo.forScope(ctx).schoolMembers.countByStatus('active');
+  if (activeMembers > STATS_FULL_MAX) {
+    return ok({
+      ok: false, members: [],
+      message: `全量成绩仅支持 ${STATS_FULL_MAX} 人以内，请使用榜单前 N 或关键词搜索`,
+    });
+  }
   // 成绩同榜单：评级已落库，不需要读比赛流水。
   const { members } = await loadScopeView(ctx, { needMatches: false });
   return ok({ ok: true, members: members.map(member => memberStatsRow(member, keepRealNameFor(member))), message: '' });
@@ -781,6 +791,8 @@ async function getSchoolMemberStats(payload = {}, ctx) {
 
 /** 按编号取成绩时一次最多查多少人：与名录的批读上限对齐。 */
 const STATS_USER_IDS_MAX = 200;
+/** 空参全量成绩的上限：超过就走榜单/搜索，不再整校读取。 */
+const STATS_FULL_MAX = 200;
 
 /**
  * 给「已经挑出来的这几个人」补真实评级（就地改 `member.ratings`）。
@@ -1032,15 +1044,18 @@ async function getSchoolMemberProfile(payload = {}, ctx) {
     let rank = null;
     let total = 0;
     let beatPercent = 0;
-    total = await scopeRepo.memberRatings.countRanked({
-      pool, gender, memberStatus: SCHOOL_MEMBER_STATUS.ACTIVE,
+    // 名次必须与榜单同一套五段键（elo → 胜率 → 胜场 → 最近比赛 → 编号）。
+    // 原先用 countRanked（只按 elo、`gt` 让同分并列），同分时个人页与榜单会给出
+    // 不同名次；这里直接复用榜单的有效评级查询，rank / total 都从同一处来。
+    const effective = await scopeRepo.memberRatings.getEffectiveRating({
+      pool, gender, userId, viewerId: userId, canSeeAllRealNames: true,
+      privacyMaskEnabled: isPrivacyMaskEnabled(),
     });
-    const above = await scopeRepo.memberRatings.countRanked({
-      pool, gender, memberStatus: SCHOOL_MEMBER_STATUS.ACTIVE, minElo: bucket.elo,
-    });
-    rank = total > 0 ? above + 1 : null;
+    if (effective) {
+      rank = effective.rank;
+      total = Number(effective.total) || 0;
+    }
     // 分母用 total（第 1 名显示「超过 99%」与 percentileFromBoard 同口径）。
-    // 最低分时 above 会计入自己，rank = total + 1；钳到 total，避免出现负的胜率。
     beatPercent = total > 0
       ? Number(((Math.max(0, total - Math.min(rank, total)) / total) * 100).toFixed(1))
       : 0;

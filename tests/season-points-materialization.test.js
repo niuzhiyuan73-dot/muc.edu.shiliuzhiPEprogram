@@ -470,3 +470,25 @@ test('积分面板不整表读评级：只在选中的人上补', async () => {
   assert.equal(mine.ratings.singles.elo, 1666, '前 N 的评级仍是真实值');
   assert.equal(mine.ratings.singles.matchCount, 7);
 });
+
+test('物化回填 dry-run 只算不写，代际与会员行都不变', async () => {
+  const repo = fixture();
+  await repo.events.set('e_dry', {
+    _id: 'e_dry', schoolId: 'muc', association: 'pkb', title: 'dry', status: EVENT_STATUS.FINISHED,
+    matchType: MATCH_TYPE.SINGLES, pool: 1, level: 1,
+    startTime: at(-2 * HOUR), finishedAt: at(-HOUR),
+    results: [{ userId: 'demo_muc_member', placement: 1 }],
+  });
+  const seasonBefore = await repo.seasons.getById(scopeKey(SCOPE));
+  const rowBefore = await repo.schoolMembers.getById(schoolMemberKey('demo_muc_member', 'muc'));
+
+  const result = await seasonPoints.refreshAssociationPoints(await ctxOf(repo), { dryRun: true });
+  assert.equal(result.ok, true);
+  assert.ok(result.planned > 0, '应算出待写行');
+  assert.equal(result.written, 0, 'dry-run 不写');
+
+  const seasonAfter = await repo.seasons.getById(scopeKey(SCOPE));
+  const rowAfter = await repo.schoolMembers.getById(schoolMemberKey('demo_muc_member', 'muc'));
+  assert.deepEqual(seasonAfter, seasonBefore, 'dry-run 不改赛季代际');
+  assert.deepEqual(rowAfter, rowBefore, 'dry-run 不改会员行');
+});

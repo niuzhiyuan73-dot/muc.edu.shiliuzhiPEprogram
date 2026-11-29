@@ -178,7 +178,9 @@ test('授权扫描本身有效：没有判据的读取会被点名', () => {
     'async function ok(payload, ctx) {',
     '  const event = await ctx.repo.exchangeEvents.getById(payload.eventId);',
     '  if (!canSee(event, ctx)) return ok(refused("没有权限"));',
-    '  return ctx.repo.exchangeMatches.listByEvent(event._id);',
+    '  // 顶层原语必须显式传赛事自身的范围（行归属主办校，不能用 ctx.schoolId）。',
+    '  const scope = { schoolId: event.schoolId, association: event.association };',
+    '  return ctx.repo.exchangeMatches.listByEvent(event._id, scope);',
     '}',
   ].join('\n');
   assert.equal(unauthorizedExchangeReads(guarded, 'sample.js').length, 0);

@@ -136,6 +136,8 @@ function decodeCursor(cursor, signature, keyLength, stringIndexes = []) {
 
 function validRatingRows(ratings, users, members, scope, options) {
   const userById = new Map((users || []).map((user) => [user._id, user]));
+  // 与云端 rank-page.js 同口径：评级行的 memberStatus 先筛一遍，再用学籍行做
+  // 权威复查（历史脏行的副本可能停在 active）；账号只用于展示字段。
   const activeIds = new Set((members || []).filter((member) => member.schoolId === scope.schoolId
     && member.status === SCHOOL_MEMBER_STATUS.ACTIVE).map((member) => member.userId));
   return (ratings || []).filter((rating) => {
@@ -201,18 +203,7 @@ function memoryRatingByUser({ ratings, users, members, scope, options = {} }) {
   const rows = validRatingRows(ratings, users, members, scope, query)
     .sort((a, b) => compareKeys(a.sortKey, b.sortKey, RATING_KEY_DIRECTIONS));
   const index = rows.findIndex((row) => row.userId === options.userId);
-  return index < 0 ? null : { ...rows[index], rank: index + 1 };
-}
-
-function memoryRatingCountBefore({ ratings, users, members, scope, options = {} }) {
-  const query = { ...options, scope, keyword: '' };
-  const signature = querySignature(scope, 'rating', query);
-  const cursor = options.cursor ? decodeCursor(options.cursor, signature, RATING_KEY_DIRECTIONS.length, [3, 4]) : null;
-  if (options.cursor && !cursor) return 0;
-  const key = cursor ? cursor.k : options.key;
-  if (!Array.isArray(key) || key.length !== RATING_KEY_DIRECTIONS.length) return 0;
-  return validRatingRows(ratings, users, members, scope, query)
-    .filter((row) => compareKeys(row.sortKey, key, RATING_KEY_DIRECTIONS) < 0).length;
+  return index < 0 ? null : { ...rows[index], rank: index + 1, total: rows.length };
 }
 
 async function validPointsRows({ members, users, events, trainings, registrations, scope, options }) {
@@ -222,7 +213,9 @@ async function validPointsRows({ members, users, events, trainings, registration
   const userById = new Map(userRows.map((user) => [user._id, user]));
   const activeMembers = memberRows.filter((member) => member.schoolId === scope.schoolId
     && member.status === SCHOOL_MEMBER_STATUS.ACTIVE);
-  const settled = settledPointsOf(options.season, memberRows, options.association);
+  // 新鲜度判据与云端一致：只看本校 active 会员行。原先传全量 memberRows，
+  // 别校或已离校的脏行会把整个协会打回实时聚合（本地慢、云端快）。
+  const settled = settledPointsOf(options.season, activeMembers, options.association);
   const eventRows = settled ? [] : ((await resolve(events)) || []);
   const trainingRows = settled ? [] : ((await resolve(trainings)) || []);
   const registrationRows = settled ? [] : ((await resolve(registrations)) || []);
@@ -273,7 +266,6 @@ module.exports = {
   compareKeys,
   memoryRatingPage,
   memoryRatingByUser,
-  memoryRatingCountBefore,
   memoryPointsPage,
   memoryPointsPosition,
 };
