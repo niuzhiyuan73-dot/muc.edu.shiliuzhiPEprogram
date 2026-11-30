@@ -46,6 +46,7 @@ const {
 } = require('../../shared/utils/school.js');
 const { allAssociations } = require('../../shared/utils/associations.js');
 const { isDoublesDiscipline } = require('../../shared/services/college-tie.js');
+const { materializeSortKeys } = require('../../shared/utils/rating-sort.js');
 
 /* ------------------------------------------------------------------ 纯函数 */
 
@@ -145,6 +146,9 @@ function buildRatingDoc({
     lastLedgerId: null,
     version: 0,
     algorithmVersion: ALGORITHM_VERSION,
+    // 五段排序键的物化初值：建档即写，之后每次结算/调整都同步刷新。
+    // 查询端据此用 where(keyset)+count 下推名次，不再全池 lookup 聚合。
+    ...materializeSortKeys({ elo: start, wins: 0, losses: 0, lastMatchTime: null, userId }),
     createdAt: at,
     updatedAt: at,
   };
@@ -392,6 +396,12 @@ function computeSettlement({
         ...(profile && profile.gender !== undefined
           ? { gender: String(profile.gender || '') }
           : {}),
+        // 分数/胜场/最近比赛变了，五段排序键必须同一次刷新（物化字段的唯一维护点）。
+        ...materializeSortKeys({
+          elo: p.eloAfter, wins: before.wins + (isWin ? 1 : 0),
+          losses: before.losses + (isWin || isDraw ? 0 : 1),
+          lastMatchTime, userId: p.userId,
+        }),
       },
     };
   });
@@ -607,6 +617,7 @@ async function syncRatingProfileInTransaction(tx, {
   for (const { id, doc, nextGender } of pending) {
     await tx.memberRatings.set(id, {
       ...doc, gender: nextGender, memberStatus, profileSyncedAt: syncedAt,
+      ...materializeSortKeys(doc),
     });
     changed.push(id);
   }
@@ -721,7 +732,11 @@ async function adjustMemberRating(payload = {}, ctx) {
       updatedAt: at,
     });
 
-    const nextRating = { ...doc, elo: target, version: Number(doc.version || 0) + 1, adjustedAt: at };
+    const nextRating = {
+      ...doc, elo: target, version: Number(doc.version || 0) + 1, adjustedAt: at,
+      // 调分改了 elo，物化排序键必须同步（sortWinRate/sortWins/sortLast 不变）。
+      ...materializeSortKeys({ ...doc, elo: target }),
+    };
     const record = {
       _id: adjustKey,
       schoolId: ctx.schoolId,

@@ -196,10 +196,9 @@ function isMissingDoc(err) {
   if (isMissingCollection(err)) return false;
   const msg = String(err.errMsg || err.message || '');
   if (!msg) return false;
-  // 只认带 document 的文案：`document.get:fail document not exists` /
-  // `cannot find document` / `document does not exist`。集合缺失已在上一步排除。
-  return /document[^.]{0,40}(not\s*exist|not\s*found|does not exist)/i.test(msg)
-    || /cannot find document/i.test(msg);
+  // 只认带 document / doc 的缺失文案；集合缺失已在上一步排除。
+  return /(document|doc)[^.]{0,40}(not\s*exist|not\s*found|does not exist)/i.test(msg)
+    || /cannot find (document|doc)/i.test(msg);
 }
 
 /**
@@ -405,7 +404,7 @@ function isPlainObject(value) {
 
 function stripForStorage(value) {
   if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) return value.map(stripForStorage);
+  if (Array.isArray(value)) return value.map(item => (item === undefined ? null : stripForStorage(item)));
   if (isPlainObject(value)) {
     const out = {};
     for (const [key, item] of Object.entries(value)) {

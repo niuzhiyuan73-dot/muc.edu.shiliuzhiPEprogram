@@ -19,8 +19,11 @@ console.log('\n✔ 部署前检查全部通过。');
 console.log([
   '',
   '仍需手动完成的步骤（脚本无法代劳）：',
-  '  1. 控制台建 school_members.userId（by_user），等状态「可用」；',
+  '  1. 控制台建 school_members.userId（by_user）与 school_members.by_school_id（schoolId + _id），等状态「可用」；',
   '  2. 控制台建 training_registrations.by_scope_id（schoolId + association + _id），等状态「可用」；',
-  '  3. 两条索引都可用后再部署 cloudfunctions/data（榜单按 userId 点查、积分重算按 _id 分页，缺索引都比改前更慢）；',
-  '  4. 部署后跑 npm run backfill:points -- --school=<id>（先 dry-run，再 --apply）。',
+  '  3. 控制台建 member_ratings.by_scope_sort_keys 与 by_scope_gender_sort_keys（五段物化排序键复合索引），等状态「可用」；',
+  '  4. 索引均可用后再部署 cloudfunctions/data（缺索引比改前更慢）；',
+  '  5. 部署后跑 npm run backfill:points -- --school=<id>（先 dry-run，再 --apply）；',
+  '  6. 评级排序键无需回填（上线库无历史评级文档，四个写入口都随写物化）；',
+  '     管理员带 { diagnose: true } 调一次 getSchoolRanking，确认 missingMemberStatus 与 missingSortKeys 均为 0。',
 ].join('\n'));

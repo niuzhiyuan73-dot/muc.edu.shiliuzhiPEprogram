@@ -1,4 +1,7 @@
-const { normalizeText, normalizeKeyword, matchesKeyword, searchMemberPage } = require('./association-member.js');
+const {
+  normalizeText, normalizeKeyword, matchesKeyword, searchMemberPage, encodeCursor, decodeCursor,
+} = require('./association-member.js');
+const { maskRealName, maskPublicNickName } = require('../../shared/utils/privacy-mask.js');
 
 /** ASCII UTF-16 keys preserve the existing JavaScript ordering even for emoji. */
 function directorySortText(value) {
@@ -34,15 +37,92 @@ function directoryRows(members, users, scope, query) {
   return rows;
 }
 
-function memoryDirectoryPage(members, users, scope, query) {
-  return searchMemberPage(directoryRows(members, users, scope, query), query);
+function compareCodePoint(a, b) {
+  const left = String(a || '');
+  const right = String(b || '');
+  if (left === right) return 0;
+  let i = 0;
+  let j = 0;
+  while (i < left.length && j < right.length) {
+    const ca = left.codePointAt(i);
+    const cb = right.codePointAt(j);
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  return i < left.length ? 1 : -1;
+}
+
+function isFullDirectoryAccess(query) {
+  return Boolean(query && (query.privacyMaskEnabled === false || query.canSeeAllRealNames === true));
+}
+
+function maskedDirectoryEntry(row, query, keyword) {
+  const isSelf = Boolean(query && query.viewerId && row.userId === query.viewerId);
+  const nickName = isSelf
+    ? (row.nickName || '')
+    : maskPublicNickName(row.nickName || '', row.realName || '', { canSeeFull: false, enabled: true });
+  const realName = isSelf
+    ? (row.realName || '')
+    : maskRealName(row.realName || '', { enabled: true });
+  const normNick = normalizeText(row.nickName || '');
+  const normReal = normalizeText(row.realName || '');
+  const searchNick = isSelf
+    ? normNick
+    : maskPublicNickName(normNick, normReal, { canSeeFull: false, enabled: true });
+  const searchReal = isSelf
+    ? normReal
+    : maskRealName(normReal, { enabled: true });
+  const prefixRank = !keyword
+    ? 0
+    : ((searchNick.startsWith(keyword) || searchReal.startsWith(keyword)) ? 0 : 1);
+  return {
+    member: { ...row, nickName, realName },
+    searchNick,
+    searchReal,
+    key: [prefixRank, nickName, row.userId],
+  };
+}
+
+function compareMaskedKey(left, right) {
+  if (left[0] !== right[0]) return left[0] < right[0] ? -1 : 1;
+  return compareCodePoint(left[1], right[1]) || compareCodePoint(left[2], right[2]);
+}
+
+function memoryDirectoryPage(members, users, scope, query = {}) {
+  const rows = directoryRows(members, users, scope, query);
+  if (isFullDirectoryAccess(query)) {
+    return searchMemberPage(rows, query);
+  }
+  const keyword = normalizeKeyword(query.keyword);
+  const limit = Number.isInteger(query.limit) && query.limit > 0 ? query.limit : 20;
+  const decoded = decodeCursor(query.cursor);
+  const after = decoded ? [decoded[0], decoded[1], decoded[3]] : null;
+  const matched = rows
+    .map(row => maskedDirectoryEntry(row, query, keyword))
+    .filter(item => !keyword || item.searchNick.includes(keyword) || item.searchReal.includes(keyword))
+    .sort((a, b) => compareMaskedKey(a.key, b.key));
+  const remaining = after ? matched.filter(item => compareMaskedKey(item.key, after) > 0) : matched;
+  const page = remaining.slice(0, limit);
+  const hasMore = remaining.length > limit;
+  const last = page[page.length - 1];
+  const nextCursor = hasMore && last
+    ? encodeCursor([last.key[0], last.key[1], '', last.key[2]])
+    : '';
+  return { members: page.map(item => item.member), nextCursor, hasMore, keyword };
 }
 
 /** 与 memoryDirectoryPage 同一套过滤（含关键词）的总数；不切页，直接数长度。 */
-function memoryDirectoryCount(members, users, scope, query) {
+function memoryDirectoryCount(members, users, scope, query = {}) {
   const keyword = normalizeKeyword(query && query.keyword);
-  return directoryRows(members, users, scope, query)
-    .filter(row => matchesKeyword(row, keyword)).length;
+  const rows = directoryRows(members, users, scope, query);
+  if (!keyword || isFullDirectoryAccess(query)) {
+    return rows.filter(row => matchesKeyword(row, keyword)).length;
+  }
+  return rows
+    .map(row => maskedDirectoryEntry(row, query, keyword))
+    .filter(item => item.searchNick.includes(keyword) || item.searchReal.includes(keyword))
+    .length;
 }
 
 module.exports = {

@@ -312,6 +312,7 @@ test('等级榜表达式：仅关键词时投影脱敏检索串，学籍复查�
   assert.doesNotMatch(serialized, /"account\.directoryVersion"/);
   assert.match(JSON.stringify(projectCall[1].sortLast), /9999-12-31T23:59:59\.999Z/);
   assert.match(JSON.stringify(projectCall[1].sortWinRate), /"op":"trunc"/);
+  assert.ok(projectCall[1].sortElo, 'ratingBase.project 必须保留 sortElo，不可在 project 阶段丢弃');
   assert.doesNotMatch(JSON.stringify(projectCall[1].searchReal), /"op":"or","args":\[\{"op":"literal","args":\[false\]\},""\]/);
   assert.match(JSON.stringify(projectCall[1].searchReal), /"op":"literal","args":\[false\]/);
   assert.doesNotMatch(JSON.stringify(projectCall[1].searchNick), /"op":"not"/);
@@ -405,17 +406,71 @@ test('运动会参赛与获奖聚合排除 null 与空学院编号', async () =>
 
 test('个人名次：分母取全池，统计管道不把 onlyUserId 带进 total', async () => {
   const row = { userId: 'u1', elo: 1800, wins: 2, losses: 1, sortLast: '2026-01-01T00:00:00.000Z' };
-  const { db, calls } = queuedDb([[row], [{ total: 60, before: 7 }]]);
+  // 三条管道：取本人一行、before 的 keyset count、total 的 count。
+  const { db, calls } = queuedDb([[row], [{ total: 7 }], [{ total: 60 }]]);
   const result = await readRatingByUser(db, strictCommand(), scope, { pool: 'singles', userId: 'u1' });
 
   assert.equal(result.rank, 8);
   assert.equal(result.total, 60, 'total 必须是全池，而不是只有本人');
-  assert.ok(calls.some(call => call[0] === 'group'), '分母与 before 应一次 group 完成');
+  assert.ok(calls.some(call => call[0] === 'count'), 'before 与 total 应走数据库 count 阶段');
+  assert.ok(!calls.some(call => call[0] === 'group'), '不再用全池 $group 逐条累加');
   const userLookups = calls.map((call, index) => [call, index])
     .filter(([call]) => call[0] === 'lookup' && call[1] && call[1].from === 'users');
-  assert.equal(userLookups.length, 2, '取本人一行 + 统计各一条管道');
-  const countBaseMatch = calls[userLookups[1][1] - 1];
-  assert.equal(countBaseMatch[0], 'match');
-  assert.equal('userId' in countBaseMatch[1], false, '统计管道的基础 match 不得再带 userId');
+  assert.equal(userLookups.length, 3, '取本人一行 + before count + total count 各一条管道');
+  const keysetBeforeMatch = calls[userLookups[1][1] - 1];
+  assert.equal(keysetBeforeMatch[0], 'match');
+  assert.equal(keysetBeforeMatch[1] && keysetBeforeMatch[1].cmd, 'or', 'before 的 keyset 条件应前置在 users lookup 之前');
+  assert.equal('userId' in keysetBeforeMatch[1], false, '统计管道的基础 match 不得再带 userId');
   assertNoRawMongoOperators(calls);
+
+  const skipTotalDb = queuedDb([[row], [{ total: 4 }]]);
+  const skipped = await readRatingByUser(skipTotalDb.db, strictCommand(), scope,
+    { pool: 'singles', userId: 'u1', skipTotal: true });
+  assert.equal(skipped.rank, 5);
+  assert.equal(skipped.total, 0);
+  const skipLookups = skipTotalDb.calls.filter(call => call[0] === 'lookup' && call[1] && call[1].from === 'users');
+  assert.equal(skipLookups.length, 2, 'skipTotal=true 时应跳过全池 count 管道');
+});
+
+test('等级榜游标翻页前置下推：keysetAfter 落在 $lookup 之前', async () => {
+  const boundary = {
+    userId: 'u1', nickName: '张三', realName: '张三',
+    elo: 1800, wins: 1, losses: 1, sortLast: '2026-01-01T00:00:00.000Z',
+  };
+  const cursor = boundaryCursor(
+    JSON.stringify([scope.schoolId, scope.association, 'singles', '', '']),
+    [1800, 5e11, 1, '2026-01-01T00:00:00.000Z', 'u1'], boundary,
+  );
+  const { db, calls } = queuedDb([[boundary], [boundary], []]);
+  await readRatingPage(db, strictCommand(), scope, { pool: 'singles', cursor, limit: 20 });
+  const userLookups = calls.map((call, index) => [call, index])
+    .filter(([call]) => call[0] === 'lookup' && call[1] && call[1].from === 'users');
+  assert.ok(userLookups.length >= 2);
+  const pagePreLookupStage = calls[userLookups[1][1] - 1];
+  assert.equal(pagePreLookupStage[0], 'match');
+  assert.equal(pagePreLookupStage[1] && pagePreLookupStage[1].cmd, 'or', '游标分页条件应前置在 $lookup 之前');
+});
+
+test('物化排序键与读端口径一致：写路径产物即为 keyset 使用的五段键，null 与非法日期安全兜底', () => {
+  const { materializeSortKeys, ratingSortKey, RATING_SORT_FIELDS } = require('../src/shared/utils/rating-sort.js');
+  const doc = {
+    userId: 'u1', elo: 1800, wins: 3, losses: 1,
+    lastMatchTime: '2026-01-01T00:00:00.000Z',
+  };
+  const keys = materializeSortKeys(doc);
+  // 读端 ratingSortKey 既接受物化字段（sort*），也接受原始字段，两者必须同值。
+  assert.deepEqual(ratingSortKey(keys), ratingSortKey(doc));
+  assert.deepEqual(ratingSortKey(keys), [1800, 75e10, 3, doc.lastMatchTime, 'u1']);
+  assert.equal(RATING_SORT_FIELDS.length, 5, '五段键字段定义完整');
+  assert.equal(RATING_SORT_FIELDS[4].field, 'userId');
+  // sortLast 缺失或非法日期时用哨兵，保证升序排最后且不抛 RangeError。
+  assert.equal(materializeSortKeys({ ...doc, lastMatchTime: null }).sortLast,
+    '9999-12-31T23:59:59.999Z');
+  assert.equal(materializeSortKeys({ ...doc, lastMatchTime: new Date('invalid') }).sortLast,
+    '9999-12-31T23:59:59.999Z');
+  // 老文档或半残文档含 null 排序字段时，ratingSortKey 应回退原始字段而不是塌缩成 0。
+  assert.deepEqual(
+    ratingSortKey({ ...doc, sortElo: null, sortWinRate: null, sortWins: null, sortLast: null }),
+    [1800, 75e10, 3, doc.lastMatchTime, 'u1'],
+  );
 });

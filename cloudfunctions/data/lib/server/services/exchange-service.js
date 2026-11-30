@@ -2,6 +2,7 @@
 const { buildSchoolContext } = require('./school-context.js');
 const { canSchoolAction } = require('./school-permission.js');
 const { schoolKey, schoolAssociationKey, schoolMemberKey, PLATFORM_ROLE, PLATFORM_STATUS, SCHOOL_MEMBER_STATUS } = require('../../shared/utils/school.js');
+const { maskPublicNickName, isPrivacyMaskEnabled } = require('../../shared/utils/privacy-mask.js');
 const { planExchangeDraw, planExchangeMatches, changedExchangeMatches, placementsFromExchange } = require('./exchange-plan.js');
 const { formatOf, normalizeGroupCount, normalizeAdvancePerGroup } = require('../../shared/services/draw.js');
 const {
@@ -700,10 +701,21 @@ async function listExchangeRefereeCandidates(payload = {}, ctx) {
     return ok(refused('只能查询已接受邀请的参赛学校'));
   }
   const limit = Math.max(1, Math.min(Number(payload.limit) || 20, 50));
+  const maskEnabled = isPrivacyMaskEnabled();
   const page = await ctx.repo.forScope({ schoolId, association: event.association }).schoolMembers
-    .listDirectoryPage({ keyword: payload.keyword, cursor: payload.cursor, limit });
+    .listDirectoryPage({
+      keyword: payload.keyword,
+      cursor: payload.cursor,
+      limit,
+      viewerId: ctx.actorId,
+      canSeeAllRealNames: false,
+      privacyMaskEnabled: maskEnabled,
+    });
   return ok({ ok: true, ...page, members: page.members.map(row => ({ userId: row.userId,
-    nickName: row.nickName || row.realName || row.userId, schoolId, schoolName: event.schoolNames[schoolId] || '' })), message: '' });
+    nickName: maskPublicNickName(row.nickName || row.realName || row.userId, row.realName, {
+      canSeeFull: row.userId === ctx.actorId,
+      enabled: maskEnabled,
+    }), schoolId, schoolName: event.schoolNames[schoolId] || '' })), message: '' });
 }
 
 async function getExchangeEvent(payload = {}, ctx) {

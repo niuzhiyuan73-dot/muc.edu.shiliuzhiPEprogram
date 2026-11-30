@@ -97,11 +97,19 @@ async function listAssociationNotices(payload = {}, ctx) {
   const canManage = canManageAssociationSpace(ctx);
   const limit = Number.isInteger(payload.limit) && payload.limit > 0
     ? Math.min(payload.limit, NOTICE_LIST_MAX) : NOTICE_LIST_LIMIT;
-  const pageResult = await ctx.repo.forScope(ctx).associationNotices.listPage({
-    canManage,
-    cursor: typeof payload.cursor === 'string' ? payload.cursor : '',
-    limit,
-  });
+  let pageResult;
+  try {
+    pageResult = await ctx.repo.forScope(ctx).associationNotices.listPage({
+      canManage,
+      cursor: typeof payload.cursor === 'string' ? payload.cursor : '',
+      limit,
+    });
+  } catch (err) {
+    if (err && err.code === 'INVALID_CURSOR') {
+      return ok({ ok: false, notices: [], canManage, nextCursor: '', hasMore: false, message: err.message });
+    }
+    throw err;
+  }
   const page = (pageResult.rows || []).filter(isNoticeDoc);
 
   return ok({ ok: true, canManage, hasMore: Boolean(pageResult.hasMore), nextCursor: pageResult.nextCursor || '',

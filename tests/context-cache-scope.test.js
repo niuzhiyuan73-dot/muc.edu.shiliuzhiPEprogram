@@ -89,3 +89,43 @@ test('成员审批这类身份写：必须全清（撤权要立刻生效）', as
   assert.equal(calls.all, 1, '身份类写必须全清，按范围清会留下别校的陈旧权限');
   assert.deepEqual(calls.scope, []);
 });
+
+test('删组/赛程调度与运动会补报/开赛均会失效对应范围缓存；事务内 buildMeetContext 不读缓存', async () => {
+  const { buildMeetContext } = require('../cloudfunctions/data/lib/server/services/meet-context.js');
+  const calls = { scope: [], meet: [] };
+  const origScope = contextCache.invalidateScope;
+  const origMeet = contextCache.invalidateMeet;
+  contextCache.invalidateScope = (s, a) => { calls.scope.push([s, a]); };
+  contextCache.invalidateMeet = (s, m) => { calls.meet.push([s, m]); };
+  try {
+    await send('deleteAssociationGroup', {});
+    await send('updateTeamMatchSchedule', {});
+    await handleSchoolRequest(
+      { protocolVersion: 2, schoolId: 'muc', meetId: 'm1', action: 'openMeetLateWindow', payload: {} },
+      { repo: repo(), openId: 'mock_openid_muc_admin', now: NOW },
+    );
+    await handleSchoolRequest(
+      { protocolVersion: 2, schoolId: 'muc', meetId: 'm1', action: 'publishMeetSchedule', payload: {} },
+      { repo: repo(), openId: 'mock_openid_muc_admin', now: NOW },
+    );
+  } finally {
+    contextCache.invalidateScope = origScope;
+    contextCache.invalidateMeet = origMeet;
+  }
+  assert.deepEqual(calls.scope, [['muc', 'pkb'], ['muc', 'pkb']]);
+  assert.deepEqual(calls.meet, [['muc', 'm1'], ['muc', 'm1']]);
+
+  contextCache.__setTtlForTest(5000);
+  try {
+    const key = `meet|${contextCache.keyOf({ schoolId: 'muc', association: 'm1' }, '', 'demo_muc_admin')}`;
+    contextCache.set(key, { actor: { _id: 'stale' }, school: { schoolId: 'muc', status: 'active' } }, Date.now());
+    const r = repo();
+    const txCtx = await buildMeetContext({
+      repo: r, actorId: 'demo_muc_admin', scope: { schoolId: 'muc', meetId: 'm1' },
+      action: 'getSportsMeet', inTx: true,
+    });
+    assert.notEqual(txCtx.actor._id, 'stale', '事务内 buildMeetContext 绝不能命中读缓存');
+  } finally {
+    contextCache.__setTtlForTest(0);
+  }
+});

@@ -268,7 +268,15 @@ async function listTrainings(payload = {}, ctx) {
     ? Math.min(payload.limit, TRAINING_LIST_MAX) : TRAINING_LIST_LIMIT;
   const after = typeof payload.cursor === 'string' ? payload.cursor : '';
   if (!payload.state) {
-    const pageResult = await ctx.repo.forScope(ctx).associationTrainings.listPage({ cursor: after, limit });
+    let pageResult;
+    try {
+      pageResult = await ctx.repo.forScope(ctx).associationTrainings.listPage({ cursor: after, limit });
+    } catch (err) {
+      if (err && err.code === 'INVALID_CURSOR') {
+        return ok({ ok: false, trainings: [], canManage, nextCursor: '', hasMore: false, message: err.message });
+      }
+      throw err;
+    }
     const page = (pageResult.rows || []).filter(isTrainingDoc);
     return ok({ ok: true, canManage, hasMore: Boolean(pageResult.hasMore), nextCursor: pageResult.nextCursor || '',
       trainings: page.map(row => trainingSummary(row, nowMs)), message: '' });
@@ -287,7 +295,20 @@ async function listTrainings(payload = {}, ctx) {
   });
   let start = 0;
   if (after) {
-    const [startAt, id] = after.split('|').map(decodeURIComponent);
+    if (after.length > 2048) {
+      return ok({ ok: false, trainings: [], canManage, nextCursor: '', hasMore: false, message: '训练分页游标无效，请刷新重试' });
+    }
+    const parts = after.split('|');
+    let decoded;
+    try {
+      decoded = parts.length === 2 ? parts.map(decodeURIComponent) : null;
+    } catch (_) {
+      decoded = null;
+    }
+    if (!decoded || !decoded[1]) {
+      return ok({ ok: false, trainings: [], canManage, nextCursor: '', hasMore: false, message: '训练分页游标无效，请刷新重试' });
+    }
+    const [startAt, id] = decoded;
     start = sorted.findIndex(row => String(row.startAt || '') > startAt ||
       (String(row.startAt || '') === startAt && row._id > id));
     if (start < 0) start = sorted.length;

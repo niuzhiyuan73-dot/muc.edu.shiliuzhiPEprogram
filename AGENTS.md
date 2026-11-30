@@ -28,12 +28,19 @@
 2. 分包可引主包，**主包不可引分包**；`miniprogram/**` 禁止裸写 `process` / `Buffer` / `__dirname` / `require('fs')`（测试全跑在 Node，这类写法全绿但真机白屏）。
 3. `docs/*验收记录*`、`*只读审计*`、`*需求整理*`、`*隐患*` 是历史留痕，**冻结不改**；docx 只由 md 构建，不手改。
 
+## 测试预算纪律（硬规则）
+
+- 一个批次里 `npm test` **只跑两次**：开工基线一次、收尾验证一次；两次**累计用时必须小于 3 分钟**。
+- 超过 3 分钟，或出现并发文件卡住（实测过 `meet-procedure` / `meet-standing` / `permission` / `meet-theme` 在全量里 400s+ 但单跑 0.2–0.6s），就是资源紧张，**不要重试全量**：改用 `node tools/run-tests.js --filter <名>` 单跑相关文件，单跑通过即可收尾，不再浪费时间。
+- 全量输出不要接 `tail`/`grep` 缓冲（心跳会被吞掉，看不到卡在哪个文件）；直接落日志文件再读尾部。
+
 ## 常用命令
 
 ```bash
-npm test                  # 全量（约 30s；文件数/用例数以输出末行为准）
+npm test                  # 全量（约 30s；文件数/用例数以输出末行为准；每批最多两次、合计 <3 分钟）
 npm run check:cloud-sync  # 镜像一致性
 node .workbuddy/skills/shilzi-doc-sync/scripts/doc-audit.js --cases=<用例数> --frozen-check --links
+node tools/run-tests.js --filter <名>   # 资源紧张时的收尾验证（单跑通过即可）
 ```
 
 ## 数字以代码为准

@@ -603,12 +603,21 @@ async function getSchoolRanking(payload = {}, ctx) {
   // 更难发现。默认路径不付这笔聚合（`tests/rank-read-budget` 钉着「新库不巡检」），
   // 部署后由管理员带 `{ diagnose: true }` 调一次，按返回的 residual 确认回填状态。
   let residual = null;
+  let missingSortKeys = null;
   if (payload.diagnose === true) {
-    residual = await scopeRepo.memberRatings.countRanked({
-      pool, gender: null, memberStatus: null, missingProfile: true,
-    });
+    [residual, missingSortKeys] = await Promise.all([
+      scopeRepo.memberRatings.countRanked({
+        pool, gender: null, memberStatus: null, missingProfile: true,
+      }),
+      // 五段排序键由写路径物化；缺字段说明有绕过写入口的文档（控制台手改、外部导入），
+      // keyset 翻页与名次会静默漏人。正常应为 0。
+      scopeRepo.memberRatings.countRanked({ pool, missingSortKeys: true }),
+    ]);
     if (residual > 0) {
       console.warn(`[rank] 本池还有 ${residual} 条评级缺少 memberStatus（回填未完成），榜单可能少人`);
+    }
+    if (missingSortKeys > 0) {
+      console.warn(`[rank] 本池还有 ${missingSortKeys} 条评级缺少物化排序键（sortElo 等），翻页与名次可能漏人：请检查是否有绕过写路径的导入或手改`);
     }
   }
 
@@ -627,6 +636,7 @@ async function getSchoolRanking(payload = {}, ctx) {
   const myDoc = myId && !myRow ? await scopeRepo.memberRatings.getEffectiveRating({
     userId: myId, pool, gender, viewerId: myId,
     canSeeAllRealNames: true, privacyMaskEnabled: isPrivacyMaskEnabled(),
+    skipTotal: true,
   }) : null;
   if (!myRow && myDoc) {
     const rank = Number(myDoc.rank) || 1;
@@ -664,7 +674,7 @@ async function getSchoolRanking(payload = {}, ctx) {
         },
     meHint: myRow !== null ? '' : '你还没有参加过这个项目',
     // 仅 `{ diagnose: true }` 时出现：给部署后的回填核对一个可读的数字。
-    diagnostics: residual === null ? undefined : { missingMemberStatus: residual },
+    diagnostics: residual === null ? undefined : { missingMemberStatus: residual, missingSortKeys },
   });
 }
 

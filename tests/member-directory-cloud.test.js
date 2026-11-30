@@ -19,7 +19,7 @@ function fixture(names) {
 test('学院选人分页：学院条件在联表前下推，双端结果一致且不带学号', async () => {
   const tables = fixture(['甲', '乙', '丙', '丁']);
   tables.school_members[0].collegeId = 'c02'; tables.school_members[2].collegeId = 'c02';
-  const query = { collegeId: 'c02', limit: 1 };
+  const query = { collegeId: 'c02', limit: 1, canSeeAllRealNames: true };
   const db = directoryDatabase(tables);
   const first = await readMemberPage(db, db.command, scope, query);
   assert.deepEqual(first, memoryDirectoryPage(tables.school_members, tables.users, scope, query));
@@ -37,14 +37,14 @@ test('云端目录查询与原搜索一致：NFKC、前缀优先、同名、特�
     let cursor = '';
     const actual = [];
     for (let i = 0; i < 20; i++) {
-      const result = await readMemberPage(db, db.command, scope, { keyword, cursor, limit: 2 });
-      const expectedPage = memoryDirectoryPage(tables.school_members, tables.users, scope, { keyword, cursor, limit: 2 });
+      const result = await readMemberPage(db, db.command, scope, { keyword, cursor, limit: 2, canSeeAllRealNames: true });
+      const expectedPage = memoryDirectoryPage(tables.school_members, tables.users, scope, { keyword, cursor, limit: 2, canSeeAllRealNames: true });
       assert.deepEqual(result, expectedPage, keyword);
       actual.push(...result.members);
       if (!result.hasMore) break;
       cursor = result.nextCursor;
     }
-    const expected = memoryDirectoryPage(tables.school_members, tables.users, scope, { keyword, limit: 100 }).members;
+    const expected = memoryDirectoryPage(tables.school_members, tables.users, scope, { keyword, limit: 100, canSeeAllRealNames: true }).members;
     assert.deepEqual(actual, expected);
     assert.doesNotMatch(JSON.stringify(db.traces), /"\$(or|gte|gt)"/);
   }
@@ -57,7 +57,7 @@ test('2000 人目录只返回页大小加一，学校与状态筛选、投影均
   tables.school_members[2].schoolId = 'other';
   tables.school_members[3].status = 'left';
   const db = directoryDatabase(tables);
-  const result = await readMemberPage(db, db.command, scope, { limit: 20 });
+  const result = await readMemberPage(db, db.command, scope, { limit: 20, canSeeAllRealNames: true });
   assert.equal(result.members.length, 20); assert.equal(result.hasMore, true);
   assert.deepEqual(db.returned, [21]);
   assert.equal(result.members.some(row => ['u0000','u0001','u0002','u0003'].includes(row.userId)), false);
@@ -68,7 +68,7 @@ test('2000 人目录只返回页大小加一，学校与状态筛选、投影均
 test('历史搜索字段缺失：目录与计数都不算未回填账号，不再中断整页', async () => {
   const tables = fixture(['测试']); delete tables.users[0].directoryVersion;
   const db = directoryDatabase(tables);
-  const page = await readMemberPage(db, db.command, scope, { limit: 20 });
+  const page = await readMemberPage(db, db.command, scope, { limit: 20, canSeeAllRealNames: true });
   assert.deepEqual(page, { members: [], hasMore: false, keyword: '', nextCursor: '' });
   // 计数与分页共用 memberQuery 的同一段 match，因此也自动排除未回填账号。
 });
@@ -77,12 +77,64 @@ test('readMemberCount 使用精简投影并与 memoryDirectoryCount 一致，且
   const tables = fixture(['甲', '乙', '张丙']);
   tables.users[0].directoryNickName = 12345;
   const db = directoryDatabase(tables);
-  const countAll = await readMemberCount(db, db.command, scope, {});
-  const countKeyword = await readMemberCount(db, db.command, scope, { keyword: '张' });
-  assert.equal(countAll, memoryDirectoryCount(tables.school_members, tables.users, scope, {}));
-  assert.equal(countKeyword, memoryDirectoryCount(tables.school_members, tables.users, scope, { keyword: '张' }));
+  const countAll = await readMemberCount(db, db.command, scope, { canSeeAllRealNames: true });
+  const countKeyword = await readMemberCount(db, db.command, scope, { keyword: '张', canSeeAllRealNames: true });
+  assert.equal(countAll, memoryDirectoryCount(tables.school_members, tables.users, scope, { canSeeAllRealNames: true }));
+  assert.equal(countKeyword, memoryDirectoryCount(tables.school_members, tables.users, scope, { keyword: '张', canSeeAllRealNames: true }));
   const countProj = db.traces[0].find(([kind]) => kind === 'project')[1];
   assert.equal('sortNick' in countProj, false, '计数投影不应包含排序键');
   assert.equal('avatarUrl' in countProj, false, '计数投影不应包含头像或姓名字段');
   assert.equal('searchNick' in countProj, false, '无关键词计数投影不应包含检索串');
+});
+
+test('普通成员名录分页与计数：游标不含未脱敏实名，不可按他人实名隐蔽字搜索，双端翻页一致', async () => {
+  const { decodeCursor } = require('../src/server/services/association-member');
+  const tables = { users: [], school_members: [] };
+  const specs = [
+    { _id: 'u0', nickName: '王秘密', realName: '王秘密' },
+    { _id: 'u1', nickName: '球王', realName: '赵隐名' },
+    { _id: 'u2', nickName: '小李', realName: '李小花' },
+    { _id: 'u3', nickName: '😀', realName: '陈保密' },
+  ];
+  specs.forEach((item, i) => {
+    const user = { ...item, openId: `op-${i}`, platformStatus: 'active', primarySchoolId: 'muc', avatarUrl: '' };
+    tables.users.push({ ...user, ...accountDirectoryFields(user) });
+    tables.school_members.push({ _id: `m${i}`, userId: user._id, schoolId: 'muc', status: 'active', collegeId: 'c01' });
+  });
+
+  const db = directoryDatabase(tables);
+  const queryBase = { viewerId: 'u0', canSeeAllRealNames: false, privacyMaskEnabled: true };
+
+  // 1. 游标中不得携带未脱敏 realName，且分页翻页与内存端完全一致
+  let cursor = '';
+  const paged = [];
+  for (let i = 0; i < 10; i += 1) {
+    const cloudPage = await readMemberPage(db, db.command, scope, { ...queryBase, cursor, limit: 1 });
+    const memPage = memoryDirectoryPage(tables.school_members, tables.users, scope, { ...queryBase, cursor, limit: 1 });
+    assert.deepEqual(cloudPage, memPage);
+    if (cloudPage.nextCursor) {
+      const decoded = decodeCursor(cloudPage.nextCursor);
+      assert.ok(decoded, '游标可解码');
+      assert.equal(decoded[2], '', '普通成员游标第三段不得写入未脱敏 realName');
+      assert.equal(decoded[1].includes('隐名') || decoded[1].includes('保密') || decoded[1].includes('小花'), false);
+    }
+    paged.push(...cloudPage.members);
+    if (!cloudPage.hasMore) break;
+    cursor = cloudPage.nextCursor;
+  }
+  assert.equal(paged.length, 4);
+  assert.equal(paged.find(m => m.userId === 'u0').realName, '王秘密', '本人可见自己完整实名');
+  assert.equal(paged.find(m => m.userId === 'u1').realName, '赵*名', '他人实名应脱敏');
+
+  // 2. 不得通过关键词探测他人被掩码掉的实名字符
+  const oraclePage = await readMemberPage(db, db.command, scope, { ...queryBase, keyword: '隐名', limit: 10 });
+  const oracleCount = await readMemberCount(db, db.command, scope, { ...queryBase, keyword: '隐名' });
+  assert.equal(oraclePage.members.length, 0);
+  assert.equal(oracleCount, 0);
+  assert.equal(memoryDirectoryCount(tables.school_members, tables.users, scope, { ...queryBase, keyword: '隐名' }), 0);
+
+  // 3. 本人可以搜自己的完整实名
+  const selfSearch = await readMemberPage(db, db.command, scope, { ...queryBase, keyword: '秘密', limit: 10 });
+  assert.deepEqual(selfSearch.members.map(m => m.userId), ['u0']);
+  assert.equal(await readMemberCount(db, db.command, scope, { ...queryBase, keyword: '秘密' }), 1);
 });

@@ -28,7 +28,7 @@
 const { canReadAssociationSpace, canManageAssociationSpace } = require('./association-space-permission.js');
 const { loadColleges } = require('./college-directory.js');
 const { schoolMemberKey, SCHOOL_MEMBER_STATUS, PLATFORM_STATUS } = require('../../shared/utils/school.js');
-const { maskRealName, maskPublicNickName } = require('../../shared/utils/privacy-mask.js');
+const { maskRealName, maskPublicNickName, isPrivacyMaskEnabled } = require('../../shared/utils/privacy-mask.js');
 
 const ok = data => ({ ok: true, data });
 const refused = (message, extra = {}) => ({ ok: false, message, ...extra });
@@ -76,8 +76,13 @@ async function listSchoolMembers(payload = {}, ctx) {
   // 再返回 N 行 JSON，只为 `members.length`。这里换成同一套过滤的聚合计数，
   // 一次 RPC 返回数字，口径与分页/平铺逐字一致（都走目录过滤）。
   if (payload.countOnly === true) {
-    const total = await scoped.schoolMembers.countDirectory({ collegeId: filterCollegeId,
-      keyword: payload.keyword });
+    const total = await scoped.schoolMembers.countDirectory({
+      collegeId: filterCollegeId,
+      keyword: payload.keyword,
+      viewerId: ctx.actorId,
+      canSeeAllRealNames: canSeeAllNames,
+      privacyMaskEnabled: isPrivacyMaskEnabled(),
+    });
     return ok({ ok: true, members: [], total: Number(total) || 0, message: '' });
   }
   // 按编号批读：只取这几个人（页面已经有名单，只是缺姓名）
@@ -111,9 +116,15 @@ async function listSchoolMembers(payload = {}, ctx) {
   }
   // 选人弹层按需取页；保留旧调用方的平铺返回契约。
   if (payload.page === true) {
-    const page = await scoped.schoolMembers.listDirectoryPage({ collegeId: filterCollegeId,
-      keyword: payload.keyword, cursor: payload.cursor,
-      limit: Number.isInteger(payload.limit) && payload.limit > 0 ? Math.min(payload.limit, 50) : 20 });
+    const page = await scoped.schoolMembers.listDirectoryPage({
+      collegeId: filterCollegeId,
+      keyword: payload.keyword,
+      cursor: payload.cursor,
+      limit: Number.isInteger(payload.limit) && payload.limit > 0 ? Math.min(payload.limit, 50) : 20,
+      viewerId: ctx.actorId,
+      canSeeAllRealNames: canSeeAllNames,
+      privacyMaskEnabled: isPrivacyMaskEnabled(),
+    });
     // 目录行同样带 nickName / realName；分页出口不能成为绕过脱敏的旁路。
     // 注意 listDirectoryPage 的返回键是 members（不是 rows），不能把两者混用。
     const sourceRows = Array.isArray(page.members) ? page.members

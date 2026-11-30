@@ -20,16 +20,13 @@ const {
   EVENT_STATUS, MATCH_TYPE, RATING_POOL, TRAINING_SIGNUP_STATUS, TRAINING_STATUS,
 } = require('../../lib/shared/utils/constants.js');
 const { ATTENDANCE_STATUS } = require('../../lib/server/services/training-points.js');
+const {
+  WIN_RATE_SCALE, LAST_MATCH_SENTINEL, RATING_SORT_FIELDS, ratingSortKey,
+} = require('../../lib/shared/utils/rating-sort.js');
 
-const LAST_MATCH_SENTINEL = '9999-12-31T23:59:59.999Z';
-const WIN_RATE_SCALE = 1e12;
-const RATING_FIELDS = [
-  { field: 'sortElo', direction: 'desc' },
-  { field: 'sortWinRate', direction: 'desc' },
-  { field: 'sortWins', direction: 'desc' },
-  { field: 'sortLast', direction: 'asc' },
-  { field: 'userId', direction: 'asc' },
-];
+// LAST_MATCH_SENTINEL / WIN_RATE_SCALE / RATING_SORT_FIELDS / ratingSortKey 均已收口到
+// shared/utils/rating-sort.js，保证写路径物化键与聚合/内存读端口径完全一致。
+const RATING_FIELDS = RATING_SORT_FIELDS;
 const POINTS_FIELDS = [
   { field: 'points', direction: 'desc' },
   { field: 'userId', direction: 'asc' },
@@ -93,11 +90,7 @@ function decodeCursor(cursor, sig, length, stringIndexes = []) {
 }
 
 function ratingKey(row) {
-  const wins = num(row.wins);
-  const losses = num(row.losses);
-  const played = wins + losses;
-  const winRate = played > 0 ? Math.trunc((wins / played) * WIN_RATE_SCALE) : 0;
-  return [num(row.elo), winRate, wins, row.sortLast || LAST_MATCH_SENTINEL, String(row.userId || '')];
+  return ratingSortKey(row);
 }
 
 function pointsKey(row) {
@@ -274,13 +267,16 @@ function ratingBase(db, command, scope, options) {
     realName: $.ifNull(['$account.realName', '']),
     avatarUrl: $.ifNull(['$account.avatarUrl', '']),
     ...(names ? { searchNick: names.searchNick, searchReal: names.searchReal } : {}),
-    sortWinRate: $.cond({
+    // 优先用写路径物化的排序键（C 路线）：命中时直接投影文档字段；
+    // 老文档缺字段时回退到现算，保证历史数据仍可读（不依赖回填完成）。
+    sortElo: $.ifNull(['$sortElo', $.ifNull(['$elo', 0])]),
+    sortWinRate: $.ifNull(['$sortWinRate', $.cond({
       if: $.gt([played, 0]),
       then: $.trunc($.multiply([$.divide([wins, played]), WIN_RATE_SCALE])),
       else: 0,
-    }),
-    sortWins: wins,
-    sortLast: nonEmpty($, '$lastMatchTime', LAST_MATCH_SENTINEL),
+    })]),
+    sortWins: $.ifNull(['$sortWins', wins]),
+    sortLast: $.ifNull(['$sortLast', nonEmpty($, '$lastMatchTime', LAST_MATCH_SENTINEL)]),
   };
   // 只留本校在册那一条：转校会保留原校的 transferred 行，不过滤会一评多行。
   // 用 size 计数而不是 unwind：既天然去重，也不把整条 school_members 文档
@@ -293,15 +289,21 @@ function ratingBase(db, command, scope, options) {
       $.eq(['$$member.status', 'active']),
     ]),
   });
-  return db.collection(COLLECTIONS.memberRatings).aggregate()
-    .match(match)
+  let pipe = db.collection(COLLECTIONS.memberRatings).aggregate()
+    .match(match);
+  if (options.keysetBefore) {
+    pipe = pipe.match(keysetQuery(command, options.keysetBefore, RATING_FIELDS, true));
+  }
+  if (options.keysetAfter) {
+    pipe = pipe.match(keysetQuery(command, options.keysetAfter, RATING_FIELDS, false));
+  }
+  return pipe
     .lookup({ from: COLLECTIONS.users, localField: 'userId', foreignField: '_id', as: 'account' })
     .unwind('$account')
     .match({ 'account.platformStatus': 'active', 'account.primarySchoolId': scope.schoolId })
     .lookup({ from: COLLECTIONS.schoolMembers, localField: 'userId', foreignField: 'userId', as: 'memberships' })
     .project({ ...projectSpec, activeMembershipCount: $.size(activeMembership) })
-    .match({ activeMembershipCount: _.gt(0) })
-    .addFields({ sortElo: $.ifNull(['$elo', 0]) });
+    .match({ activeMembershipCount: _.gt(0) });
 }
 
 const RATING_OUTPUT = {
@@ -311,28 +313,33 @@ const RATING_OUTPUT = {
 
 async function readRatingByUser(db, command, scope, options = {}) {
   if (typeof options.userId !== 'string' || !options.userId) return null;
-  const $ = command.aggregate;
   // 取本人这一行时限定 userId；算分母/名次时必须去掉 onlyUserId，否则 total 恒为 1。
   const rowQuery = { ...options, keyword: '', onlyUserId: options.userId };
   const rows = rowsOf(await ratingBase(db, command, scope, rowQuery)
     .match({ userId: options.userId }).limit(1).project(RATING_OUTPUT).end());
   const row = rows[0];
   if (!row) return null;
-  // 一次两路 $group 同时拿 total 与“排在我前面的人数”，避免两次全池聚合，也避免
-  // 把 onlyUserId 带进分母（2026-11-27 复核 P0）。
+  // 【物化排序键下推】（2026-11-29 C 路线）：ratingBase 的 project 已产出五段现算键
+  // （sortElo/sortWinRate/sortWins/sortLast/userId），与评级文档上物化的同名字段同口径。
+  // before 用 keysetQuery + count 下推、total 用一次 count，均为数据库计数阶段，
+  // 不再把全池文档逐条做 $cond 累加（原 $group 两路聚合）。
+  // 资格复查（账号 active/本校 + 会籍 active）仍在 ratingBase 的两次 lookup 里保留。
   const countQuery = { ...options, keyword: '' };
   delete countQuery.onlyUserId;
-  const counts = rowsOf(await ratingBase(db, command, scope, countQuery).group({
-    _id: null,
-    total: $.sum(1),
-    before: $.sum($.cond({
-      if: compileKeysetExpression($, ratingKey(row), RATING_FIELDS, true),
-      then: 1,
-      else: 0,
-    })),
-  }).end());
-  const count = counts[0] || {};
-  return { ...row, rank: num(count.before) + 1, total: num(count.total) };
+  const key = ratingKey(row);
+  const [beforeRes, totalRes] = await Promise.all([
+    ratingBase(db, command, scope, { ...countQuery, keysetBefore: key }).count('total').end(),
+    options.skipTotal === true
+      ? Promise.resolve(null)
+      : ratingBase(db, command, scope, countQuery).count('total').end(),
+  ]);
+  const before = rowsOf(beforeRes);
+  const totals = totalRes ? rowsOf(totalRes) : [];
+  return {
+    ...row,
+    rank: num(before.length ? before[0].total : 0) + 1,
+    total: options.skipTotal === true ? 0 : num(totals.length ? totals[0].total : 0),
+  };
 }
 
 function ratingRankGroup($, rows, keyword) {
@@ -358,9 +365,8 @@ async function readRatingPage(db, command, scope, options = {}) {
       return { resetRequired: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
     }
   }
-  let pageQuery = ratingBase(db, command, scope, query);
+  let pageQuery = ratingBase(db, command, scope, cursor ? { ...query, keysetAfter: cursor.k } : query);
   if (query.keyword) pageQuery = pageQuery.match(command.expr(keywordExpression(command.aggregate, query.keyword)));
-  if (cursor) pageQuery = pageQuery.match(keysetQuery(command, cursor.k, RATING_FIELDS, false));
   const limit = Math.max(1, Math.min(Number(query.limit) || 20, 50));
   // 云开发聚合 sort 只接受 1/-1；'desc'/'asc' 是排序键的方向语义，不能直接下推。
   const sortSpec = Object.fromEntries(RATING_FIELDS.map(({ field, direction }) => [field, direction === 'desc' ? -1 : 1]));

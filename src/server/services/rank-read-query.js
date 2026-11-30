@@ -9,13 +9,13 @@ const { createHash } = require('crypto');
 const { compareCode } = require('../../shared/utils/text-order.js');
 const { maskPublicNickName, maskRealName } = require('../../shared/utils/privacy-mask.js');
 const { SCHOOL_MEMBER_STATUS, PLATFORM_STATUS } = require('../../shared/utils/school.js');
+const { ratingSortKey } = require('../../shared/utils/rating-sort.js');
 const { aggregatePoints } = require('./school-points-service.js');
 const { isSettled, settledPointsOf } = require('./season-points.js');
 
 const RATING_KEY_DIRECTIONS = [-1, -1, -1, 1, 1];
 const POINTS_KEY_DIRECTIONS = [-1, 1];
 const MAX_KEYWORD = 80;
-const WIN_RATE_SCALE = 1e12;
 
 function normalizeRankKeyword(value) {
   const text = String(value || '').trim().slice(0, MAX_KEYWORD);
@@ -67,21 +67,8 @@ function numberOrZero(value) {
   return Number.isFinite(number) ? number : 0;
 }
 
-function lastMatchKey(value) {
-  return value ? String(value) : '9999-12-31T23:59:59.999Z';
-}
-
 function ratingKey(row) {
-  const wins = numberOrZero(row.wins);
-  const losses = numberOrZero(row.losses);
-  const played = wins + losses;
-  return [
-    numberOrZero(row.elo),
-    played > 0 ? Math.trunc((wins / played) * WIN_RATE_SCALE) : 0,
-    wins,
-    lastMatchKey(row.lastMatchTime),
-    String(row.userId || ''),
-  ];
+  return ratingSortKey(row);
 }
 
 function pointsKey(row) {

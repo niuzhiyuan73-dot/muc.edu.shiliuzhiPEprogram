@@ -127,6 +127,8 @@ process / Buffer / __dirname / __filename / require('fs')
 
 不要用裸 `node --test` 当结论：慢文件会拖住整套，`tools/run-tests.js` 有单文件硬超时与心跳。
 
+**测试预算硬规则（2026-11-29）**：一个批次 `npm test` 只跑两次（开工基线 + 收尾验证），累计用时必须 < 3 分钟。超时或出现并发文件卡住（全量 400s+、单跑 0.2–0.6s 的资源紧张症状）时**禁止重试全量**，改用 `node tools/run-tests.js --filter <名>` 单跑相关文件，单跑通过即可收尾。全量输出不要接 `tail`/`grep` 缓冲，否则心跳被吞、看不到卡点。
+
 ## 十、留痕纪律
 
 - 每批收尾必出验收记录 + 更新 `docs/施工切片账本.md` → 走 `shilzi-acceptance-doc`。

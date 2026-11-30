@@ -155,7 +155,7 @@ function queryPlan(source, auth, query = {}) {
       hubPublication: { official: '$official', roundLabel: '$roundLabel', schoolName: '$schoolName' },
     }]);
     // 保持原明细行主键，升级前发出的游标仍使用同一排序边界。
-    id = { $concat: ['mtrow:', '$_id', ':', '$rows.entryKey'] };
+    id = { $concat: ['mtrow:', '$_id', ':', fallback('$rows.entryKey', '')] };
     time = '$publishedAt';
   }
   if (!key) throw new Error('未知个人体育数据源');
@@ -170,14 +170,6 @@ function queryPlan(source, auth, query = {}) {
     { __hubTime: { [direction > 0 ? '$gt' : '$lt']: query.cursor.time } },
     { __hubTime: query.cursor.time, __hubId: { [direction > 0 ? '$gt' : '$lt']: query.cursor.id } },
   ] }]);
-  // 先排序再按 __hubId 取 $first 去重，确保同一场多次命中时选行确定，并尽量缩小进 $group 的数据量。
-  stages.push(
-    ['sort', { __hubTime: direction, __hubId: direction, _id: 1 }],
-    ['group', { _id: '$__hubId', document: { $first: '$$ROOT' } }],
-    ['replaceRoot', { newRoot: '$document' }],
-  );
-  const limit = Number.isInteger(query.limit) ? Math.max(1, Math.min(query.limit, PAGE_MAX)) : 20;
-  stages.push(['sort', { __hubTime: direction, __hubId: direction }], ['limit', limit + 1]);
   const fields = ['_id', 'schoolId', 'association', 'eventId', 'collegeEventId', 'tieId', 'collegeId', 'teamId', 'teamA', 'teamB',
     'matchTime', 'location', 'winner', 'scoreA', 'scoreB', 'status', 'outcome', 'referee', 'refereeId', 'recorderId', 'recorder',
     'revision', 'sportFormat', 'meetId', 'eventKey', 'sessionKey', 'rank', 'entryKey', 'publicationKey', 'version', 'reason', 'transferFrom', 'results', '__hubTime', '__hubId',
@@ -185,7 +177,17 @@ function queryPlan(source, auth, query = {}) {
     ...['_id', 'eventId', 'teamA', 'teamB', 'matchTime', 'location', 'status', 'sportFormat', 'refereeId', 'recorderId'].map(field => `hubMatch.${field}`),
     ...['_id', 'venue', 'roundLabel', 'round', 'index', 'status'].map(field => `hubSession.${field}`),
     'hubMeet.name', 'hubMeet.location', 'hubPublication.official', 'hubPublication.roundLabel', 'hubPublication.schoolName', 'hubEntry.reason', 'hubEntry.eventId'];
-  stages.push(['project', Object.fromEntries(fields.map(field => [field, 1]))]);
+  const projectSpec = Object.fromEntries(fields.map(field => [field, 1]));
+  // 先裁剪字段再排序去重，避免把大嵌套文档（roster/published 等）拖进 $group 内存缓冲区。
+  stages.push(
+    ['project', projectSpec],
+    ['sort', { __hubTime: direction, __hubId: direction, _id: 1 }],
+    ['group', { _id: '$__hubId', document: { $first: '$$ROOT' } }],
+    ['replaceRoot', { newRoot: '$document' }],
+  );
+  const limit = Number.isInteger(query.limit) ? Math.max(1, Math.min(query.limit, PAGE_MAX)) : 20;
+  stages.push(['sort', { __hubTime: direction, __hubId: direction }], ['limit', limit + 1]);
+  stages.push(['project', projectSpec]);
   return { source, section, key, stages, limit, subject };
 }
 

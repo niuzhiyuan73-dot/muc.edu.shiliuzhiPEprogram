@@ -24,6 +24,7 @@ const {
   collegeKey, schoolMemberKey, memberRatingKey, schoolAssociationKey, SCHOOL_MEMBER_STATUS,
 } = require('../src/shared/utils/school');
 const { RATING_POOL } = require('../src/shared/utils/constants');
+const { materializeSortKeys } = require('../src/shared/utils/rating-sort.js');
 
 const SCHOOL = 'muc';
 const ASSOC = 'pkb';
@@ -45,14 +46,19 @@ function fixture({ men = 60, women = 5 } = {}) {
     collegeId: 'c01', status: SCHOOL_MEMBER_STATUS.ACTIVE,
   }));
   // 男生的 elo 从 1700 递减，第一名 m01
-  const memberRatings = people.map((p, index) => ({
-    _id: memberRatingKey(p.id, RATING_POOL.SINGLES, SCOPE),
-    schoolId: SCHOOL, association: ASSOC, userId: p.id, pool: RATING_POOL.SINGLES,
-    elo: p.gender === 'M' ? 1700 - index : 1300 - index,
-    startElo: 1450, matchCount: 3, wins: 2, losses: 1,
-    // 方案 A 的冗余字段：查询要用它筛项目与在册状态
-    gender: p.gender, memberStatus: SCHOOL_MEMBER_STATUS.ACTIVE,
-  }));
+  const memberRatings = people.map((p, index) => {
+    const elo = p.gender === 'M' ? 1700 - index : 1300 - index;
+    return {
+      _id: memberRatingKey(p.id, RATING_POOL.SINGLES, SCOPE),
+      schoolId: SCHOOL, association: ASSOC, userId: p.id, pool: RATING_POOL.SINGLES,
+      elo,
+      startElo: 1450, matchCount: 3, wins: 2, losses: 1,
+      // 方案 A 的冗余字段：查询要用它筛项目与在册状态
+      gender: p.gender, memberStatus: SCHOOL_MEMBER_STATUS.ACTIVE,
+      // 与写路径同口径的五段物化排序键（建档/结算/同步/调分都会写）。
+      ...materializeSortKeys({ elo, wins: 2, losses: 1, lastMatchTime: null, userId: p.id }),
+    };
+  });
 
   return createSchoolMemoryRepo({
     schools: [{ _id: SCHOOL, schoolId: SCHOOL, name: '中央民族大学', status: 'active' }],
@@ -270,6 +276,23 @@ test('回填巡检只在显式 diagnose 时发生，并回报缺失条数（第�
   assert.equal(plain.diagnostics, undefined, '默认读路径不付巡检这笔聚合');
 
   const diagnosed = await callRanking(repo, { diagnose: true });
-  assert.deepEqual(diagnosed.diagnostics, { missingMemberStatus: 0 }, '新库回填完整时应为 0');
+  assert.deepEqual(diagnosed.diagnostics, { missingMemberStatus: 0, missingSortKeys: 0 },
+    '新库（写入即物化）两项都应为 0');
   assert.equal(diagnosed.total, plain.total, '诊断不改变榜单内容');
+});
+
+test('排序键巡检：绕过写路径、缺 sortElo 的评级会被 diagnose 抓到', async () => {
+  const repo = fixture();
+  const scoped = repo.forScope(SCOPE);
+  const id = memberRatingKey('m01', RATING_POOL.SINGLES, SCOPE);
+  const legacy = { ...(await scoped.memberRatings.getById(id)) };
+  delete legacy.sortElo;
+  delete legacy.sortWinRate;
+  delete legacy.sortWins;
+  delete legacy.sortLast;
+  await scoped.memberRatings.set(id, legacy);
+
+  const diagnosed = await callRanking(repo, { diagnose: true });
+  assert.equal(diagnosed.diagnostics.missingSortKeys, 1, '缺物化排序键的文档必须被巡检抓到');
+  assert.equal(diagnosed.diagnostics.missingMemberStatus, 0);
 });

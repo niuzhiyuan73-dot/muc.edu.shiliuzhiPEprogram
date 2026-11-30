@@ -3,6 +3,26 @@ const {
 } = require('../../shared/utils/constants.js');
 const GROUP_DELETED_STATUS = 'deleted';
 
+function invalidCursorError(message) {
+  const err = new Error(message || '分页游标无效，请刷新重试');
+  err.code = 'INVALID_CURSOR';
+  return err;
+}
+
+function decodePipeCursor(raw, expectedParts, message) {
+  if (typeof raw !== 'string' || !raw || raw.length > 2048) throw invalidCursorError(message);
+  const parts = raw.split('|');
+  if (parts.length !== expectedParts) throw invalidCursorError(message);
+  try {
+    const decoded = parts.map(decodeURIComponent);
+    if (!decoded[decoded.length - 1]) throw invalidCursorError(message);
+    return decoded;
+  } catch (err) {
+    if (err && err.code === 'INVALID_CURSOR') throw err;
+    throw invalidCursorError(message);
+  }
+}
+
 /** 有界的公告分页与团队首页摘要，查询条件始终包含资源范围。 */
 function attachOverviewReads(surface, { inTx, top, count, command: cmd }) {
   const scope = surface.scope;
@@ -11,7 +31,7 @@ function attachOverviewReads(surface, { inTx, top, count, command: cmd }) {
     assertRead();
     if (typeof options.groupId !== 'string' || !options.groupId) return { rows: [], hasMore: false, nextCursor: '' };
     const base = { schoolId: scope.schoolId, association: scope.association, groupId: options.groupId };
-    const after = options.cursor ? decodeURIComponent(options.cursor) : '';
+    const after = options.cursor ? decodePipeCursor(options.cursor, 1, '成员分页游标无效，请刷新重试')[0] : '';
     const where = after ? cmd.and([base, { _id: cmd.gt(after) }]) : base;
     const rows = await top('associationGroupMembers', where, [{ field: '_id', direction: 'asc' }], 31);
     const page = rows.slice(0, 30), hasMore = rows.length > 30;
@@ -82,7 +102,7 @@ function attachOverviewReads(surface, { inTx, top, count, command: cmd }) {
       : { status: cmd.neq(GROUP_DELETED_STATUS) };
     const parts = [base, statusFilter];
     if (options.cursor) {
-      const [createdAt, id] = String(options.cursor).split('|').map(decodeURIComponent);
+      const [createdAt, id] = decodePipeCursor(options.cursor, 2, '小组分页游标无效，请刷新重试');
       parts.push(cmd.or([
         { createdAt: cmd.gt(createdAt) },
         { createdAt, _id: cmd.gt(id) },
@@ -110,7 +130,8 @@ function attachOverviewReads(surface, { inTx, top, count, command: cmd }) {
       : { schoolId: scope.schoolId, association: scope.association, status: ASSOCIATION_NOTICE_STATUS.PUBLISHED };
     let where = base;
     if (options.cursor) {
-      const [pin, publishedAt, id] = String(options.cursor).split('|').map(decodeURIComponent);
+      const [pin, publishedAt, id] = decodePipeCursor(options.cursor, 3, '通知分页游标无效，请刷新重试');
+      if (pin !== '0' && pin !== '1') throw invalidCursorError('通知分页游标无效，请刷新重试');
       const isPinned = pin === '1';
       const pinnedCond = isPinned ? true : cmd.neq(true);
       const after = [
@@ -144,7 +165,7 @@ function attachOverviewReads(surface, { inTx, top, count, command: cmd }) {
     const base = { schoolId: scope.schoolId, association: scope.association };
     let where = base;
     if (options.cursor) {
-      const [startAt, id] = String(options.cursor).split('|').map(decodeURIComponent);
+      const [startAt, id] = decodePipeCursor(options.cursor, 2, '训练分页游标无效，请刷新重试');
       where = cmd.and([base, cmd.or([
         { startAt: cmd.gt(startAt) },
         { startAt, _id: cmd.gt(id) },

@@ -46,6 +46,7 @@ const crypto = require('crypto');
 const { createRepo } = require('./src/adapters/cloud-repo.js');
 const { handleSchoolRequest } = require('./src/core/school-request.js');
 const { isSchoolRequest } = require('./src/core/route.js');
+const { fail } = require('./src/envelope.js');
 const { setUgcChecker } = require('./lib/server/services/ugc-safety.js');
 const {
   createTraceId, runWithTrace, mapErrorToFail, shouldEmitStructuredLog, buildStructuredLog,

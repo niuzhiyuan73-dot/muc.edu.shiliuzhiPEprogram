@@ -10,7 +10,12 @@ const {
   calculateTrend,
 } = require('../src/shared/utils/leaderboard.js');
 
-/** 构造用户对象的辅助函数 */
+/**
+ * 构造用户对象的辅助函数。
+ * 「最近比赛」默认取当前时间前 9 天：状态判定用默认 `Date.now()` 时不会随日历
+ * 翻过 90 天阈值而翻红；需要旧日期的用例显式传 `lastMatchTime`。
+ */
+const DAY_MS = 24 * 60 * 60 * 1000;
 const user = (id, elo, extra = {}) => ({
   _id: id,
   nickName: `选手${id}`,
@@ -18,7 +23,7 @@ const user = (id, elo, extra = {}) => ({
   points: 0,
   wins: 20,
   losses: 10,
-  lastMatchTime: new Date('2026-09-01'),
+  lastMatchTime: new Date(Date.now() - 9 * DAY_MS),
   ...extra,
 });
 

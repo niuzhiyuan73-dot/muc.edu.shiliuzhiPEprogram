@@ -70,6 +70,7 @@ function buildScoped(repo, io, inTx, options) {
           if (k === '_id' || v === undefined) continue;
           cleanPatch[k] = v;
         }
+        if (Object.keys(cleanPatch).length === 0) return current;
         const next = { ...applyPatch(current, cleanPatch), ...expected, _id: id };
         if (isPartialUpdateEnabled() && typeof io.update === 'function') {
           await io.update(key, id, cleanPatch, next);
@@ -319,7 +320,7 @@ function buildScoped(repo, io, inTx, options) {
   if (result.memberRatings) {
     const rankedWhere = ({
       pool, gender = null, memberStatus = SCHOOL_MEMBER_STATUS.ACTIVE, minElo = null,
-      missingProfile = false,
+      missingProfile = false, missingSortKeys = false,
     }) => {
       const where = {
         schoolId: scope.schoolId,
@@ -331,6 +332,10 @@ function buildScoped(repo, io, inTx, options) {
         where.memberStatus = io.cmd.exists(false);
         return where;
       }
+      // 物化排序键巡检：建档/结算/档案同步/调分四个写入口都会写 sortElo 等五段键。
+      // 缺字段只可能来自绕过写路径的导入或控制台手改；keyset 翻页会静默漏人，
+      // 所以给 diagnose 一个可核对的数字，而不是让问题只体现在名次上。
+      if (missingSortKeys) where.sortElo = io.cmd.exists(false);
       if (memberStatus) where.memberStatus = memberStatus;
       if (gender) where.gender = gender;
       if (minElo !== null && minElo !== undefined) where.elo = io.cmd.gt(minElo);

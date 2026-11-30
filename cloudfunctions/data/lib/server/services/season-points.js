@@ -215,12 +215,11 @@ async function refreshAssociationPoints(ctx, options = {}) {
   const version = seasonVersionOf(season);
   const anchor = anchorOf(season);
 
-  // 会员行 + 两份小事实整表读；签到另行分页扫描（见下）。
+  // 两份小事实整表读；签到与会员行另行分页扫描（避免累计会员/签到超 1 万撞 READ_CAP_EXCEEDED）。
   // 这笔读原来发生在**每一次**打开榜单/成绩页，现在挪到写路径（结算、签到确认）。
-  const [events, trainings, rows] = await Promise.all([
+  const [events, trainings] = await Promise.all([
     scope.events.list(),
     scope.associationTrainings.list(),
-    scope.schoolMembers.list(),
   ]);
   const pointsByUser = new Map();
   const addPoints = (userId, amount) => {
@@ -245,23 +244,25 @@ async function refreshAssociationPoints(ctx, options = {}) {
 
   const nowIso = new Date(ctx.now || Date.now()).toISOString();
   const writes = [];
-  for (const row of rows) {
-    const userId = row && row.userId;
-    if (typeof userId !== 'string' || !userId) continue;
-    const current = pointsOfRow(row, association);
-    const rowAnchor = anchorOfRow(row, association);
-    const computed = Number(pointsByUser.get(userId)) || 0;
-    const wanted = computed > 0 ? computed : 0;
-    if (wanted === 0) {
-      // 归零：只有「本协会本来有分」或「带着别的赛季锚点」的行才需要写。
-      // 从未物化过的 0 分行一个都不写——否则首次上线要把全校会员写一遍。
-      // 注意只看**本协会**这两个 key：别的协会的分与本协会无关，不能顺手清零。
-      if (!(current > 0 || (rowAnchor && rowAnchor !== anchor))) continue;
-    } else if (current === wanted && rowAnchor === anchor) {
-      continue;
+  await scope.schoolMembers.scan((page) => {
+    for (const row of page) {
+      const userId = row && row.userId;
+      if (typeof userId !== 'string' || !userId) continue;
+      const current = pointsOfRow(row, association);
+      const rowAnchor = anchorOfRow(row, association);
+      const computed = Number(pointsByUser.get(userId)) || 0;
+      const wanted = computed > 0 ? computed : 0;
+      if (wanted === 0) {
+        // 归零：只有「本协会本来有分」或「带着别的赛季锚点」的行才需要写。
+        // 从未物化过的 0 分行一个都不写——否则首次上线要把全校会员写一遍。
+        // 注意只看**本协会**这两个 key：别的协会的分与本协会无关，不能顺手清零。
+        if (!(current > 0 || (rowAnchor && rowAnchor !== anchor))) continue;
+      } else if (current === wanted && rowAnchor === anchor) {
+        continue;
+      }
+      writes.push({ userId, points: wanted });
     }
-    writes.push({ userId, points: wanted });
-  }
+  }, { pageSize: 100, maxRows: REFRESH_FACT_MAX });
 
   // 回填/演练：只算不写，给部署脚本一个「先看清影响面」的入口。
   // 这里仍会读全部事实（与正式重算同一份输入），但不会产生任何写与代际变更。

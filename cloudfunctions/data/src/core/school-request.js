@@ -58,10 +58,14 @@ const ANON_ACTIONS = new Set(['getSchoolDirectory', 'getSchoolIdentitySession'])
 const SCOPE_ONLY_INVALIDATION = new Set([
   'startSchoolLiveScore', 'recordSchoolRally', 'undoSchoolRally', 'finishSchoolLiveScore',
   'startTeamLiveScore', 'updateTeamLiveScore',
+  'deleteAssociationGroup', 'updateTeamMatchSchedule', 'updateTeamRoundSchedule',
 ]);
 
-/** 运动会纯录分写动作：只失效本届运动会缓存（meet:<schoolId>:<meetId>），不再全容器清空。 */
-const MEET_SCOPE_INVALIDATION = new Set(['saveMeetJudgeScore', 'submitMeetJudgeScore']);
+/** 运动会纯录分及会务状态变更动作：失效本届运动会缓存（meet:<schoolId>:<meetId>），不再全容器清空。 */
+const MEET_SCOPE_INVALIDATION = new Set([
+  'saveMeetJudgeScore', 'submitMeetJudgeScore',
+  'openMeetLateWindow', 'publishMeetSchedule', 'startMeetEvent', 'saveMeetSession',
+]);
 
 /**
  * 会改写身份 / 角色 / 学校 / 协会 / 运动会届次上下文文档的写动作。

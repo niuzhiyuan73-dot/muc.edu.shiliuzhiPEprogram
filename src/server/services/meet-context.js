@@ -44,7 +44,7 @@ async function buildMeetContext({
   // 与学校上下文同一套缓存规则（2026-10-23 H-10）：运动会也要读学校、账号、
   // 名册、校级角色、届次——一个页面连发几个请求就是几十次重复读。
   // key 加 `meet|` 前缀，避免与同期同校的协会上下文串味。
-  const cacheable = contextCache.isReadAction(action);
+  const cacheable = !serial && contextCache.isReadAction(action);
   const cacheKey = cacheable
     ? `meet|${contextCache.keyOf({ schoolId, association: meetId }, openId, actorId)}`
     : '';

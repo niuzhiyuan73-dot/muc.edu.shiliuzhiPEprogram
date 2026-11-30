@@ -132,3 +132,24 @@ test('概览查询计划：公告一页最多51条+计数，团队首页最多6�
   await assert.rejects(tx.announcements.listPage(), /事务内/);
   await assert.rejects(tx.teamEvents.homeSummary(), /事务内/);
 });
+
+test('分组、通知、训练列表对畸形游标返回业务拒绝，不抛未捕获 URIError', async () => {
+  const groups = require('../src/server/services/association-group-service');
+  const notices = require('../src/server/services/association-notice-service');
+  const trainings = require('../src/server/services/association-training-service');
+  const { call } = fixture(true);
+  for (const cursor of ['%', 'onlyone', '2|bad|id']) {
+    const g = await call(groups.listAssociationGroups, { cursor }, 'demo_muc_member');
+    assert.equal(g.ok, false);
+    assert.match(g.message, /游标/);
+    const n = await call(notices.listAssociationNotices, { cursor }, 'demo_muc_member');
+    assert.equal(n.ok, false);
+    assert.match(n.message, /游标/);
+    const t1 = await call(trainings.listTrainings, { cursor }, 'demo_muc_member');
+    assert.equal(t1.ok, false);
+    assert.match(t1.message, /游标/);
+    const t2 = await call(trainings.listTrainings, { cursor, state: 'signup' }, 'demo_muc_member');
+    assert.equal(t2.ok, false);
+    assert.match(t2.message, /游标/);
+  }
+});

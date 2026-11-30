@@ -255,3 +255,37 @@ test('范围守卫拒绝非归属键，并按集合补齐必需范围', async ()
   assert.deepEqual(requireScope('schoolRoles', { schoolId: 'muc', association: 'pkb' }),
     { schoolId: 'muc' });
 });
+
+test('受范围 update 遇到空补丁不调用 doc.update({ data: {} })，直接返回当前记录', async () => {
+  const db = database({ events: [{ _id: 'a', schoolId: 'muc', association: 'pkb', value: 7 }] });
+  const scoped = createRepo(db).forScope({ schoolId: 'muc', association: 'pkb' });
+  const res = await scoped.events.update('a', { _id: 'a', ignored: undefined });
+  assert.equal(res.value, 7);
+  assert.equal(db.queries.some(q => q.op === 'doc.update'), false, '空补丁不得向云端发空 update');
+});
+
+test('云函数入口 index.js 拒绝缺少 protocolVersion 的请求并返回协议 2 升级提示（不因缺 fail 报服务异常）', async () => {
+  const Module = require('node:module');
+  const origLoad = Module._load;
+  const fakeCloud = {
+    DYNAMIC_CURRENT_ENV: 'test',
+    init: () => {},
+    database: () => database(),
+    getWXContext: () => ({ OPENID: 'o1', CLIENTIP: '127.0.0.1' }),
+  };
+  const indexPath = require.resolve('../cloudfunctions/data/index.js');
+  delete require.cache[indexPath];
+  Module._load = function patched(request, parent, isMain) {
+    if (request === 'wx-server-sdk') return fakeCloud;
+    return origLoad.call(this, request, parent, isMain);
+  };
+  try {
+    const entry = require('../cloudfunctions/data/index.js');
+    const res = await entry.main({});
+    assert.equal(res.ok, false);
+    assert.match(res.message, /协议版本 2/);
+  } finally {
+    Module._load = origLoad;
+    delete require.cache[indexPath];
+  }
+});

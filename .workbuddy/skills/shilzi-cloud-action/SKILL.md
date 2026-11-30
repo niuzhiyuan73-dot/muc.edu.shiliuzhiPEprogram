@@ -112,6 +112,7 @@ npm run check:cloud-sync
 - 列表接口必须返 `hasMore` + 下一页游标（`nextOffset` 或 `nextCursor`，**游标一律用不透明字符串**，不要回对象）；分页游标与 `_.in` 不能混用（`_id > lastId` 与 `_id in (...)` 冲突，`cursorCond` 会抛错）。
 - 日预算按「读成本点」计（`core/rate-limit.js` 的 `ACTION_READ_COST`）：新增整表读型 action 要登记成本，否则最贵的接口与点读一个文档同价。
 - 聚合能算的别读文档：名次用 `count` / `countAbove`，不要捞全表在应用层排名。
+- **已知决策（2026-11-30）**：评级五段排序键（`sortElo/sortWinRate/sortWins/sortLast`）随写物化，上线库无历史 `member_ratings` 文档，**不需要回填批次**，新批次别再排；若从控制台/外部脚本导入评级，用 `getSchoolRanking({diagnose:true})` 的 `missingSortKeys` 核对为 0（见 `docs/数据库索引清单.md §5.1`）。
 
 ## 八、限流与幂等
 

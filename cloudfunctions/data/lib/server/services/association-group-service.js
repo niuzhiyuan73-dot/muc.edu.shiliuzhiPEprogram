@@ -207,14 +207,23 @@ async function listAssociationGroups(payload = {}, ctx) {
   const canManage = canManageAssociationSpace(ctx);
   const limit = Number.isInteger(payload.limit) && payload.limit > 0 ? Math.min(payload.limit, 99) : GROUP_LIST_LIMIT;
   const scoped = ctx.repo.forScope(ctx);
-  const [pageResult, myRelations] = await Promise.all([
-    scoped.associationGroups.listPage({
-      canManage,
-      cursor: typeof payload.cursor === 'string' ? payload.cursor : '',
-      limit,
-    }),
-    scoped.associationGroupMembers.listByUser(ctx.actorId),
-  ]);
+  let pageResult;
+  let myRelations;
+  try {
+    [pageResult, myRelations] = await Promise.all([
+      scoped.associationGroups.listPage({
+        canManage,
+        cursor: typeof payload.cursor === 'string' ? payload.cursor : '',
+        limit,
+      }),
+      scoped.associationGroupMembers.listByUser(ctx.actorId),
+    ]);
+  } catch (err) {
+    if (err && err.code === 'INVALID_CURSOR') {
+      return ok({ ok: false, groups: [], canManage, nextCursor: '', hasMore: false, message: err.message });
+    }
+    throw err;
+  }
   const mine = new Set((myRelations || [])
     .filter(row => row.userId === ctx.actorId && row.status === GROUP_MEMBER_STATUS.ACTIVE)
     .map(row => row.groupId));

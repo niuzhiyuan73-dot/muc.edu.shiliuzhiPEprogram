@@ -17,7 +17,7 @@ const { normalizeKeyword } = require('./association-member.js');
 const { loadColleges } = require('./college-directory.js');
 const { canReadAssociationSpace, canManageAssociationSpace } = require('./association-space-permission.js');
 const { permissionLabelOf } = require('./school-permission.js');
-const { maskRealName, maskPublicNickName } = require('../../shared/utils/privacy-mask.js');
+const { maskRealName, maskPublicNickName, isPrivacyMaskEnabled } = require('../../shared/utils/privacy-mask.js');
 const {
   schoolMemberKey, schoolRoleKey, schoolMembershipKey,
   SCHOOL_MEMBER_STATUS, PLATFORM_STATUS,
@@ -39,9 +39,18 @@ async function listAssociationMembers(payload = {}, ctx) {
   if (keyword.length > 80 || (typeof payload.cursor === 'string' && payload.cursor.length > 1000)) {
     return ok({ ok: false, members: [], nextCursor: '', hasMore: false, message: '搜索关键词或游标过长' });
   }
+  const canSeeAllNames = canManageAssociationSpace(ctx);
   const scoped = ctx.repo.forScope(ctx);
   const [page, colleges] = await Promise.all([
-    scoped.schoolMembers.listDirectoryPage({ keyword, cursor: payload.cursor, limit }), loadColleges(ctx),
+    scoped.schoolMembers.listDirectoryPage({
+      keyword,
+      cursor: payload.cursor,
+      limit,
+      viewerId: ctx.actorId,
+      canSeeAllRealNames: canSeeAllNames,
+      privacyMaskEnabled: isPrivacyMaskEnabled(),
+    }),
+    loadColleges(ctx),
   ]);
   const collegeNameById = new Map(colleges.map(row => [row.collegeId, row.name]));
   page.members = page.members.map(member => ({ ...member, collegeName: collegeNameById.get(member.collegeId) || '' }));
@@ -60,7 +69,6 @@ async function listAssociationMembers(payload = {}, ctx) {
   // 学校名录同一口径：本人与空间管理者看完整值，其余成员只看脱敏值。目录派生
   // 字段只用于服务端检索，不改变这里对外的展示值。少了这一层，成员页签会把
   // 全协会成员的完整真实姓名下发并直接渲染在昵称旁。
-  const canSeeAllNames = canManageAssociationSpace(ctx);
   const members = page.members.map((member, index) => {
     const canSeeFull = canSeeAllNames || member.userId === ctx.actorId;
     return {
