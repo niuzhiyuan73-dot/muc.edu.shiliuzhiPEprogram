@@ -13,8 +13,8 @@
  * 本校 `status:'active'` 的行：每条评级一次索引点查（转校会留原校行，故必须
  * 过滤），不再用 `let/$expr` 子管道逐条扫本校在册集合。
  */
-const { createHash } = require('crypto');
 const { COLLECTIONS } = require('../repository.js');
+const { rankBoundaryHash } = require('../../lib/server/services/rank-read-query.js');
 const { isSettled, seasonVersionOf, anchorOf } = require('../../lib/server/services/season-points.js');
 const {
   EVENT_STATUS, MATCH_TYPE, RATING_POOL, TRAINING_SIGNUP_STATUS, TRAINING_STATUS,
@@ -56,10 +56,6 @@ function keywordVariants(keyword) {
   return out;
 }
 
-function boundaryHash(row) {
-  return createHash('sha256').update(JSON.stringify([row.nickName || '', row.realName || ''])).digest('hex').slice(0, 16);
-}
-
 function signature(scope, kind, options) {
   if (kind === 'rating') {
     return JSON.stringify([scope.schoolId, scope.association, options.pool, options.gender || '', options.keyword || '']);
@@ -70,8 +66,8 @@ function signature(scope, kind, options) {
     season.resetTime || '']);
 }
 
-function encodeCursor({ sig, key, boundary }) {
-  return encodeURIComponent(JSON.stringify({ v: 1, q: sig, k: key, b: boundaryHash(boundary) }));
+function encodeCursor({ sig, key, boundary }, options) {
+  return encodeURIComponent(JSON.stringify({ v: 1, q: sig, k: key, b: rankBoundaryHash(boundary, options) }));
 }
 
 function decodeCursor(cursor, sig, length, stringIndexes = []) {
@@ -360,7 +356,7 @@ async function readRatingPage(db, command, scope, options = {}) {
       { ...query, onlyUserId: cursor.k[cursor.k.length - 1] })
       .match({ userId: cursor.k[cursor.k.length - 1] }).limit(1).project(RATING_OUTPUT).end());
     const boundary = boundaryRows[0];
-    if (!boundary || boundaryHash(boundary) !== cursor.b
+    if (!boundary || rankBoundaryHash(boundary, query) !== cursor.b
       || compareQueryKey(ratingKey(boundary), cursor.k, RATING_FIELDS) !== 0) {
       return { resetRequired: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
     }
@@ -375,7 +371,7 @@ async function readRatingPage(db, command, scope, options = {}) {
   const page = fetched.slice(0, limit);
   const hasMore = fetched.length > limit;
   const nextCursor = hasMore && page.length
-    ? encodeCursor({ sig, key: ratingKey(page[page.length - 1]), boundary: page[page.length - 1] })
+    ? encodeCursor({ sig, key: ratingKey(page[page.length - 1]), boundary: page[page.length - 1] }, query)
     : '';
   if (page.length === 0) {
     if (!cursor) return { rows: [], total: 0, hasMore: false, nextCursor: '' };
@@ -483,13 +479,20 @@ function pointsBase(db, command, scope, options, materialized) {
   const association = String(options.association || scope.association || '');
   const match = { schoolId: scope.schoolId, status: 'active' };
   if (options.onlyUserId) match.userId = options.onlyUserId;
-  let query = db.collection(COLLECTIONS.schoolMembers).aggregate()
-    .match(match)
-    .lookup({ from: COLLECTIONS.users, localField: 'userId', foreignField: '_id', as: 'account' })
-    .unwind('$account')
-    .match({ 'account.platformStatus': 'active', 'account.primarySchoolId': scope.schoolId });
+  if (options.userIds) {
+    delete match.status;
+    match.userId = _.in(options.userIds);
+  }
+  const pointsPath = 'seasonPointsByAssociation.' + association;
+  if (materialized) match[pointsPath] = _.gt(0);
+  let query = db.collection(COLLECTIONS.schoolMembers).aggregate().match(match);
+  if (!options.userIds) {
+    query = query.lookup({ from: COLLECTIONS.users, localField: 'userId', foreignField: '_id', as: 'account' })
+      .unwind('$account')
+      .match({ 'account.platformStatus': 'active', 'account.primarySchoolId': scope.schoolId });
+  }
   if (materialized) {
-    query = query.addFields({ points: $.ifNull(['$seasonPointsByAssociation.' + association, 0]) });
+    query = query.addFields({ points: '$' + pointsPath });
   } else {
     const resetTime = validResetTime(options.season && options.season.resetTime)
       ? new Date(options.season.resetTime).toISOString()
@@ -502,6 +505,7 @@ function pointsBase(db, command, scope, options, materialized) {
       pool: _.neq(RATING_POOL.DOUBLES),
     };
     if (options.onlyUserId) eventMatch['results.userId'] = options.onlyUserId;
+    if (options.userIds) eventMatch['results.userId'] = _.in(options.userIds);
     let events = $.pipeline().match(eventMatch);
     if (resetTime) {
       events = events
@@ -527,6 +531,7 @@ function pointsBase(db, command, scope, options, materialized) {
       attendanceStatus: ATTENDANCE_STATUS.CONFIRMED,
     };
     if (options.onlyUserId) regMatch.userId = options.onlyUserId;
+    if (options.userIds) regMatch.userId = _.in(options.userIds);
     let registrations = $.pipeline().match(regMatch);
     if (!options.onlyUserId) {
       registrations = registrations.match(_.expr($.eq(['$userId', '$$userId'])));
@@ -561,6 +566,7 @@ function pointsBase(db, command, scope, options, materialized) {
         $.size('$trainingFacts'),
       ]) });
   }
+  if (options.userIds) return query.project({ _id: 0, userId: 1, points: 1 });
   const names = options.keyword ? searchNameExpressions($, options) : null;
   return query
     .match({ points: _.gt(0) })
@@ -585,6 +591,7 @@ function pointsRankGroup($, rows, keyword) {
 }
 
 async function readPointsPosition(db, command, scope, options = {}) {
+  if (options.season?.pointsKnownEmpty && isSettled(options.season)) return null;
   const query = { ...options, keyword: '' };
   const materialized = await materializedPointsFresh(db, command, scope, query);
   const fetched = rowsOf(await pointsBase(db, command, scope,
@@ -602,13 +609,16 @@ async function readPointsPage(db, command, scope, options = {}) {
   const sig = signature(scope, 'points', query);
   const cursor = query.cursor ? decodeCursor(query.cursor, sig, POINTS_FIELDS.length, [1]) : null;
   if (query.cursor && !cursor) return { invalidCursor: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
+  if (query.season?.pointsKnownEmpty && isSettled(query.season)) {
+    return { ...(cursor ? { resetRequired: true } : {}), rows: [], total: 0, hasMore: false, nextCursor: '' };
+  }
   const materialized = await materializedPointsFresh(db, command, scope, query);
   if (cursor) {
     const boundaryRows = rowsOf(await pointsBase(db, command, scope,
       { ...query, onlyUserId: cursor.k[1] }, materialized)
       .match({ userId: cursor.k[1] }).limit(1).project(POINTS_OUTPUT).end());
     const boundary = boundaryRows[0];
-    if (!boundary || boundaryHash(boundary) !== cursor.b
+    if (!boundary || rankBoundaryHash(boundary, query) !== cursor.b
       || compareQueryKey(pointsKey(boundary), cursor.k, POINTS_FIELDS) !== 0) {
       return { resetRequired: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
     }
@@ -622,7 +632,7 @@ async function readPointsPage(db, command, scope, options = {}) {
   const page = fetched.slice(0, limit);
   const hasMore = fetched.length > limit;
   const nextCursor = hasMore && page.length
-    ? encodeCursor({ sig, key: pointsKey(page[page.length - 1]), boundary: page[page.length - 1] })
+    ? encodeCursor({ sig, key: pointsKey(page[page.length - 1]), boundary: page[page.length - 1] }, query)
     : '';
   if (page.length === 0) {
     if (!cursor) return { rows: [], total: 0, hasMore: false, nextCursor: '' };
@@ -673,4 +683,8 @@ module.exports = {
   readRatingByUser,
   readPointsPage,
   readPointsPosition,
+  readPointsByUsers: async (db, command, scope, options) => {
+    if (!options.userIds.length) return [];
+    return rowsOf(await pointsBase(db, command, scope, options, false).end());
+  },
 };

@@ -84,6 +84,7 @@ test('受范围仓储的集合方法面就是约定的那一套（钉住契约�
     // 赛事 / 学院赛列表下推（2026-10-29 第十二轮审计）：范围 + 状态 + 时间区间 +
     // 排序 + offset 分页一起交给数据库，两端同一份实现（event-list-page.js）。
     if (key === 'events' || key === 'collegeEvents') expected = [...expected, 'listPage'];
+    if (key === 'events') expected = [...expected, 'hasFinished'];
     if (key === 'memberships') expected = [...expected, 'listCollegeMembers'];
     if (key === 'associationGroupMembers') expected = [...expected, 'listGroupPage', 'listByGroup'];
     if (key === 'teamEvents') expected = [...expected, 'homeSummary', 'listPage'];
@@ -93,7 +94,7 @@ test('受范围仓储的集合方法面就是约定的那一套（钉住契约�
       expected = [...expected, 'listByUser'];
     }
     // 训练报名还要「按训练取」（一场训练几十条，集合只增不减，第三轮 X-8）。
-    if (key === 'trainingRegistrations') expected = [...expected, 'listByTraining'];
+    if (key === 'trainingRegistrations') expected = [...expected, 'listByTraining', 'hasConfirmed', 'confirmedPage'];
     // 评级表（2026-10-23 方案 A 第 2 步）：榜单要「按 elo 前 N」、个人主页要
     // 「我在同项目排第几」，三个方法把条件、排序、计数一起下推。
     if (key === 'memberRatings') {
@@ -113,7 +114,7 @@ test('受范围仓储的集合方法面就是约定的那一套（钉住契约�
       // countDirectory（2026-10-29 第十一轮审计 P2-9）：与 listDirectoryPage 同一套
       // 过滤的聚合计数，供首页概况与身份页总数使用，替掉「拉全量再数长度」。
       expected = [...expected, 'listDirectoryPage', 'countDirectory', 'listByStatus', 'countByStatus', 'listByStudentId',
-        'listPointsPage', 'getPointsPosition'];
+        'listPointsPage', 'getPointsPosition', 'pointsRebuildPage', 'readPointsByUsers'];
     }
     if (key === 'teams' || key === 'teamEvents') expected = [...expected, 'listByIds'];
     if (key === 'teamMembers') expected = [...expected, 'listByUser', 'listByTeams'];

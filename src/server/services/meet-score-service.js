@@ -46,7 +46,7 @@ const { matchesOf, roundNoOf } = require('./meet-advance-service.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const { collegeKey } = require('../../shared/utils/school.js');
 const {
-  updateMeetStandings, changedStandingCollegeCount, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment,
+  updateMeetStandings, changedStandingCollegeCount, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment, canOfficiate,
 } = require('./meet-consistency.js');
 const { runVersionedBatchJob } = require('./versioned-batch-job.js');
 const { meetReadable, canManageMeet, canPublishMeetResult } = require('./meet-permission.js');
@@ -284,8 +284,8 @@ async function getMeetSessionScores(payload = {}, ctx) {
   // 本项目有哪些场次：判「我被指派到本项目任一场次」用（连续几个项目同一批裁判
   // 时不逐场指派，按项目内默认就是同一组人）。
   const eventSessions = new Map(sessions.map(item => [item._id, item]));
-  const authorized = isAdmin || myAssignments.some(row => row.status === 'active' && row.judgeId === ctx.actorId
-    && isCurrentJudgeAssignment(eventSessions.get(row.sessionKey), row));
+  const authorized = isAdmin || myAssignments.some(row =>
+    canOfficiate(ctx, eventSessions.get(row.sessionKey), row));
   if (!authorized) {
     return ok({ session: { sessionKey, eventKey: session.eventKey }, items: [], canEnter: false });
   }
@@ -361,7 +361,7 @@ async function getMeetSessionScores(payload = {}, ctx) {
       judgeId, name: `${judgeNameById.get(judgeId) || judgeId}（已撤换）`, revoked: true,
     })),
   ];
-  const selfJudgeId = (isCurrentJudgeAssignment(session, assignment) && assignment.status === 'active')
+  const selfJudgeId = canOfficiate(ctx, session, assignment)
     ? ctx.actorId : '';
 
   return ok({
@@ -371,7 +371,7 @@ async function getMeetSessionScores(payload = {}, ctx) {
       judges, selfJudgeId,
     },
     items: own,
-    canEnter: isAdmin || (isCurrentJudgeAssignment(session, assignment) && assignment.status === 'active'),
+    canEnter: isAdmin || Boolean(selfJudgeId),
   });
 }
 
@@ -410,7 +410,7 @@ async function saveMeetJudgeScore(payload = {}, ctx) {
       meetJudgeKey(ctx.meetId, sessionKey, ctx.actorId),
     );
     const isAdmin = canPublishMeetResult(ctx);
-    if (!isAdmin && (!isCurrentJudgeAssignment(session, assignment) || assignment.status !== 'active')) {
+    if (!isAdmin && !canOfficiate(ctx, session, assignment)) {
       return refused('你不是该场次的裁判');
     }
     const judgeId = isAdmin && payload.judgeId ? String(payload.judgeId) : ctx.actorId;
@@ -444,7 +444,7 @@ async function saveMeetJudgeScore(payload = {}, ctx) {
     await tx.sportsMeetScores.set(key, doc);
     // 写下第一条成绩就意味着比赛开始了：顺手把届次与场次从「未开始」推进到「进行中」
     await startMeetByScore(tx, ctx, session);
-    await touchEvent(tx, session.eventKey);
+    await touchEvent(tx, session.eventKey, { lockEntries: true });
     return ok({ score: { entryKey, sessionKey, judgeId, text: normalized.text, state: doc.state } });
   });
 }
@@ -468,7 +468,7 @@ async function submitMeetJudgeScore(payload = {}, ctx) {
       || !entry || entry.eventKey !== session.eventKey || entry.status !== 'approved'
       || ((session.entryKeys || []).length && !session.entryKeys.includes(entryKey))) return refused('场次或参赛名单已变化');
     const assignment = await tx.sportsMeetJudgeAssignments.getById(meetJudgeKey(fresh.meetId, sessionKey, judgeId));
-    if (!isCurrentJudgeAssignment(session, assignment) || (!isAdmin && assignment.status !== 'active')) {
+    if (!isCurrentJudgeAssignment(session, assignment) || (!isAdmin && !canOfficiate(fresh, session, assignment))) {
       return refused('你不是该场次的有效裁判');
     }
     const event = await tx.sportsMeetEvents.getById(session.eventKey);
@@ -484,7 +484,7 @@ async function submitMeetJudgeScore(payload = {}, ctx) {
     await tx.sportsMeetScores.set(key, { ...current, state: SCORE_STATE.SUBMITTED, updatedAt: now });
     // 存量数据可能先有草稿分、届次仍是 scheduled（开赛前录的）：提交这一步补上开赛
     await startMeetByScore(tx, fresh, session);
-    await touchEvent(tx, session.eventKey);
+    await touchEvent(tx, session.eventKey, { lockEntries: true });
     return ok({ entryKey, sessionKey, state: SCORE_STATE.SUBMITTED });
   });
 }
@@ -881,7 +881,7 @@ async function publishMeetResults(payload = {}, ctx) {
       }
       legacyLatest.push(doc);
     }
-    await touchEvent(tx, eventKey, { bumpMeet: true });
+    await touchEvent(tx, eventKey, { bumpMeet: true, lockEntries: true });
     const now = toIso(fresh.now);
     const maxPrevVersion = Math.max(
       latest ? Number(latest.version) || 0 : 0,
@@ -1081,6 +1081,7 @@ async function getPublishedResults(payload = {}, ctx) {
   for (const row of await ctx.repo.forMeet(scope).sportsMeetColleges.list()) {
     if (row && row.schoolId === ctx.schoolId) collegeName.set(row.collegeId, row.name || row.collegeId);
   }
+  // 产品口径 D95：公示使用账号昵称，注册时沿用实名的昵称也原样展示。
   const nickOf = new Map();
   // 【为什么要批读】（2026-10-23 第三轮审查 X-4）
   // 原先是逐人 `users.getById`：一届成绩明细去重后 1500~2500 个编号，
@@ -1200,6 +1201,7 @@ async function listMeetPublishedResults(payload = {}, ctx) {
       }
     }
   }
+  // 同单项公示：保留注册昵称的原貌，包括默认昵称。
   const nickOf = new Map();
   const userIds = payload.metadataOnly ? [] : [...new Set([...resolvedByDoc.values()].flat()
     .flatMap((row) => (Array.isArray(row.userIds) ? row.userIds : [])))];

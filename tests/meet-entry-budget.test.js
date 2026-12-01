@@ -186,6 +186,7 @@ test('20 人多人协作组：撤回不超事务预算，意向回到待选拔',
     { eventKey, userIds: studentIds }, await ctxOf(repo, 'u_lead', meetId),
   );
   assert.equal(submitted.ok, true, submitted.message);
+  assert.ok(probe.stats.peak <= CLOUD_TX_BUDGET, '满员个人兼项名单提交须满足云端事务预算');
 
   probe.reset();
   const withdrawn = await reg.withdrawMeetCollegeEntry(

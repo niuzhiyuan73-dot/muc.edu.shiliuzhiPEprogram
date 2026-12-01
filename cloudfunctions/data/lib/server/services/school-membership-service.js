@@ -7,6 +7,7 @@ const {
 } = require('./school-permission.js');
 const { buildSchoolApplication, buildSchoolAccount } = require('./school-member.js');
 const { buildProfilePatch } = require('../../shared/services/profile.js');
+const { POINTS_MAP_FIELD, ANCHOR_MAP_FIELD, VERSION_FIELD, UPDATED_FIELD } = require('./season-points.js');
 const { accountDirectoryFields } = require('./account-directory.js');
 const { allAssociations } = require('../../shared/utils/associations.js');
 const { detachUserFromTeams } = require('./team-service.js');
@@ -108,6 +109,13 @@ async function revokeMeetAuthorizations(repo, { schoolId, userId, actorId, now }
   return { leads, meets };
 }
 
+// 学籍键跨转校往返复用。仅继承赛季物化列，审批、身份与转校字段由新申请生成。
+function retainSeasonPoints(application, previous) {
+  for (const field of [POINTS_MAP_FIELD, ANCHOR_MAP_FIELD, VERSION_FIELD, UPDATED_FIELD]) {
+    if (previous && Object.prototype.hasOwnProperty.call(previous, field)) application[field] = previous[field];
+  }
+}
+
 function createSchoolHandlers({ claimKey }) {
   const refused = (message) => ({ ok: false, account: null, message });
   const freshContext = (tx, ctx) => buildSchoolContext({ repo: tx, actorId: ctx.actorId,
@@ -188,6 +196,7 @@ function createSchoolHandlers({ claimKey }) {
       if (previous && previous.status === 'pending' && previous.collegeId === application.collegeId && previous.studentId === application.studentId) {
         return { ok: true, account: previous, message: '' };
       }
+      retainSeasonPoints(application, previous);
       application.revision = Number(previous && previous.revision || 0) + 1;
       await tx.schoolMembers.set(application._id, application);
       await tx.audit.append({ _id: `apply_${application._id}_${application.revision}`, action: 'applySchoolMembership', schoolId: fresh.schoolId,
@@ -341,6 +350,7 @@ function createSchoolHandlers({ claimKey }) {
         await tx.schoolMembers.set(refreshed._id, refreshed);
         return { ok: true, account: refreshed, message: '' };
       }
+      retainSeasonPoints(application, previous);
       application.revision = Number((previous && previous.revision) || 0) + 1;
       await tx.schoolMembers.set(application._id, application);
       await tx.audit.append({ _id: `transfer_apply_${application._id}_${application.revision}`,

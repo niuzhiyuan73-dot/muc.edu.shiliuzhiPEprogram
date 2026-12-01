@@ -215,8 +215,8 @@ module.exports = {
       if (!payload) return undefined;
       this.trainingRequestId = this.trainingRequestId || `at_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       return this.writeSub(() => this.api.publishTraining({ requestId: this.trainingRequestId, ...payload }),
-        '训练已发布', () => this.loadTrainings()).then(() => {
-        if (!this.data.error) this.setData({ showTrainingCreate: false });
+        '训练已发布', () => this.loadTrainings()).then(saved => {
+        if (saved) this.setData({ showTrainingCreate: false });
       });
     },
 
@@ -255,8 +255,8 @@ module.exports = {
       if (!payload) return undefined;
       return this.writeSub(() => this.api.updateTraining({
         trainingId, ...payload, expectedRevision: this.data.trainingEditRevision,
-      }), '训练已更新', () => this.loadTrainings()).then(() => {
-        if (!this.data.error) this.setData({ editingTrainingId: '' });
+      }), '训练已更新', () => this.loadTrainings()).then(saved => {
+        if (saved) this.setData({ editingTrainingId: '' });
       });
     },
 
@@ -285,7 +285,9 @@ module.exports = {
 
     /** 拉详情与名单；写操作后重进也会走这里 */
     loadTrainingDetail(trainingId) {
-      if (!trainingId || !this.api) return Promise.resolve();
+      if (this.destroyed || !trainingId || !this.api) return Promise.resolve();
+      const seq = this.trainingDetailSeq = (this.trainingDetailSeq || 0) + 1;
+      const stale = () => this.destroyed || seq !== this.trainingDetailSeq || this.data.openTrainingId !== trainingId;
       this.setData({
         openTrainingId: trainingId, trainingDetail: null, trainingDetailError: '',
         trainingRoster: [], trainingDetailLoading: true,
@@ -295,7 +297,7 @@ module.exports = {
         this.api.getTraining({ trainingId }),
         this.api.listTrainingRegistrations({ trainingId }),
       ]).then(([detail, roster]) => {
-        if (this.data.openTrainingId !== trainingId) return;
+        if (stale()) return;
         this.setData({
           trainingDetailLoading: false,
           trainingDetail: detail && detail.ok ? detail : null,
@@ -303,6 +305,7 @@ module.exports = {
           trainingRoster: this.describeRoster(roster),
         });
       }).catch((err) => {
+        if (stale()) return;
         this.setData({ trainingDetailLoading: false, trainingDetailError: err.message || '训练详情读取失败' });
       });
     },
@@ -408,7 +411,7 @@ module.exports = {
         () => call({ trainingId, userId: action.userId, reason }),
         action.kind === 'reject' ? '已退回该签到' : '已撤销确认',
         () => this.reloadTrainingDetail(trainingId))
-        .then(() => { if (!this.data.error) this.setData({ approvalAction: null, approvalReason: '' }); });
+        .then(saved => { if (saved) this.setData({ approvalAction: null, approvalReason: '' }); });
     },
 
     /** 详情内的写操作后：列表（人数 / 状态会变）与当前详情一起重拉 */

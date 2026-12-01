@@ -27,7 +27,7 @@ const trainingHandlers = require('../src/server/services/association-training-se
 const rankHandlers = require('../src/server/services/school-rank-service');
 const eventHandlers = require('../src/server/services/school-event-service');
 const seasonPoints = require('../src/server/services/season-points');
-const { schoolMemberKey, scopeKey, memberRatingKey } = require('../src/shared/utils/school');
+const { schoolMemberKey, scopeKey, memberRatingKey, trainingRegistrationKey } = require('../src/shared/utils/school');
 const { EVENT_STATUS, MATCH_TYPE } = require('../src/shared/utils/constants');
 
 const HANDLERS = { ...trainingHandlers, ...rankHandlers, ...eventHandlers };
@@ -129,6 +129,101 @@ async function confirmedCheckIn(repo, token, { startAt, now } = {}) {
 }
 
 const memberRow = async (repo) => repo.schoolMembers.getById(schoolMemberKey('demo_muc_member', 'muc'));
+
+test('首次空积分榜只探测积分来源，随后按已结算零分返回', async () => {
+  const repo = fixture();
+  const counts = trackReads(repo);
+  const raw = repo.forScope;
+  let probes = 0;
+  repo.forScope = (scope) => {
+    const scoped = raw(scope);
+    for (const [collection, method] of [['events', 'hasFinished'], ['trainingRegistrations', 'hasConfirmed']]) {
+      const original = scoped[collection][method];
+      scoped[collection][method] = (...args) => { probes += 1; return original(...args); };
+    }
+    return scoped;
+  };
+  const first = await call(repo, 'getSchoolMemberStats', { top: 5 });
+  const second = await call(repo, 'getSchoolMemberStats', { top: 5 });
+  assert.equal(first.total, 0);
+  assert.deepEqual(first, second);
+  assert.equal(probes, 2);
+  assert.deepEqual(counts, { events: 0, trainings: 0, registrations: 0, memberRows: 0 });
+  const season = await repo.seasons.getById(scopeKey(SCOPE));
+  assert.equal(season.pointsKnownEmpty, true);
+  assert.equal(season.pointsSettledVersion, season.version);
+  await confirmedCheckIn(repo, 'empty-first', { startAt: at(HOUR) });
+  assert.equal((await call(repo, 'getSchoolMemberStats', { top: 5 })).top[0].points, 1);
+});
+
+test('无赛季文档但已有事实的榜单保留重建进度，第一页面仍按事实显示', async () => {
+  const repo = fixture();
+  for (let i = 0; i < 26; i += 1) {
+    const userId = `aaa_${String(i).padStart(2, '0')}`;
+    const memberId = schoolMemberKey(userId, SCOPE.schoolId);
+    await repo.schoolMembers.set(memberId, { _id: memberId, schoolId: SCOPE.schoolId, userId, status: 'active' });
+  }
+  await repo.events.set('ev_existing', {
+    _id: 'ev_existing', ...SCOPE, status: EVENT_STATUS.FINISHED, matchType: MATCH_TYPE.SINGLES,
+    level: 3, finishedAt: at(-HOUR), results: [{ userId: 'demo_muc_member', placement: 1 }],
+  });
+  const first = await call(repo, 'getSchoolMemberStats', { top: 5 });
+  assert.equal(first.top[0].points, 22);
+  const pending = await repo.seasons.getById(scopeKey(SCOPE));
+  assert.ok(pending.pointsRebuild.afterId);
+  assert.notEqual(pending.pointsSettledVersion, pending.version);
+  assert.deepEqual(await call(repo, 'getSchoolMemberStats', { top: 5 }), first);
+  const finished = await repo.seasons.getById(scopeKey(SCOPE));
+  assert.equal(finished.pointsRebuild, null);
+  assert.equal(finished.pointsSettledVersion, finished.version);
+});
+
+test('取消大训练只撤一页签到，重复取消不推进，积分榜继续剩余的页', async () => {
+  const repo = fixture();
+  const trainingId = await confirmedCheckIn(repo, 'cancel-many', { startAt: at(HOUR) });
+  const memberIds = [];
+  for (let i = 0; i < 26; i += 1) {
+    const userId = `cancel_bulk_${String(i).padStart(2, '0')}`;
+    memberIds.push(userId);
+    const memberId = schoolMemberKey(userId, SCOPE.schoolId);
+    await repo.schoolMembers.set(memberId, { _id: memberId, schoolId: SCOPE.schoolId, userId, status: 'active' });
+    const regId = trainingRegistrationKey(trainingId, userId, SCOPE);
+    await repo.trainingRegistrations.set(regId, {
+      _id: regId, ...SCOPE, trainingId, userId, signupStatus: 'registered', attendanceStatus: 'confirmed',
+    });
+  }
+  await bumpPointsVersion(repo);
+  await seasonPoints.refreshAssociationPoints(await ctxOf(repo));
+  const counts = trackReads(repo);
+  assert.equal((await call(repo, 'cancelTraining', { trainingId })).ok, true);
+  const pending = await repo.associationTrainings.getById(trainingId);
+  assert.ok(pending.pointsCancellation.afterId);
+  assert.equal((await call(repo, 'cancelTraining', { trainingId })).ok, true);
+  assert.deepEqual(await repo.associationTrainings.getById(trainingId), pending);
+  assert.deepEqual(counts, { events: 0, trainings: 0, registrations: 0, memberRows: 0 });
+  assert.equal((await call(repo, 'getSchoolMemberStats', { top: 5 })).total, 0);
+  const season = await repo.seasons.getById(scopeKey(SCOPE));
+  assert.equal(season.pointsSettledVersion, season.version);
+  for (const userId of memberIds) {
+    const row = await repo.schoolMembers.getById(schoolMemberKey(userId, SCOPE.schoolId));
+    assert.equal(row.seasonPointsByAssociation.pkb, 0);
+  }
+});
+
+test('取消未结算赛季的训练后，由积分榜续做事实重建', async () => {
+  const repo = fixture();
+  const trainingId = await confirmedCheckIn(repo, 'cancel-dirty', { startAt: at(HOUR) });
+  await bumpPointsVersion(repo);
+  const counts = trackReads(repo);
+  assert.equal((await call(repo, 'cancelTraining', { trainingId })).ok, true);
+  assert.deepEqual(counts, { events: 0, trainings: 0, registrations: 0, memberRows: 0 });
+  assert.equal((await memberRow(repo)).seasonPointsByAssociation.pkb, 1);
+  assert.equal((await call(repo, 'getSchoolMemberStats', { top: 5 })).total, 0);
+  assert.equal((await memberRow(repo)).seasonPointsByAssociation.pkb, 0);
+  const season = await repo.seasons.getById(scopeKey(SCOPE));
+  assert.equal(season.pointsSettledVersion, season.version);
+  assert.equal(season.pointsRebuild, null);
+});
 
 test('签到确认后积分落到会员行，榜单命中物化值且不再读三份事实', async () => {
   const repo = fixture();

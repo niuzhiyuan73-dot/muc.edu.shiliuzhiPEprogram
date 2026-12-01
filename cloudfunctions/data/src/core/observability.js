@@ -35,7 +35,7 @@ function runWithTrace(meta, fn) {
   return traceStorage.run(store, () => fn(store));
 }
 
-function recordTxMetrics({ reads = 0, writes = 0, retries = 0 } = {}) {
+function recordTxMetrics({ reads = 0, writes = 0, retries = 0, maxTxOps } = {}) {
   const store = traceStorage.getStore();
   if (!store) return;
   const r = Number(reads) || 0;
@@ -44,7 +44,8 @@ function recordTxMetrics({ reads = 0, writes = 0, retries = 0 } = {}) {
   store.txReads += r;
   store.txWrites += w;
   store.txRetries += Number(retries) || 0;
-  if (r + w > store.maxTxOps) store.maxTxOps = r + w;
+  const peak = maxTxOps === undefined ? r + w : maxTxOps;
+  if (peak > store.maxTxOps) store.maxTxOps = peak;
 }
 
 function getTraceMetrics() {

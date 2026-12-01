@@ -303,6 +303,7 @@ Page(withDetailExperience({
     try {
       const result = await space.forScope(this.scope)[action](payload);
       if (!result || result.ok !== true) {
+        if (action === 'drawTeamEvent') await this.refresh();
         this.setData({
           busy: false,
           notice: (result && result.message) || '操作失败',
@@ -315,6 +316,7 @@ Page(withDetailExperience({
       return result;
     } catch (err) {
       console.error(`[team-event-detail] ${action} 失败`, err);
+      if (action === 'drawTeamEvent') await this.refresh();
       this.setData({ busy: false, notice: '操作失败，请稍后重试', noticeError: true });
       return undefined;
     }

@@ -7132,6 +7132,31 @@ test('协会空间 —— 训练页签：负责人发布，会员报名与取消
   }
 });
 
+test('协会空间展开新训练后忽略旧详情错误，卸载后忽略在途写回执', async () => {
+  const page = instantiate(spacePanelConfig);
+  let rejectOld;
+  page.api = {
+    getTraining: ({ trainingId }) => trainingId === 'a'
+      ? new Promise((_, reject) => { rejectOld = reject; })
+      : Promise.resolve({ ok: true, training: { trainingId } }),
+    listTrainingRegistrations: async () => ({ ok: true, members: [] }),
+  };
+  const old = page.loadTrainingDetail('a');
+  await page.loadTrainingDetail('b');
+  rejectOld(new Error('训练 a 读取超时'));
+  await old;
+  assert.equal(page.data.trainingDetail.training.trainingId, 'b');
+  assert.equal(page.data.trainingDetailError, '');
+
+  let completeWrite;
+  const result = new Promise(resolve => { completeWrite = resolve; });
+  const saving = page.writeSub(() => result, '已保存', () => assert.fail('卸载后不应刷新'));
+  page.destroyed = true;
+  page.setData = () => assert.fail('卸载后不应写视图');
+  completeWrite({ ok: true });
+  assert.equal(await saving, false);
+});
+
 test('协会空间 —— 训练签到：本人提交，负责人确认 / 退回（须填原因）', async () => {
   const fx = spaceFixture();
   try {

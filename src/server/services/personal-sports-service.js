@@ -29,7 +29,8 @@ async function authority(ctx) {
       collegeId: owned && owned.status === 'active' && owned.role === 'staff' ? owned.collegeId || '' : '' };
   }));
   const enabled = scopes.filter(Boolean);
-  return { schoolId: ctx.schoolId, userId: ctx.actorId, associations: enabled.map(row => row.association),
+  return { schoolId: ctx.schoolId, userId: ctx.actorId, schoolIdentityVersion: Number(ctx.actor.schoolIdentityVersion || 0),
+    associations: enabled.map(row => row.association),
     managedAssociations: enabled.filter(row => row.managed).map(row => row.association),
     collegeScopes: enabled.filter(row => row.collegeId).map(row => ({ association: row.association, collegeId: row.collegeId })),
     roles: Object.fromEntries(enabled.map(row => [row.association, row.role])), canReviewMembers: canManageMeet(ctx) };

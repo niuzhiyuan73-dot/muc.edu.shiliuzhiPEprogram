@@ -193,12 +193,15 @@ describe('3. 统一内存仓储与云端适配器局部 update / 冲突重试', 
     assert.equal(res.count, 1);
   });
 
-  test('cloud-repo 事务遇 WriteConflict 自动重试并自愈', async () => {
+  test('cloud-repo 独立重试原生事务冲突并记录成功与失败两种路径', async () => {
     let txRuns = 0;
+    let forceConflict = false;
+    const conflict = { code: 'DATABASE_TRANSACTION_CONFLICT' };
     const docs = new Map([['e1', { _id: 'e1', schoolId: 'muc', association: 'pkb', count: 0 }]]);
     const db = {
       command: {},
-      runTransaction: async (fn) => {
+      runTransaction: async (fn, retries) => {
+        assert.equal(retries, 0, 'SDK 内层重试必须关闭');
         txRuns += 1;
         const result = await fn({
           collection: () => ({
@@ -209,20 +212,33 @@ describe('3. 统一内存仓储与云端适配器局部 update / 冲突重试', 
             }),
           }),
         });
-        if (txRuns === 1) {
-          const err = new Error('WriteConflict');
-          err.errCode = 112;
-          throw err;
-        }
+        if (txRuns === 1 || forceConflict) throw conflict;
         return result;
       },
     };
     const repo = createRepo(db);
-    await repo.forScope(SCOPE).transaction(async (tx) => {
+    const run = () => repo.forScope(SCOPE).transaction(async (tx) => {
       await tx.events.update('e1', { count: 1 });
-    }, { baseDelayMs: 0 });
-    assert.equal(txRuns, 2);
+    }, { maxRetries: 1, baseDelayMs: 0 });
+    await runWithTrace({}, async (trace) => {
+      await run();
+      assert.deepEqual(
+        [trace.txCount, trace.txReads, trace.txWrites, trace.txRetries, trace.maxTxOps],
+        [1, 2, 2, 1, 2],
+      );
+    });
     assert.equal(docs.get('e1').count, 1);
+    assert.equal(txRuns, 2);
+
+    forceConflict = true;
+    await runWithTrace({}, async (trace) => {
+      await assert.rejects(run, (err) => err.code === 'TX_CONFLICT' && err.cause === conflict);
+      assert.deepEqual(
+        [trace.txCount, trace.txReads, trace.txWrites, trace.txRetries, trace.maxTxOps],
+        [1, 2, 2, 1, 2],
+      );
+    });
+    assert.equal(txRuns, 4);
   });
 
   test('cloud-repo update 顶层嵌套纯对象自动包裹 cmd.set，点路径保留合并，reads 不残留 rejected Promise', async () => {

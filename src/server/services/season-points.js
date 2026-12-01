@@ -40,7 +40,7 @@
  *
  * 【为什么重算不放在读取里】
  * 读请求写库会把「一次慢读」变成「一次慢读 + N 次写」，并发下还会互相覆盖。
- * 重算只由写路径（`refreshAfterWrite`）执行。
+ * 批次重建由积分写入或积分榜推进，单次请求只处理一页，最后再发布代际。
  *
  * 【为什么只写变化的人】
  * 一次结算若把所有行都重写一遍，就是几百次写。行上**不存版本号**（版本只在
@@ -56,6 +56,7 @@
  */
 
 const { schoolMemberKey, scopeKey } = require('../../shared/utils/school.js');
+const { TRAINING_STATUS } = require('../../shared/utils/constants.js');
 const { collectEventPointFacts } = require('./school-points-service.js');
 const { buildTrainingPointFacts, factsInSeason } = require('./training-points.js');
 const { runVersionedBatchJob } = require('./versioned-batch-job.js');
@@ -107,6 +108,7 @@ const VERSION_FIELD = 'pointsVersionByAssociation';
  * 改字段结构时必须 +1，这是一次性的失效开关，不是计数器。
  */
 const POINTS_SCHEMA = 3;
+const CANCELLATION_BATCH = 24;
 
 /** 赛季文档的写计数器（积分代际）。 */
 function seasonVersionOf(season) {
@@ -166,6 +168,181 @@ async function readSeason(ctx) {
     association: ctx.association, resetTime: null, version: 0, pointsSettledVersion: -1 };
 }
 
+/** 无赛季文档时先探测两类积分来源，已有事实则登记可续做的重建。 */
+async function initializePointsSeason(ctx, season) {
+  const id = scopeKey(ctx);
+  const empty = await hasNoPointSources(ctx);
+  return ctx.repo.transaction(async tx => {
+    // 所有正常积分事实写操作都会同时写赛季文档。它一旦出现，采用事务内读到的版本。
+    const current = await tx.seasons.getById(id);
+    if (current) return current;
+    const next = empty ? emptyPointsSeason(ctx) : {
+      ...season, pointsSettledVersion: -1, pointsRebuild: { afterId: '' },
+    };
+    await tx.seasons.set(id, next);
+    return next;
+  });
+}
+
+async function hasNoPointSources(ctx) {
+  const scope = ctx.repo.forScope(ctx);
+  const [hasEvents, hasTraining] = await Promise.all([
+    scope.events.hasFinished(), scope.trainingRegistrations.hasConfirmed(),
+  ]);
+  return !hasEvents && !hasTraining;
+}
+
+async function proveEmptyPointsBeforeWrite(ctx) {
+  try {
+    const doc = await ctx.repo.seasons.getById(scopeKey(ctx));
+    return !doc && await hasNoPointSources(ctx);
+  } catch (err) {
+    console.error('[season-points] 无法证明首次赛季为空', err && err.message);
+    return false;
+  }
+}
+
+function emptyPointsSeason(ctx) {
+  return {
+    _id: scopeKey(ctx), schoolId: ctx.schoolId, association: ctx.association,
+    anchorTime: null, resetTime: null, seasonNumber: 1, version: 0,
+    pointsSchemaVersion: POINTS_SCHEMA, pointsSettledVersion: 0, pointsKnownEmpty: true,
+  };
+}
+
+async function queueTrainingCancellation(tx, ctx, trainingId) {
+  const id = scopeKey(ctx);
+  const doc = await tx.seasons.getById(id);
+  const season = doc || {
+    _id: id, schoolId: ctx.schoolId, association: ctx.association,
+    anchorTime: null, resetTime: null, seasonNumber: 1, version: 0, pointsSettledVersion: -1,
+  };
+  const version = seasonVersionOf(season) + 1;
+  const updatedAt = new Date(ctx.now).toISOString();
+  if (isSettled(season) && season.pointsKnownEmpty) return { queued: false, previous: '' };
+  if (isSettled(season) || season.pointsCancellation) {
+    const previous = season.pointsCancellation || '';
+    await tx.seasons.set(id, { ...season, version, pointsCancellation: trainingId, updatedAt });
+    return { queued: true, previous };
+  }
+  await tx.seasons.set(id, {
+    ...season, version, pointsKnownEmpty: false, pointsRebuild: { afterId: '' }, updatedAt,
+  });
+  return { queued: false, previous: '' };
+}
+
+/** 只修一页已被取消的训练签到。进度与积分在同一事务内写入。 */
+async function resumeTrainingCancellation(ctx, season) {
+  const scope = ctx.repo.forScope(ctx);
+  const trainingId = season.pointsCancellation;
+  const training = await scope.associationTrainings.getById(trainingId);
+  if (!training || !training.pointsCancellation) return season;
+  const { afterId, previous } = training.pointsCancellation;
+  const page = await scope.trainingRegistrations.confirmedPage(trainingId, afterId, CANCELLATION_BATCH + 1);
+  const rows = page.slice(0, CANCELLATION_BATCH);
+  const facts = factsInSeason(buildTrainingPointFacts({
+    trainings: [{ ...training, status: TRAINING_STATUS.FINISHED }], registrations: rows,
+  }), season.resetTime);
+  const id = scopeKey(ctx);
+  const version = seasonVersionOf(season);
+  const association = String(ctx.association);
+  return ctx.repo.transaction(async tx => {
+    const latest = await tx.seasons.getById(id);
+    if (!latest || latest.pointsCancellation !== trainingId || seasonVersionOf(latest) !== version) return latest || season;
+    const scoped = tx.forScope(ctx);
+    const current = await scoped.associationTrainings.getById(trainingId);
+    if (!current?.pointsCancellation || current.pointsCancellation.afterId !== afterId) return latest;
+    const nowIso = new Date(ctx.now).toISOString();
+    const writes = [];
+    for (const fact of facts) {
+      const key = schoolMemberKey(fact.userId, ctx.schoolId);
+      const row = await scoped.schoolMembers.getById(key);
+      if (row && pointsOfRow(row, association) > 0 && anchorOfRow(row, association) === anchorOf(latest)) {
+        writes.push({ key, row, points: pointsOfRow(row, association) - fact.amount });
+      }
+    }
+    for (const { key, row, points } of writes) {
+      await tx.schoolMembers.set(key, pointsPatch(row, association, points, anchorOf(latest), version, nowIso));
+    }
+    const hasMore = page.length > CANCELLATION_BATCH;
+    const pending = hasMore ? trainingId : previous;
+    await tx.associationTrainings.set(trainingId, {
+      ...current, pointsCancellation: hasMore ? { previous, afterId: rows[rows.length - 1]._id } : null,
+    });
+    if (hasMore) return latest;
+    const next = { ...latest, pointsCancellation: pending, updatedAt: nowIso };
+    if (!pending) next.pointsSettledVersion = version;
+    await tx.seasons.set(id, next);
+    return next;
+  });
+}
+
+function pointsPatch(row, association, points, anchor, version, nowIso) {
+  return {
+    ...row,
+    [POINTS_MAP_FIELD]: { ...((row && row[POINTS_MAP_FIELD]) || {}), [association]: Math.max(0, points) },
+    [ANCHOR_MAP_FIELD]: { ...((row && row[ANCHOR_MAP_FIELD]) || {}), [association]: anchor },
+    [VERSION_FIELD]: { ...((row && row[VERSION_FIELD]) || {}), [association]: version },
+    [UPDATED_FIELD]: nowIso,
+  };
+}
+
+/** 脏赛季分批按会员重建，完成最后一页后才允许榜单采用物化值。 */
+async function resumePointsRebuild(ctx, season) {
+  const { afterId } = season.pointsRebuild;
+  const scope = ctx.repo.forScope(ctx);
+  const page = await scope.schoolMembers.pointsRebuildPage(afterId, CANCELLATION_BATCH + 1);
+  const rows = page.slice(0, CANCELLATION_BATCH);
+  const facts = await scope.schoolMembers.readPointsByUsers(season, rows.map(row => row.userId).filter(Boolean));
+  const totals = new Map(facts.map(row => [row.userId, row.points]));
+  const id = scopeKey(ctx);
+  const version = seasonVersionOf(season);
+  const association = String(ctx.association);
+  return ctx.repo.transaction(async tx => {
+    const latest = await tx.seasons.getById(id);
+    if (!latest || latest.pointsRebuild?.afterId !== afterId || seasonVersionOf(latest) !== version) return latest || season;
+    const scoped = tx.forScope(ctx);
+    const writes = [];
+    const anchor = anchorOf(latest);
+    for (const planned of rows) {
+      const row = await scoped.schoolMembers.getById(planned._id);
+      if (!row || !row.userId) continue;
+      const points = totals.get(row.userId) || 0;
+      if (points > 0 || pointsOfRow(row, association) > 0 || anchorOfRow(row, association)) {
+        if (points !== pointsOfRow(row, association) || anchor !== anchorOfRow(row, association)) {
+          writes.push({ row, points });
+        }
+      }
+    }
+    const nowIso = new Date(ctx.now).toISOString();
+    for (const { row, points } of writes) {
+      await tx.schoolMembers.set(row._id, pointsPatch(row, association, points, anchor, version, nowIso));
+    }
+    const hasMore = page.length > CANCELLATION_BATCH;
+    const next = {
+      ...latest, pointsRebuild: hasMore ? { afterId: rows[rows.length - 1]._id } : null, updatedAt: nowIso,
+    };
+    if (!hasMore) {
+      next.pointsSettledVersion = version;
+      next.pointsSchemaVersion = POINTS_SCHEMA;
+    }
+    await tx.seasons.set(id, next);
+    return next;
+  });
+}
+
+async function resumePointsMaintenance(ctx, season) {
+  try {
+    const current = season || await readSeason(ctx);
+    if (current.pointsCancellation) return await resumeTrainingCancellation(ctx, current);
+    if (current.pointsRebuild) return await resumePointsRebuild(ctx, current);
+    return current;
+  } catch (err) {
+    console.error('[season-points] 积分续做失败，保留进度并继续读取积分事实', err && err.message);
+  }
+  return season;
+}
+
 /**
  * 从**已经读出来的**会员行里取积分表（零额外读）。
  *
@@ -211,7 +388,19 @@ function settledPointsOf(season, rows, association) {
 async function refreshAssociationPoints(ctx, options = {}) {
   const scope = ctx.repo.forScope(ctx);
   const association = String(ctx.association);
-  const season = options.season || await readSeason(ctx);
+  let season = options.season || await readSeason(ctx);
+  if (season.pointsCancellation && !options.dryRun) {
+    season = await ctx.repo.transaction(async tx => {
+      const id = scopeKey(ctx);
+      const latest = await tx.seasons.getById(id);
+      if (!latest?.pointsCancellation) return latest || season;
+      const next = {
+        ...latest, version: seasonVersionOf(latest) + 1, pointsCancellation: '', pointsRebuild: { afterId: '' },
+      };
+      await tx.seasons.set(id, next);
+      return next;
+    });
+  }
   const version = seasonVersionOf(season);
   const anchor = anchorOf(season);
 
@@ -345,6 +534,7 @@ async function refreshAssociationPoints(ctx, options = {}) {
       ...(latest || { _id: id, schoolId: ctx.schoolId, association: ctx.association,
         resetTime: null, anchorTime: null, seasonNumber: 1, version: 0 }),
       pointsSettledVersion: version, pointsSchemaVersion: POINTS_SCHEMA, updatedAt: nowIso,
+      pointsRebuild: null,
     });
   });
   return { ok: true, version, written, cleared: writes.filter(item => item.points === 0).length,
@@ -378,14 +568,14 @@ async function refreshAssociationPoints(ctx, options = {}) {
  * @param {{userId:string, delta:number, effectiveAt:(string|null)}} params
  * @returns {Promise<{applied:boolean, needsRefresh:boolean}>}
  */
-async function applyTrainingFactDelta(tx, ctx, { userId, delta, effectiveAt } = {}) {
+async function applyTrainingFactDelta(tx, ctx, { userId, delta, effectiveAt, emptyBeforeWrite } = {}) {
   const amount = Number(delta) || 0;
   if (typeof userId !== 'string' || !userId || amount === 0) {
     return { applied: false, needsRefresh: false };
   }
   const id = scopeKey({ schoolId: ctx.schoolId, association: ctx.association });
   const doc = await tx.seasons.getById(id);
-  const season = doc && doc.schoolId === ctx.schoolId ? doc : null;
+  const season = doc && doc.schoolId === ctx.schoolId ? doc : (!doc && emptyBeforeWrite ? emptyPointsSeason(ctx) : null);
   if (!season || !isSettled(season)) {
     await bumpSeasonVersion(tx, ctx, new Date(ctx.now || Date.now()));
     return { applied: false, needsRefresh: true };
@@ -425,7 +615,7 @@ async function applyTrainingFactDelta(tx, ctx, { userId, delta, effectiveAt } = 
   const version = seasonVersionOf(season) + 1;
   await tx.seasons.set(id, {
     ...season, version, pointsSettledVersion: version,
-    pointsSchemaVersion: POINTS_SCHEMA, updatedAt: nowIso,
+    pointsSchemaVersion: POINTS_SCHEMA, pointsKnownEmpty: false, updatedAt: nowIso,
   });
   return { applied: true, needsRefresh: false };
 }
@@ -435,10 +625,10 @@ async function applyTrainingFactDelta(tx, ctx, { userId, delta, effectiveAt } = 
  * 当赛季已物化且本场获奖人数 ≤ TX_ROWS（25）时，先读后写直接更新获奖者积分并
  * 原子推进代际，避免 finishSchoolEvent 每次整表重读 events/trainings/registrations/schoolMembers。
  */
-async function applyEventFactDelta(tx, ctx, eventDoc) {
+async function applyEventFactDelta(tx, ctx, eventDoc, emptyBeforeWrite = false) {
   const id = scopeKey({ schoolId: ctx.schoolId, association: ctx.association });
   const doc = await tx.seasons.getById(id);
-  const season = doc && doc.schoolId === ctx.schoolId ? doc : null;
+  const season = doc && doc.schoolId === ctx.schoolId ? doc : (!doc && emptyBeforeWrite ? emptyPointsSeason(ctx) : null);
   const now = new Date(ctx.now || Date.now());
   if (!season || !isSettled(season)) {
     await bumpSeasonVersion(tx, ctx, now);
@@ -507,7 +697,7 @@ async function applyEventFactDelta(tx, ctx, eventDoc) {
     ...season,
     version: nextVersion,
     pointsSettledVersion: nextVersion,
-    pointsSchemaVersion: POINTS_SCHEMA,
+    pointsSchemaVersion: POINTS_SCHEMA, pointsKnownEmpty: false,
     updatedAt: nowIso,
   });
   return { applied: true, needsRefresh: false, updated: pendingWrites.length };
@@ -537,30 +727,25 @@ async function bumpSeasonVersion(tx, ctx, now = new Date()) {
     anchorTime: null, resetTime: null, seasonNumber: 1, version: 0, pointsSettledVersion: -1,
   };
   const next = (Number(base.version) || 0) + 1;
-  await tx.seasons.set(id, { ...base, version: next, updatedAt: now.toISOString() });
+  await tx.seasons.set(id, {
+    ...base, version: next, pointsKnownEmpty: false, pointsCancellation: '',
+    pointsRebuild: { afterId: '' },
+    updatedAt: now.toISOString(),
+  });
   return next;
 }
 
 /**
- * 写动作收尾：重算物化积分。
+ * 写动作收尾：推进一页物化积分。
  *
  * 失败**不影响**主流程（事实已经写进库了），只记日志——读取端会因为代际不等而
- * 回退实时聚合，分数仍然正确。下一次写动作会再算一遍。
+ * 回退实时聚合，分数仍然正确。下一次写动作或积分榜继续处理。
  *
  * @param {Object} ctx
  * @returns {Promise<Object|null>}
  */
 async function refreshAfterWrite(ctx) {
-  try {
-    return await refreshAssociationPoints(ctx);
-  } catch (err) {
-    // 不再静默返回 null：把 code 带回调用方与日志，部署后用日志能直接筛出
-    // READ_CAP_EXCEEDED / REFRESH_*，而不是只看到一句「物化失败」。
-    const code = (err && err.code) || 'REFRESH_FAILED';
-    console.error('[season-points] 物化重算失败，读取端将回退实时聚合',
-      code, err && err.message);
-    return { ok: false, code, message: (err && err.message) || '物化重算失败' };
-  }
+  return resumePointsMaintenance(ctx);
 }
 
 module.exports = {
@@ -577,6 +762,10 @@ module.exports = {
   pointsOfRow,
   anchorOfRow,
   readSeason,
+  initializePointsSeason,
+  proveEmptyPointsBeforeWrite,
+  queueTrainingCancellation,
+  resumePointsMaintenance,
   settledPointsOf,
   refreshAssociationPoints,
   applyTrainingFactDelta,

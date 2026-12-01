@@ -28,7 +28,7 @@ const {
   readMeetParticipantCounts, readMeetAwardeeCounts, readMeetOfficialCount,
 } = require('./meet-standing-counts.js');
 const {
-  readRatingPage, readRatingByUser, readPointsPage, readPointsPosition,
+  readRatingPage, readRatingByUser, readPointsPage, readPointsPosition, readPointsByUsers,
 } = require('./rank-page.js');
 const { matchListCommandFilter } = require('../../lib/server/services/match-list-query.js');
 const { applyPatch } = require('../../lib/server/services/patch-utils.js');
@@ -774,6 +774,10 @@ function buildCollections(scope, inTx, cmd) {
       if (inTx) throw new Error('事务内不允许查询积分榜');
       return readPointsPosition(scope, cmd, schoolScope, options);
     },
+    pointsByUsers: (schoolScope, options) => {
+      if (inTx) throw new Error('事务内不允许查询会员积分事实');
+      return readPointsByUsers(scope, cmd, schoolScope, options);
+    },
     meetParticipantCounts: (meetScope) => {
       if (inTx) throw new Error('事务内不允许统计运动会参赛人数');
       return readMeetParticipantCounts(scope, meetScope, cmd);
@@ -1027,26 +1031,32 @@ function createRepo(db) {
   const repo = buildCollections(db, false, db.command);
 
   repo.transaction = async (fn, txOptions = {}) => {
-    let lastStats = { reads: 0, writes: 0 };
-    const { result, retries } = await runTransactionWithRetry(
-      () => db.runTransaction(async (transaction) => {
-        const instrumented = instrumentTransaction(transaction, db.command);
-        lastStats = instrumented.stats;
-        try {
-          return await fn(buildCollections(instrumented.transaction, true, db.command));
-        } finally {
-          if (instrumented.stats.writes >= TX_WARN_WRITES) {
-            console.warn(
-              `[data] 事务操作数告警：写 ${instrumented.stats.writes} 次 / 读 ${instrumented.stats.reads} 次`
-              + `（总操作预算 ${TX_OPERATION_BUDGET}）。`,
-            );
+    const metrics = { reads: 0, writes: 0, retries: 0, maxTxOps: 0 };
+    try {
+      const { result } = await runTransactionWithRetry(async (attempt) => {
+        metrics.retries = attempt;
+        return db.runTransaction(async (transaction) => {
+          const instrumented = instrumentTransaction(transaction, db.command);
+          try {
+            return await fn(buildCollections(instrumented.transaction, true, db.command));
+          } finally {
+            const { reads, writes } = instrumented.stats;
+            metrics.reads += reads;
+            metrics.writes += writes;
+            metrics.maxTxOps = Math.max(metrics.maxTxOps, reads + writes);
+            if (writes >= TX_WARN_WRITES) {
+              console.warn(
+                `[data] 事务操作数告警：写 ${writes} 次 / 读 ${reads} 次`
+                + `（总操作预算 ${TX_OPERATION_BUDGET}）。`,
+              );
+            }
           }
-        }
-      }),
-      txOptions,
-    );
-    recordTxMetrics({ reads: lastStats.reads, writes: lastStats.writes, retries });
-    return result;
+        }, 0); // 禁用 wx-server-sdk 的内置重试，由仓储统一退避并记录重试次数。
+      }, txOptions);
+      return result;
+    } finally {
+      recordTxMetrics(metrics);
+    }
   };
 
   return repo;

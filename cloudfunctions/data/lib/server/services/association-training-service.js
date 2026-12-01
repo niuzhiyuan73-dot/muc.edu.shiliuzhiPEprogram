@@ -50,7 +50,9 @@ const { ATTENDANCE_STATUS } = require('./training-points.js');
 // 积分事实一变就要推赛季代际并重算物化值（2026-10-29 第十三轮，见 season-points.js）。
 // 单人事实（确认 / 撤销 / 移除）走增量：一条事实固定 ±1，直接在第 1 格上加减，
 // 不重算——签到确认是高频动作，整份重算会把读放大搬到写路径。
-const { applyTrainingFactDelta, bumpSeasonVersion, refreshAfterWrite } = require('./season-points.js');
+const { applyTrainingFactDelta, bumpSeasonVersion, proveEmptyPointsBeforeWrite,
+  queueTrainingCancellation, resumePointsMaintenance,
+  refreshAfterWrite } = require('./season-points.js');
 const { checkUgcContent } = require('./ugc-safety.js');
 const { maskPublicNickName } = require('../../shared/utils/privacy-mask.js');
 
@@ -662,20 +664,20 @@ async function cancelTraining(payload = {}, ctx) {
       return { ok: true, training: trainingSummary(doc, fresh.now.getTime()), message: '' };
     }
     const nowIso = iso(fresh.now);
+    const { queued, previous } = await queueTrainingCancellation(tx, fresh, doc._id);
     const next = { ...doc, status: TRAINING_STATUS.CANCELED, canceledAt: nowIso,
       canceledBy: fresh.actorId, cancelReason: reason.value,
-      revision: doc.revision + 1, updatedAt: nowIso };
+      revision: doc.revision + 1, updatedAt: nowIso,
+      ...(queued ? { pointsCancellation: { previous, afterId: '' } } : {}) };
     await tx.associationTrainings.set(next._id, next);
     await tx.audit.append({ _id: trainingAuditKey(doc._id, 'cancelTraining', next.revision),
       action: 'cancelTraining', schoolId: fresh.schoolId, association: fresh.association,
       actorId: fresh.actorId, trainingId: doc._id, reason: reason.value, at: nowIso });
-    // 取消训练会让本条训练下**所有**已确认签到失效（见 training-points.js）：
-    // 积分事实批量消失，代际必须在同一事务里推。
-    await bumpSeasonVersion(tx, fresh, fresh.now);
-    return { ok: true, training: trainingSummary(next, fresh.now.getTime()), message: '' };
+    return { ok: true, training: trainingSummary(next, fresh.now.getTime()), message: '', queued };
   });
-  if (result && result.ok) await refreshAfterWrite(ctx);
-  return ok(result);
+  if (result.queued) await resumePointsMaintenance(ctx);
+  const { queued, ...response } = result;
+  return ok(response);
 }
 
 /** 结束训练：必须已过结束时间；不自动批量确认任何 pending（§6.2） */
@@ -834,7 +836,10 @@ async function removeTrainingRegistration(payload = {}, ctx) {
       reason: reason.value, at: nowIso });
     // 移除「已确认签到」的报名才会撤掉一条积分事实；增量成功时已在事务内原子扣分，
     // 仅在未能增量维护（needsRefresh）时才回退全表重算。
-    if ((reg.attendanceStatus || ATTENDANCE_STATUS.NOT_SUBMITTED) === ATTENDANCE_STATUS.CONFIRMED) {
+    if (reg.attendanceStatus === ATTENDANCE_STATUS.CONFIRMED && training.status === TRAINING_STATUS.CANCELED) {
+      // 只要该训练仍有未完成的撤分，移除其签到就让续做改用事实重算。
+      if (training.pointsCancellation) await bumpSeasonVersion(tx, fresh, fresh.now);
+    } else if (reg.attendanceStatus === ATTENDANCE_STATUS.CONFIRMED) {
       const settled = await applyTrainingFactDelta(tx, fresh, {
         userId: payload.userId, delta: -1,
         effectiveAt: reg.pointEffectiveAt || training.startAt,
@@ -915,6 +920,7 @@ async function confirmTrainingCheckIn(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (typeof payload.trainingId !== 'string' || !payload.trainingId) return ok(refused('缺少训练编号'));
   if (typeof payload.userId !== 'string' || !payload.userId) return ok(refused('缺少目标成员'));
+  const emptyBeforeWrite = canManageAssociationSpace(ctx) && await proveEmptyPointsBeforeWrite(ctx);
   let pointsNeedRefresh = false;
 
   const result = await ctx.repo.transaction(async tx => {
@@ -968,7 +974,7 @@ async function confirmTrainingCheckIn(payload = {}, ctx) {
     // 确认签到 = 多一条 +1 的训练积分事实：同一事务里增量加减（见 season-points.js），
     // 物化值不干净时才退回整次重算。
     const settled = await applyTrainingFactDelta(tx, fresh, {
-      userId: payload.userId, delta: 1, effectiveAt: training.startAt,
+      userId: payload.userId, delta: 1, effectiveAt: training.startAt, emptyBeforeWrite,
     });
     pointsNeedRefresh = settled.needsRefresh;
     return { ok: true, registration: myRegistrationDTO(next),

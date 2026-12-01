@@ -60,7 +60,7 @@ npm run check:cloud-sync  # 只校验不写入；漂移时退出码 1
 |---|---|---|
 | 学校与身份 | 6 | `schools`、`school_associations`、`colleges`、`school_members`、`school_roles`、`student_id_claims` |
 | 账号与角色 | 2 | `users`、`memberships` |
-| 比赛与等级分 | 4 | `matches`、`member_ratings`、`rating_counters`、`pair_counts` |
+| 比赛与等级分 | 5 | `matches`、`member_ratings`、`rating_counters`、`rating_adjustments`、`pair_counts` |
 | 个人赛与公共 | 5 | `events`、`event_signups`、`seasons`、`announcements`、`audit_logs` |
 | 学院赛 | 4 | `college_events`、`college_entries`、`ties`、`lineups` |
 | 实时计分 | 1 | `live_scores` |
@@ -68,30 +68,33 @@ npm run check:cloud-sync  # 只校验不写入；漂移时退出码 1
 | 协会空间 | 5 | `association_groups`、`association_group_members`、`association_notices`、`association_trainings`、`training_registrations` |
 | 跨校邀请赛 | 4 | `exchange_events`、`exchange_invitations`、`exchange_signups`、`exchange_matches` |
 | 运动会 | 15 | `sports_meets` 及其 `_events` / `_colleges` / `_interests` / `_entries` / `_sessions` / `_judge_assignments` / `_scores` / `_publications` / `_result_rows` / `_quota_usage` / `_standings` / `_honors` / `_participant_claims` / `_college_leads` |
-| 已退役 | 1 | `rankings`（旧回放缓存，代码不再读写；建了也不用，可以不建） |
 
-> **`member_ratings` 与 `rating_counters` 是必建的**（Elo 逐场结算改造新增）。
+> `rankings` 是已退役的旧回放缓存，**不在这 53 个里，不要建**。
+
+> **`member_ratings`、`rating_counters`、`rating_adjustments` 是必建的**（Elo 逐场结算改造新增）。
 > 历史上曾因「等级分回放、不落库」而删掉过 `member_ratings`，那一版已经过去，
-> 现在缺这两个集合会在确认比分时直接报「集合不存在」。
+> 现在缺这些集合会在确认比分或管理员调分时直接报「集合不存在」。
 >
 > `live_scores`、`pair_counts`、以及 15 个运动会集合同样是硬依赖。
 > `announcements` 是公共公告（首页与公告中心），与协会内部的 `association_notices` 各自独立。
 
-索引（权限见第四节）：
+索引（权限见第四节）。**完整清单以[数据库索引清单 §6](../docs/数据库索引清单.md) 的 120 条为准**，下表只列最常用的硬依赖：
 
 | 集合 | 字段 | 唯一 |
 |---|---|---|
-| `users` | `openId` | ✅ |
+| `users` | `openId` | —（非唯一；唯一性由确定性 `_id` 保证） |
 | `matches` | `schoolId` + `association` + `status` | — |
-| `matches` | `eventId` / `collegeEventId` / `tieId` | — |
+| `matches` | `eventId` | —（`collegeEventId` / `tieId` 只在内存过滤，不建索引） |
 | `matches` | 比赛列表的时间、赛事、状态及 A/B 参与者分页索引，字段顺序与方向见[数据库索引清单 §2.3](../docs/数据库索引清单.md#23-比赛列表分页索引2026-10-22p-3) | — |
 | `member_ratings` | `schoolId` + `association` | — |
 | `school_members` / `school_roles` / `colleges` | `schoolId` | — |
 | `memberships` / `association_*` / `exchange_*` / `pair_counts` | `schoolId` + `association` | — |
-| `sports_meet_*` | `schoolId` + `meetId` | — |
-| `event_signups` | `eventId` + `userId` | — |
+| `sports_meet_*` | `schoolId` + `meetId` | —（`sports_meet_college_leads` 是学校级，只建 `schoolId`） |
+| `event_signups` | `schoolId` + `association` + `eventId`；按人反查再加 `userId` + `status` | — |
 | `college_entries` / `ties` / `lineups` | `eventId`（大场再加 `round`，排阵再加 `tieId`） | — |
 | `team_event_entries` / `team_matches` / `team_match_stats` | `eventId` | — |
+
+> `users.openId` **不要建唯一索引**：同一 OpenID 历史上可能留下 `u_…` 与 `acc:…` 两条账号，唯一索引会建不起来或阻断历史账号写入；登录查询已按 `_id` 升序取定。
 
 > 团队运动这三个集合的 `eventId` 索引是 2026-10-21 新加的：此前它们没有
 > `listByEvent`，服务只能把历年全部报名 / 比赛 / 统计读回来再在内存里筛本届

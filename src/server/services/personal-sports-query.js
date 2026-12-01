@@ -102,12 +102,14 @@ function queryPlan(source, auth, query = {}) {
       stages.push(['match', expr(or(oneOf('$_id', safeEntryKeys),
         and(eq({ $size: safeEntryKeys }, 0), { $ne: ['$hubEvent.rounds', 'heat_final'] })))]);
     }
-    if (source === 'meetJudge') stages.push(['match', expr(sameJudgeRevision('$judgeAssignmentRevision'))]);
+    const sameSchoolIdentity = field => eq(fallback(field, 0), Number(auth.schoolIdentityVersion || 0));
+    if (source === 'meetJudge') stages.push(['match', expr(and(sameJudgeRevision('$judgeAssignmentRevision'),
+      sameSchoolIdentity('$schoolIdentityVersion')))]);
     if (source === 'judgeDraft') {
       stages.push(...join('sportsMeetJudgeAssignments', 'sessionKey', 'hubAssignment', false, 'sessionKey'));
       stages.push(['match', expr(and(eq('$hubAssignment.schoolId', auth.schoolId), eq('$hubAssignment.meetId', '$meetId'),
         eq('$hubAssignment.eventKey', '$eventKey'), eq('$hubAssignment.judgeId', uid), eq('$hubAssignment.status', 'active'),
-        sameJudgeRevision('$hubAssignment.judgeAssignmentRevision')))]);
+        sameSchoolIdentity('$hubAssignment.schoolIdentityVersion'), sameJudgeRevision('$hubAssignment.judgeAssignmentRevision')))]);
     }
     time = source === 'judgeDraft' ? '$updatedAt' : '$hubSession.startAt';
     id = source === 'judgeDraft' ? '$_id' : '$hubSession._id'; subject = 'hubSession';

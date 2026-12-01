@@ -19,6 +19,7 @@
     </view>
 
     <view wx:if="{{notice}}" class="notice {{noticeError ? 'notice-error' : ''}}">{{notice}}</view>
+    <view wx:if="{{event.status === 'locked' && event.batchDrawPending}}" class="hint-inline">赛程尚未全部生成</view>
 
     <!-- 管理动作：按状态只显示此刻该做的那一个 -->
     <view wx:if="{{managementOpen && canManage && supportsMatchData}}" class="action-bar">
@@ -31,7 +32,7 @@
         wx:if="{{event.status === 'locked'}}"
         class="btn btn-primary"
         bindtap="onDraw"
-      >抽签并生成赛程</view>
+      >{{event.batchDrawPending ? '继续生成赛程' : '抽签并生成赛程'}}</view>
       <view
         wx:if="{{event.format === 'single_elim' && (event.status === 'scheduled' || event.status === 'running') && rounds.length > 0}}"
         class="btn btn-ghost"

@@ -12,6 +12,58 @@ test('10 队足球单循环在云端预算内一次抽出 45 场', async () => {
   assert.equal(f.db.traces.at(-1).length, 98);
 });
 
+test('11 队足球分批抽签中断后恢复已保存签表，只补缺场并禁止重抽', async () => {
+  const f = await fixture({ cloud: true, count: 11, skipDraw: true });
+  const { eventId } = f;
+  f.db.failSet('teamMatches', 27);
+  const interrupted = await f.call('drawTeamEvent', { eventId, seed: 23, seedTeamIds: ['ft4', 'ft2'] });
+  assert.equal(interrupted.ok, false);
+  assert.equal(interrupted.batchDrawPending, true);
+  const event = await f.repo.teamEvents.getById(eventId);
+  const storedPlan = event.batchDrawPlan;
+  assert.equal(storedPlan.seed, 23);
+  assert.deepEqual(storedPlan.seeds, ['ft4', 'ft2']);
+  const partial = await f.matches();
+  assert.equal(partial.length, 26);
+  await f.repo.teamMatches.set(partial[0]._id, { ...partial[0], location: '保留已编辑场地' });
+  const saved = await f.matches();
+  const details = await f.call('getTeamEvent', { eventId });
+  assert.equal(details.event.batchDrawPending, true);
+  assert.deepEqual(details.matches, []);
+  assert.deepEqual((await f.call('listTeamMatches', { eventId })).matches, []);
+
+  // 严格仿真器依次提交事务，使并发的两次请求都使用真实版本栅栏。
+  const tx = f.db.runTransaction;
+  let last = Promise.resolve();
+  f.db.runTransaction = callback => {
+    const pending = last.then(() => tx(callback));
+    last = pending.catch(() => {});
+    return pending;
+  };
+  const resumed = await Promise.all([
+    f.call('drawTeamEvent', { eventId, seed: 888, seedTeamIds: ['ft9'] }),
+    f.call('drawTeamEvent', { eventId, seed: 999, seedTeamIds: ['ft8'] }),
+  ]);
+  assert.equal(resumed.filter(result => result.ok).length, 1);
+  assert.equal(resumed.find(result => result.ok).matchCount, 55);
+  const final = await f.repo.teamEvents.getById(eventId);
+  assert.equal(final.status, 'scheduled');
+  assert.equal(final.batchDrawPending, undefined);
+  assert.equal(final.batchDrawPlan, undefined);
+  assert.deepEqual(final.draw.slots, storedPlan.slots);
+  assert.equal(final.draw.seed, 23);
+
+  const all = new Map((await f.matches()).map(match => [match._id, match]));
+  assert.equal(all.size, 55);
+  for (const match of saved) assert.deepEqual(all.get(match._id), match);
+  const expectedRounds = require('../src/shared/utils/standings').roundRobinRounds(storedPlan.slots);
+  for (const match of all.values()) {
+    assert.deepEqual([match.teamA, match.teamB], expectedRounds[match.round - 1][match.slot]);
+  }
+  assert.equal((await f.call('drawTeamEvent', { eventId })).ok, false);
+  assert.equal((await f.matches()).length, 55);
+});
+
 test('F2 足球结果拒绝空分、非法阶段；0:0、提前决胜的点球总分合法且不叠加进球', () => {
   for (const value of ['', null, true, -1, '1e1', 1.2]) {
     assert.equal(normalizeResult({ regulationScore: { A: value, B: 0 } }, rules, 'round_robin').ok, false);

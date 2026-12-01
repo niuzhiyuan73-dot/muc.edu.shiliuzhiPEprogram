@@ -3,16 +3,13 @@
  * 赛季积分物化回填 · CLI
  * ============================================================
  * 【为什么需要它】`pointsSchemaVersion` 只在写路径落库（结算 / 签到确认 / 取消
- * 训练）。存量赛季没有这个字段，读端会一直判定「未物化」并回退实时聚合——
- * 千人级学校打开一次积分榜就是一次 O(M×(E+R)) 的扫描。部署后必须对每个协会
- * 跑一次本脚本，把这个开关打开。
+ * 训练）。存量赛季没有这个字段时，读端会回退实时聚合。首次上线的空库无需回填。
  *
- * 用法（先 dry-run 看清影响面，再 --apply）：
+ * 用法（云端只读预览，写入流程可在内存演练）：
  *
  *   node tools/backfill-season-points.js --school=muc
- *   node tools/backfill-season-points.js --school=muc --apply
- *   node tools/backfill-season-points.js --school=muc --association=pkb --apply
  *   node tools/backfill-season-points.js --adapter=memory            # 本地演练
+ *   node tools/backfill-season-points.js --adapter=memory --apply    # 本地模拟写入
  *
  * 可选参数：
  *   --school=<id>          必填（--adapter=memory 时缺省 muc）
@@ -20,14 +17,11 @@
  *   --max-read-rows=<n>    整表读上限，默认 200000（离线任务，可高于请求预算）
  *   --max-facts=<n>        单协会签到扫描上限，默认 30000（写入 REFRESH_FACT_MAX）
  *   --adapter=memory       用演示种子在内存里演练，不连云
- *   --apply                真正写库；不带则只打印 planned（dry-run）
+ *   --apply                仅用于内存演练；不带则只打印 planned（dry-run）
  *
  * 云环境凭据（@cloudbase/node-sdk）：
  *   TCB_ENV / TCB_SECRET_ID / TCB_SECRET_KEY，或 CLOUDBASE_ENV 等；
  *   需先 `npm i @cloudbase/node-sdk`（与 tools/backfill-rating-profile.js 相同）。
- *
- * 【验收判据】同一协会连跑两遍 --apply，第二遍的 written 应为 0；
- * 再打开积分榜，`pointsSchemaVersion` 已为 3，读路径不再回退实时聚合。
  *
  * 【为什么先校验学校与协会】拼错一个字母时，四张表都会读成空、待写 0 行，
  * 脚本不报错（failed=0），收尾事务却会给这个不存在的学校**建一条赛季文档**
@@ -60,7 +54,7 @@ function usage() {
   process.stdout.write([
     '赛季积分物化回填（seasons.pointsSchemaVersion / school_members.seasonPointsByAssociation）',
     '',
-    '  node tools/backfill-season-points.js --school=<id> [--association=<id>] [--apply]',
+    '  node tools/backfill-season-points.js --school=<id> [--association=<id>]（只读预览）',
     '  node tools/backfill-season-points.js --adapter=memory [--apply]',
     '',
     '  --school=<id>          必填（memory 适配器缺省 muc）',
@@ -68,7 +62,7 @@ function usage() {
     '  --max-read-rows=<n>    整表读上限，默认 200000',
     '  --max-facts=<n>        单协会签到扫描上限，默认 30000',
     '  --adapter=memory       用演示种子在内存里演练',
-    '  --apply                真正写库（默认只打印 planned）',
+    '  --apply                模拟写入，仅限 --adapter=memory（默认只打印 planned）',
     '',
   ].join('\n'));
 }
@@ -128,6 +122,12 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) { usage(); return; }
   const memory = args.adapter === 'memory';
+  if (args.apply && !memory) {
+    // 云仓储写入使用微信版的 { data } 信封，原生 CloudBase SDK 会把它当作业务字段。
+    console.error('云端写入已停用：本脚本使用的原生 CloudBase SDK 与云仓储写入格式不兼容。请运行只读预览或内存演练。');
+    process.exitCode = 1;
+    return;
+  }
   const schoolId = args.school || (memory ? 'muc' : '');
   if (!schoolId) { usage(); process.exitCode = 1; return; }
 
@@ -181,8 +181,7 @@ async function main() {
 
   for (const association of associations) {
     try {
-      // 真云事务内读缺失文档的语义依赖 SDK（node-sdk 不保证 throwOnNotFound）；
-      // --apply 前先补一条最小赛季文档，避免「学校从未重置过赛季」时整次失败。
+      // 内存写入演练为尚未重置过赛季的协会补一条最小赛季文档。
       if (args.apply) {
         const id = scopeKey({ schoolId, association });
         const season = await repo.seasons.getById(id);

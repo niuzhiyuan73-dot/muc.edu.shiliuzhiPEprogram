@@ -30,7 +30,8 @@ const { legacyActorOf, legacyRoleOf, buildDirectory, actorDirectory } = require(
 const { permissionOf, permissionLabelOf, canSchoolAction } = require('./school-permission.js');
 const { displayRating, adjustMemberRating } = require('./school-rating-service.js');
 const { aggregatePoints, collectEventPointFacts, mountEventPointDeltas } = require('./school-points-service.js');
-const { settledPointsOf, isSettled } = require('./season-points.js');
+const { POINTS_SCHEMA, settledPointsOf, isSettled, initializePointsSeason,
+  proveEmptyPointsBeforeWrite, resumePointsMaintenance } = require('./season-points.js');
 const { buildProjectLeaderboard, sortProjectsForDisplay } = require('../../shared/utils/leaderboard.js');
 const { getPoolRating } = require('../../shared/utils/rating.js');
 const { maskRealName, maskPublicNickName, isPrivacyMaskEnabled } = require('../../shared/utils/privacy-mask.js');
@@ -188,8 +189,9 @@ function defaultSeason(ctx) {
  * @param {Object} ctx
  * @returns {Promise<Object>}
  */
-async function loadSeason(ctx) {
+async function loadSeason(ctx, initializePoints = false) {
   const doc = await ctx.repo.seasons.getById(seasonKeyOf(ctx));
+  if (!doc && initializePoints) return initializePointsSeason(ctx, defaultSeason(ctx));
   if (!doc || !belongsToSchoolScope(doc, ctx)) return defaultSeason(ctx);
   return doc;
 }
@@ -743,13 +745,28 @@ async function getSchoolMemberStats(payload = {}, ctx) {
     // 排完序再给要下发的这几十个人补评级——2000 人的协会从「40 页评级」降到
     // 「2 页批读」。行对象仍是 `memberStatsRow` 的同一形状，客户端不用改。
     const scopeRepo = ctx.repo.forScope(ctx);
-    const season = await loadSeason(ctx);
-    const page = searchPageOf(await scopeRepo.schoolMembers.listPointsPage({
-      season, association: ctx.association, keyword: search ? search.keyword : '',
-      cursor: search ? search.cursor : '', limit: search ? SEARCH_PAGE_SIZE : top,
-      viewerId: ctx.actorId, canSeeAllRealNames: canSeeRealName,
-      privacyMaskEnabled: isPrivacyMaskEnabled(),
-    }));
+    const season = await resumePointsMaintenance(ctx, await loadSeason(ctx, true));
+    const readBoard = async current => {
+      const page = searchPageOf(await scopeRepo.schoolMembers.listPointsPage({
+        season: current, association: ctx.association, keyword: search ? search.keyword : '',
+        cursor: search ? search.cursor : '', limit: search ? SEARCH_PAGE_SIZE : top,
+        viewerId: ctx.actorId, canSeeAllRealNames: canSeeRealName,
+        privacyMaskEnabled: isPrivacyMaskEnabled(),
+      }));
+      const me = !search && page.ok && page.total > 0 && ctx.actorId
+          && !page.rows.some(row => row.userId === ctx.actorId)
+        ? await scopeRepo.schoolMembers.getPointsPosition({
+          season: current, association: ctx.association, userId: ctx.actorId,
+          viewerId: ctx.actorId, canSeeAllRealNames: true, privacyMaskEnabled: isPrivacyMaskEnabled(),
+        }) : null;
+      return { page, me };
+    };
+    let { page, me } = await readBoard(season);
+    // 若查询期间有改分动作提交，榜单与我的名次都按新代际的事实重读。
+    if (page.ok && isSettled(season) && !season.pointsKnownEmpty) {
+      const latest = await loadSeason(ctx);
+      if (latest.version !== season.version) ({ page, me } = await readBoard({ ...latest, pointsSettledVersion: -1 }));
+    }
     if (!page.ok) return ok(page);
     const picked = page.rows.map((row) => ({ ...row, _id: row.userId, ratings: {} }));
     // 名次按会员编号对齐，不按数组下标：后续任何一层过滤都不会把名次串位。
@@ -764,11 +781,7 @@ async function getSchoolMemberStats(payload = {}, ctx) {
     let meDto = null;
     if (inTop) {
       meDto = { ...memberStatsRow(inTop, true), rank: rankByUser.get(inTop._id) };
-    } else if (ctx.actorId) {
-      const me = await scopeRepo.schoolMembers.getPointsPosition({
-        season, association: ctx.association, userId: ctx.actorId,
-        viewerId: ctx.actorId, canSeeAllRealNames: true, privacyMaskEnabled: isPrivacyMaskEnabled(),
-      });
+    } else if (me) {
       const meMember = me ? { ...me, _id: me.userId, ratings: {} } : null;
       if (meMember) {
         await fillRatings(ctx, [meMember]);
@@ -1190,6 +1203,7 @@ async function resetSchoolSeason(payload = {}, ctx) {
   if (requested && !Number.isFinite(requested.getTime())) {
     return ok(refused('赛季分界时间无效'));
   }
+  const emptyBeforeWrite = await proveEmptyPointsBeforeWrite(ctx);
 
   const id = seasonKeyOf(ctx);
   const result = await ctx.repo.transaction(async tx => {
@@ -1202,6 +1216,8 @@ async function resetSchoolSeason(payload = {}, ctx) {
     const existing = await tx.seasons.getById(id);
     const base = existing && belongsToSchoolScope(existing, ctx) ? existing : defaultSeason(ctx);
     const resetTime = new Date(requested || ctx.now).toISOString();
+    const version = Number(base.version || 0) + 1;
+    const knownEmpty = !existing && emptyBeforeWrite;
     const next = {
       ...base,
       _id: id,
@@ -1210,7 +1226,11 @@ async function resetSchoolSeason(payload = {}, ctx) {
       anchorTime: base.anchorTime || null,
       resetTime,
       seasonNumber: Number(base.seasonNumber || 1) + 1,
-      version: Number(base.version || 0) + 1,
+      version,
+      pointsKnownEmpty: knownEmpty,
+      pointsCancellation: '',
+      pointsRebuild: knownEmpty ? null : { afterId: '' },
+      ...(knownEmpty ? { pointsSettledVersion: version, pointsSchemaVersion: POINTS_SCHEMA } : {}),
       updatedAt: new Date(ctx.now),
     };
     await tx.seasons.set(id, next);
@@ -1225,9 +1245,7 @@ async function resetSchoolSeason(payload = {}, ctx) {
       },
     };
   });
-  // 重置**不做**即时重算（2026-10-29 第十三轮）：代际已经 +1，读取端从此回退实时
-  // 聚合，分数正确；而此刻重算要把全校会员行按「旧分 → 0」逐行写一遍，等于用
-  // 几百次写换一次读。下一次结算/签到确认会顺手把旧分与旧锚点清掉。
+  // 新赛季建立后由积分榜和后续积分写入分批重建。完成前仍按新边界读积分事实。
   return ok(result);
 }
 

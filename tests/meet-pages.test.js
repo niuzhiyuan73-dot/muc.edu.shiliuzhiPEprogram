@@ -378,6 +378,34 @@ test('在途保存返回后，新输入的积分仍保持未保存并在失焦�
   assert.equal(page.data.picked[0].saved, true);
 }));
 
+test('配置保存中隐藏并卸载，最后一次编辑沿用上一份回执的版本', async () => withWx(async () => {
+  const page = instantiate(loadPage('meet-setup'));
+  const initial = configuredEvent({ revision: 1 });
+  page.setData({ picked: [initial] });
+  let started, release;
+  const firstStarted = new Promise(resolve => { started = resolve; });
+  const firstResponse = new Promise(resolve => { release = resolve; });
+  const writes = [];
+  let revision = 1;
+  page.client = () => ({ configureMeetEvent: async payload => {
+    writes.push([payload.expectedRevision, payload.perCollegeLimit]);
+    if (writes.length === 1) { started(); await firstResponse; }
+    if (payload.expectedRevision !== revision) throw new Error('项目版本冲突');
+    return { event: { revision: ++revision } };
+  } });
+  const first = page.applyChange(initial, { limit: 4 });
+  await firstStarted;
+  await page.applyChange(page.data.picked[0], { limit: 5 }, { debounce: true });
+  page.onHide();
+  page.onUnload();
+  page.setData = () => assert.fail('卸载后禁止更新视图');
+  release();
+  await first;
+  await page.waitForSaveQueues();
+  assert.deepEqual(writes, [[1, 4], [2, 5]]);
+  assert.equal(revision, 3);
+}));
+
 test('延迟保存失败时完成等待重试，显示失败且不跳转', async () => withWx(async () => {
   const page = instantiate(loadPage('meet-setup'));
   page.setData({ meetId: 'meet-1', schoolId: 'school-1', picked: [configuredEvent()], pickedCount: 1 });

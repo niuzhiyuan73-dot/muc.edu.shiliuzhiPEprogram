@@ -195,6 +195,9 @@ Component({
       // 二级页签各自有请求序号，这里一并推进：成员/训练/通知在途请求也不得回写。
       this.destroyed = true;
       this.loadSeq = (this.loadSeq || 0) + 1;
+      this.rosterSeq = (this.rosterSeq || 0) + 1;
+      this.groupDetailSeq = (this.groupDetailSeq || 0) + 1;
+      this.trainingDetailSeq = (this.trainingDetailSeq || 0) + 1;
       this.memberSeq = (this.memberSeq || 0) + 1;
       this.trainingSeq = (this.trainingSeq || 0) + 1;
       this.noticeSeq = (this.noticeSeq || 0) + 1;
@@ -258,10 +261,12 @@ Component({
         let schoolName = '';
         try {
           const directory = await sessionApi.getSchoolDirectory();
+          if (this.destroyed || seq !== this.loadSeq) return;
           const found = directory && directory.ok && (directory.schools || []).find((row) => row.schoolId === scope.schoolId);
           if (found) schoolName = found.shortName || found.name || '';
           this.colleges = (directory && directory.colleges) || [];
         } catch (err) {
+          if (this.destroyed || seq !== this.loadSeq) return;
           console.error('[space] 学校目录读取失败', err);
         }
         // 演示简称只在 mock 数据源下兜底；云端模式读不到就留空，不拿演示数据冒充。
@@ -394,21 +399,22 @@ Component({
     ...memberTab,
     ...noticeTab,
     ...trainingTab,
-    writeSub(action, successText, reload) {
-      if (this.data.groupBusy) return Promise.resolve();
+    async writeSub(action, successText, reload) {
+      if (this.destroyed || this.data.groupBusy) return false;
       this.setData({ groupBusy: true, error: '', notice: '' });
-      return Promise.resolve()
-        .then(action)
-        .then((result) => {
-          if (!result || !result.ok) throw new Error((result && result.message) || '操作失败');
-          return reload ? reload() : undefined;
-        })
-        .then((reloaded) => {
-          // 列表装载器返回 false 表示「写成功了、列表没刷出来」：不能只报成功。
-          if (reloaded === false) throw new Error('已保存，但列表刷新失败，请下拉重试');
-        })
-        .then(() => this.setData({ groupBusy: false, notice: successText || '操作成功' }))
-        .catch((err) => this.setData({ groupBusy: false, error: err.message || '操作失败，请重试' }));
+      try {
+        const result = await action();
+        if (this.destroyed) return false;
+        if (!result || !result.ok) throw new Error((result && result.message) || '操作失败');
+        const reloaded = reload ? await reload() : undefined;
+        if (this.destroyed) return false;
+        if (reloaded === false) throw new Error('已保存，但列表刷新失败，请下拉重试');
+        this.setData({ groupBusy: false, notice: successText || '操作成功' });
+        return true;
+      } catch (err) {
+        if (!this.destroyed) this.setData({ groupBusy: false, error: err.message || '操作失败，请重试' });
+        return false;
+      }
     },
 
     /**
@@ -417,20 +423,10 @@ Component({
      * @param {string} successText
      */
     write(action, successText) {
-      if (this.data.groupBusy) return Promise.resolve();
-      this.setData({ groupBusy: true, error: '', notice: '' });
-      return Promise.resolve()
-        .then(action)
-        .then((result) => {
-          if (!result || !result.ok) throw new Error((result && result.message) || '操作失败');
-          return this.refresh();
-        })
-        .then(() => {
-          // 写成功但整页重载失败时，不能只弹「已创建」——屏幕上是空的，用户会以为成功。
-          if (this.data.loadError) throw new Error(this.data.loadError);
-        })
-        .then(() => this.setData({ groupBusy: false, notice: successText || '操作成功' }))
-        .catch((err) => this.setData({ groupBusy: false, error: err.message || '操作失败，请重试' }));
+      return this.writeSub(action, successText, async () => {
+        await this.refresh();
+        if (this.data.loadError) throw new Error(this.data.loadError);
+      });
     },
   },
 });

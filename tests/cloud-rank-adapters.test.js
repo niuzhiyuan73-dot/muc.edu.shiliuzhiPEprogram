@@ -14,7 +14,7 @@ const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 
 const {
-  readRatingPage, readRatingByUser, readPointsPage, readPointsPosition,
+  readRatingPage, readRatingByUser, readPointsPage, readPointsPosition, readPointsByUsers,
 } = require('../cloudfunctions/data/src/adapters/rank-page.js');
 const {
   COLLEGE_COUNT_LIMIT, readMeetAwardeeCounts, readMeetParticipantCounts, readMeetOfficialCount,
@@ -169,6 +169,27 @@ test('积分榜排序：points 降序、userId 升序，均使用数字方向且
   assertNoRawMongoOperators(calls);
 });
 
+test('已证明为空的积分榜不查询学校会员，事实重建按本页用户过滤', async () => {
+  const { db, command, calls } = recordingDb();
+  const season = { version: 0, pointsSettledVersion: 0, pointsSchemaVersion: 3, pointsKnownEmpty: true };
+  assert.deepEqual(await readPointsPage(db, command, scope, { season }), {
+    rows: [], total: 0, hasMore: false, nextCursor: '',
+  });
+  assert.equal(await readPointsPosition(db, command, scope, { season, userId: 'u1' }), null);
+  assert.deepEqual(calls, []);
+
+  const userIds = ['u1', 'u2'];
+  await readPointsByUsers(db, command, scope, { season, userIds });
+  const inUsers = { cmd: 'in', args: userIds };
+  assert.deepEqual(calls[0], ['match', { schoolId: 'muc', userId: inUsers }]);
+  assert.equal(calls.filter(stage => stage[0] === 'lookup').length, 2);
+  const events = calls.find(stage => stage[0] === 'lookup' && stage[1].from === 'events');
+  const signIns = calls.find(stage => stage[0] === 'lookup' && stage[1].from === 'training_registrations');
+  assert.deepEqual(events[1].pipeline[0][1]['results.userId'], inUsers);
+  assert.deepEqual(signIns[1].pipeline[0][1].userId, inUsers);
+  assertNoRawMongoOperators(calls);
+});
+
 test('运动会获奖人数：只统计正式发布快照，显式 limit(1000) 且无裸 $ 操作符', async () => {
   const { db, command, calls } = recordingDb();
   await readMeetAwardeeCounts(db, meetScope, command);
@@ -239,6 +260,30 @@ function boundaryCursor(sig, key, row) {
   return encodeURIComponent(JSON.stringify({ v: 1, q: sig, k: key, b }));
 }
 
+test('云端等级榜与积分榜仅用当前权限可见的姓名生成游标', async () => {
+  const boundary = {
+    userId: 'u1', nickName: '张小三', realName: '张小三', points: 100,
+    elo: 1800, wins: 1, losses: 1, sortLast: '2026-01-01T00:00:00.000Z',
+  };
+  const renamed = { ...boundary, nickName: '张大三', realName: '张大三' };
+  const next = { ...boundary, userId: 'u2', points: 50, elo: 1500 };
+  for (const readPage of [readRatingPage, readPointsPage]) {
+    const command = strictCommand();
+    const options = { pool: 'singles', limit: 1, viewerId: 'viewer' };
+    const first = await readPage(queuedDb([[boundary, next], [{ total: 2 }]]).db, command, scope, options);
+    const cursor = JSON.parse(decodeURIComponent(first.nextCursor));
+    const visibleHash = createHash('sha256').update(JSON.stringify(['张*三', '张*三'])).digest('hex').slice(0, 16);
+    assert.equal(cursor.b, visibleHash);
+    const second = await readPage(queuedDb([[renamed], [next], [{ total: 2, before: 1 }]]).db,
+      command, scope, { ...options, cursor: first.nextCursor });
+    assert.equal(second.rows[0].userId, 'u2');
+
+    const self = await readPage(queuedDb([[boundary, next], [{ total: 2 }]]).db,
+      command, scope, { ...options, viewerId: 'u1' });
+    assert.notEqual(JSON.parse(decodeURIComponent(self.nextCursor)).b, visibleHash);
+  }
+});
+
 test('等级榜带游标翻页：边界键校验不引用未定义变量且无裸 $ 操作符', async () => {
   const boundary = {
     userId: 'u1', nickName: '张三', realName: '张三',
@@ -246,7 +291,7 @@ test('等级榜带游标翻页：边界键校验不引用未定义变量且无�
   };
   const cursor = boundaryCursor(
     JSON.stringify([scope.schoolId, scope.association, 'singles', '', '']),
-    [1800, 5e11, 1, '2026-01-01T00:00:00.000Z', 'u1'], boundary,
+    [1800, 5e11, 1, '2026-01-01T00:00:00.000Z', 'u1'], { nickName: '张*', realName: '张*' },
   );
   const { db, calls } = queuedDb([[boundary], [boundary], []]);
   const result = await readRatingPage(db, strictCommand(), scope,
@@ -264,7 +309,7 @@ test('积分榜带游标翻页：边界键校验、2 路续页计数与空页短
   const boundary = { userId: 'u1', points: 100, nickName: '张三', realName: '张三' };
   const cursor = boundaryCursor(
     JSON.stringify([scope.schoolId, scope.association, '', 0, -1, '']),
-    [100, 'u1'], boundary,
+    [100, 'u1'], { nickName: '张*', realName: '张*' },
   );
   const { db, calls } = queuedDb([[boundary], [boundary], [{ total: 10, before: 5 }]]);
   const result = await readPointsPage(db, strictCommand(), scope,
@@ -439,7 +484,7 @@ test('等级榜游标翻页前置下推：keysetAfter 落在 $lookup 之前', as
   };
   const cursor = boundaryCursor(
     JSON.stringify([scope.schoolId, scope.association, 'singles', '', '']),
-    [1800, 5e11, 1, '2026-01-01T00:00:00.000Z', 'u1'], boundary,
+    [1800, 5e11, 1, '2026-01-01T00:00:00.000Z', 'u1'], { nickName: '张*', realName: '张*' },
   );
   const { db, calls } = queuedDb([[boundary], [boundary], []]);
   await readRatingPage(db, strictCommand(), scope, { pool: 'singles', cursor, limit: 20 });

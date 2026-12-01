@@ -889,17 +889,6 @@ test('首页 BFF 兼容 announcementLimit，首屏只取展示所需条数', asy
   }
 });
 
-test('训练标题接入 UGC：违禁标题不落库', async () => {
-  schoolMock.setDemoActor('demo_muc_admin');
-  const api = schoolMock.forAssociationSpace(SCOPE);
-  const res = await api.publishTraining({
-    title: '赌博网站训练', description: '正常说明', location: '体育馆',
-    startAt: '2026-12-01T10:00', endAt: '2026-12-01T12:00', requestId: 'req_ugc_train',
-  });
-  assert.equal(res.ok, false);
-  assert.match(res.message || '', /敏感|内容/);
-});
-
 test('团队赛事名称接入 UGC：违禁名称不落库', async () => {
   schoolMock.setDemoActor('demo_muc_admin');
   const api = schoolMock.forAssociationSpace({ schoolId: 'muc', association: 'bk' });

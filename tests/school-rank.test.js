@@ -599,8 +599,14 @@ describe('榜单展示形状 —— 旧栈 loadRankView 的 S2 对应', () => {
     assert.ok(first.nextCursor);
     const changed = first.rows[first.rows.length - 1].userId;
     const user = await repo.users.getById(changed);
-    await repo.users.set(changed, { ...user, nickName: '已改名' });
-    const stale = await call(repo, 'getSchoolRanking', { project, keyword: 'rank_big_', cursor: first.nextCursor });
+    await repo.users.set(changed, { ...user, realName: '张小三' });
+    const { nextCursor } = await call(repo, 'getSchoolRanking', { project, keyword: 'rank_big_' });
+    await repo.users.set(changed, { ...user, realName: '张大三' });
+    const continued = await call(repo, 'getSchoolRanking', { project, keyword: 'rank_big_', cursor: nextCursor });
+    assert.equal(continued.ok, true, '只变化了原姓名的遮盖字符时，已有分页继续有效');
+
+    await repo.users.set(changed, { ...user, realName: '张大三', nickName: '已改名' });
+    const stale = await call(repo, 'getSchoolRanking', { project, keyword: 'rank_big_', cursor: nextCursor });
     assert.equal(stale.ok, false);
     assert.equal(stale.resetRequired, true);
     assert.match(stale.message, /重新搜索/);

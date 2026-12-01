@@ -4,6 +4,8 @@ const { MEET_COLLECTIONS, meetScope } = require('../../shared/utils/meet-scope.j
 const { attachTeamReads, unique } = require('./scoped-team-reads.js');
 const { attachOverviewReads } = require('./school-overview-reads.js');
 const { pageOfCollection } = require('./event-list-page.js');
+const { EVENT_STATUS, TRAINING_SIGNUP_STATUS } = require('../../shared/utils/constants.js');
+const { ATTENDANCE_STATUS } = require('./training-points.js');
 const { applyPatch, assertPatchScopeSafe, isPartialUpdateEnabled } = require('./patch-utils.js');
 
 // 集合清单与本地模拟仓储共用一份（src/server/services/school-collections.js）。
@@ -298,12 +300,43 @@ function buildScoped(repo, io, inTx, options) {
   }
 
   if (result.trainingRegistrations) {
+    const confirmedWhere = {
+      ...expectedOf('trainingRegistrations'),
+      attendanceStatus: ATTENDANCE_STATUS.CONFIRMED, signupStatus: TRAINING_SIGNUP_STATUS.REGISTERED,
+    };
+    result.trainingRegistrations.hasConfirmed = async () => {
+      if (inTx) throw new Error('事务内不允许查询已确认签到');
+      return (await io.top('trainingRegistrations', confirmedWhere, [], 1)).length > 0;
+    };
+    result.trainingRegistrations.confirmedPage = (trainingId, afterId, limit) => {
+      if (inTx) throw new Error('事务内不允许查询已确认签到');
+      if (typeof trainingId !== 'string' || !trainingId) throw new Error('缺少训练编号');
+      return readUpTo('trainingRegistrations', { ...confirmedWhere, trainingId }, limit, afterId);
+    };
     result.trainingRegistrations.listByTraining = (trainingId) => {
       if (inTx) throw new Error('事务内不允许条件读取（trainingRegistrations），请改用 getById');
       if (typeof trainingId !== 'string' || !trainingId) return Promise.resolve([]);
       return io.query('trainingRegistrations', {
         schoolId: scope.schoolId, association: scope.association, trainingId,
       });
+    };
+  }
+
+  if (result.events) {
+    result.events.hasFinished = async () => {
+      if (inTx) throw new Error('事务内不允许查询已结束赛事');
+      return (await io.top('events', { ...expectedOf('events'), status: EVENT_STATUS.FINISHED }, [], 1)).length > 0;
+    };
+  }
+
+  if (result.schoolMembers && result.trainingRegistrations) {
+    result.schoolMembers.pointsRebuildPage = (afterId, limit) => {
+      if (inTx) throw new Error('事务内不允许分页读取会员积分');
+      return readUpTo('schoolMembers', expectedOf('schoolMembers'), limit, afterId);
+    };
+    result.schoolMembers.readPointsByUsers = (season, userIds) => {
+      if (inTx) throw new Error('事务内不允许聚合会员积分');
+      return io.pointsByUsers(scope, { season, association: scope.association, userIds });
     };
   }
 
@@ -368,7 +401,7 @@ function buildScoped(repo, io, inTx, options) {
     };
   }
 
-  if (!inTx) result.transaction = (fn) => repo.transaction((tx) => fn(surfaceOf(tx, scope)));
+  if (!inTx) result.transaction = (fn, options) => repo.transaction((tx) => fn(surfaceOf(tx, scope)), options);
   attachTeamReads(result, { inTx, query: io.query, byIds: io.byIds, command: io.cmd });
   attachOverviewReads(result, { inTx, top: io.top, count: io.count, command: io.cmd });
 

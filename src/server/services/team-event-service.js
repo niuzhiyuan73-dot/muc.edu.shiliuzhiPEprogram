@@ -414,11 +414,12 @@ async function getTeamEvent(payload = {}, ctx) {
       placement: event.status === TEAM_EVENT_STATUS.FINISHED ? Number(entry.placement) || null : null,
     }));
 
-  const matches = (await repo.teamMatches.listByEvent(event._id))
-    .sort((a, b) => (Number(a.round) - Number(b.round)) || (Number(a.slot) - Number(b.slot)));
-  // 积分表对所有人可见（它就是赛程的一部分），名次只认赛事上已结算的那份
   const strategy = teamSportStrategyFor(ctx.association, event);
   if (!strategy) return ok(refused('赛事运动规则与协会不符'));
+  const matches = isRoundRobinDrawLocked(event, strategy.adapter) ? []
+    : (await repo.teamMatches.listByEvent(event._id))
+      .sort((a, b) => (Number(a.round) - Number(b.round)) || (Number(a.slot) - Number(b.slot)));
+  // 积分表对所有人可见（它就是赛程的一部分），名次只认赛事上已结算的那份
   const table = strategy.computeTable({
     entries: entries
       .filter(entry => entry.status === TEAM_ENTRY_STATUS.LOCKED)
@@ -648,7 +649,7 @@ function isBatchJobEnabled() {
  * 因为「有 liveScore」本身已被抽签/晋级的前置判定当成活动栅栏。新增任何写这两张表的路径，
  * 必须同时推进赛事版本，否则批量抽签/晋级会看不见它并覆盖并发修改。
  */
-async function commitEventChange(ctx, { event, reads = [], writes = [], nextEvent, result }) {
+async function commitEventChange(ctx, { event, reads = [], writes = [], nextEvent, result, drawPlan }) {
   const singleFence = isSingleFenceEnabled();
   const batchJob = isBatchJobEnabled();
 
@@ -682,6 +683,9 @@ async function commitEventChange(ctx, { event, reads = [], writes = [], nextEven
       }
       for (const row of expected.values()) {
         const actual = await tx[row.key].getById(row.id);
+        if (drawPlan && row.writeOnly && actual) {
+          return refused('场次刚被生成，请刷新后继续生成赛程');
+        }
         if (!singleFence && !row.writeOnly && !sameRecord(actual, row.doc)) {
           return refused('名单或比赛刚被改过，请刷新后重试');
         }
@@ -713,7 +717,12 @@ async function commitEventChange(ctx, { event, reads = [], writes = [], nextEven
           return { ok: false, stale: true, message: '赛事刚被改过，请刷新后重试' };
         }
         // 严格先读后写：先预读本批写入文档以对齐事务快照
-        for (const row of slice) await tx[row.key].getById(row.doc._id);
+        for (const row of slice) {
+          const actual = await tx[row.key].getById(row.doc._id);
+          if (drawPlan && actual) {
+            return { ok: false, stale: true, message: '场次刚被生成，请刷新后继续生成赛程' };
+          }
+        }
         for (const row of slice) await tx[row.key].set(row.doc._id, row.doc);
         let updatedEvent;
         if (isLast) {
@@ -724,6 +733,7 @@ async function commitEventChange(ctx, { event, reads = [], writes = [], nextEven
           updatedEvent = {
             ...current,
             batchDrawPending: true,
+            ...(drawPlan ? { batchDrawPlan: drawPlan } : {}),
             revision: Number(current.revision || 0) + 1,
             updatedAt: nextEvent.updatedAt || fresh.now,
           };
@@ -736,8 +746,7 @@ async function commitEventChange(ctx, { event, reads = [], writes = [], nextEven
     },
   });
   if (!job.ok) {
-    // 以下字段供可观测性与诊断：runVersionedBatchJob 未接 startCursor，
-    // nextCursor 仅表示中断位置，不构成可续跑契约；调用方按最新状态重试即可。
+    // 下次锁定赛事的抽签从持久化签表和已写入场次重新计算缺项，游标只供诊断。
     return refused(job.message || '赛事批处理中止', {
       batchDrawPending: Boolean(workingEvent.batchDrawPending),
       batchProgress: {
@@ -1474,6 +1483,11 @@ function matchDocOf({ event, ctx, round, stage, slot, teamA, teamB, now }) {
   };
 }
 
+function isRoundRobinDrawLocked(event, adapter) {
+  return event.status === TEAM_EVENT_STATUS.LOCKED && event.format === EVENT_FORMAT.ROUND_ROBIN
+    && !event.draw && !adapter.meta.supportsRedraw;
+}
+
 /**
  * 抽签：把已锁定的球队摆进签表，并生成首轮（循环赛则生成全部轮次）。
  *
@@ -1512,37 +1526,52 @@ async function drawTeamEvent(payload = {}, ctx) {
   const adapter = getSportAdapterFor(ctx.association, event);
   if (!adapter) return ok(refused('赛事运动规则与协会不符'));
   const existingMatches = await repo.teamMatches.listByEvent(event._id);
-  if (!adapter.meta.supportsRedraw && existingMatches.length) {
+  const createOnly = !adapter.meta.supportsRedraw && event.format === EVENT_FORMAT.ROUND_ROBIN;
+  const pending = isRoundRobinDrawLocked(event, adapter) && event.batchDrawPending;
+  const savedDraw = pending && event.batchDrawPlan;
+  if (pending && !savedDraw && existingMatches.length) {
+    return ok(refused('缺少原签表，无法继续生成赛程，请联系管理员核查'));
+  }
+  const resuming = Boolean(savedDraw);
+  if (!adapter.meta.supportsRedraw && !resuming && (event.draw || existingMatches.length)) {
     return ok(refused(adapter.meta.redrawRefuseMessage || '当前赛制不允许重抽，请核对现有签表或重建赛事'));
   }
-  if (existingMatches.some(match => adapter.matchLifecycle.hasActivityOrDraft(match))) {
+  if (!resuming && existingMatches.some(match => adapter.matchLifecycle.hasActivityOrDraft(match))) {
     return ok(refused('已经有比赛开台或录了分，不能再重抽'));
   }
 
   const teamIds = entries.map(entry => entry.teamId);
-  const seeds = Array.isArray(payload.seedTeamIds) ? payload.seedTeamIds.filter(Boolean) : [];
+  const seeds = resuming ? (savedDraw?.seeds || [])
+    : (Array.isArray(payload.seedTeamIds) ? payload.seedTeamIds.filter(Boolean) : []);
   if (new Set(seeds).size !== seeds.length) return ok(refused('种子名单里有重复的球队'));
   if (seeds.some(teamId => !teamIds.includes(teamId))) return ok(refused('种子必须是已锁定的参赛球队'));
   if (seeds.length > teamIds.length) return ok(refused('种子数不能超过参赛队数'));
 
   const revision = Number(event.revision || 1);
-  const seed = Number.isInteger(payload.seed) ? payload.seed : hashSeed(`${event._id}#${revision}`);
-  const random = createSeededRandom(seed);
+  const seed = resuming ? (savedDraw?.seed ?? null)
+    : (Number.isInteger(payload.seed) ? payload.seed : hashSeed(`${event._id}#${revision}`));
+  const random = resuming ? null : createSeededRandom(seed);
   const now = ctx.now;
 
   let draw;
   let rounds;
   if (event.format === EVENT_FORMAT.ROUND_ROBIN) {
-    // 种子按顺序占前排，其余洗牌：强弱均匀分摊到各轮
-    const rest = shuffle(random, teamIds.filter(teamId => !seeds.includes(teamId)));
-    const ordered = seeds.concat(rest);
+    // 首次抽签给种子队预留位置。恢复时优先复用已落库的完整签位。
+    const ordered = resuming
+      ? savedDraw.slots
+      : seeds.concat(shuffle(random, teamIds.filter(teamId => !seeds.includes(teamId))));
+    if (!Array.isArray(ordered) || ordered.length !== teamIds.length
+      || new Set(ordered).size !== teamIds.length || teamIds.some(teamId => !ordered.includes(teamId))) {
+      return ok(refused('原签表与已锁定球队不一致，请联系管理员核查'));
+    }
     const schedule = roundRobinRounds(ordered);
     rounds = schedule.map((pairs, index) => ({
       round: index + 1, stage: BRACKET_STAGE.GROUP, pairs,
     }));
     draw = {
       format: event.format, size: ordered.length, slots: ordered,
-      byes: [], seeds: seeds.slice(), seed, roundCount: schedule.length, drawnAt: now,
+      byes: [], seeds: seeds.slice(), seed, roundCount: schedule.length,
+      drawnAt: savedDraw?.drawnAt ?? now,
     };
   } else {
     const plan = drawBracket({ entries: teamIds, seeds, random });
@@ -1555,7 +1584,7 @@ async function drawTeamEvent(payload = {}, ctx) {
   }
 
   // 轮空（一方为空）不产生比赛，直接晋级
-  const writes = [];
+  const planned = new Map();
   for (const item of rounds) {
     for (let slot = 0; slot < item.pairs.length; slot += 1) {
       const [a, b] = item.pairs[slot] || [];
@@ -1563,16 +1592,32 @@ async function drawTeamEvent(payload = {}, ctx) {
       const doc = matchDocOf({
         event, ctx, round: item.round, stage: item.stage, slot, teamA: a, teamB: b, now,
       });
-      writes.push({ key: 'teamMatches', doc });
+      planned.set(doc._id, doc);
     }
   }
 
-  // 报名、审核与锁定名单在同一事务内推进赛事版本。抽签只用锁定报名的队伍编号，
-  // 复核赛事版本即可；已有场次仍逐场复核，避免覆盖刚保存的赛程或录分。
+  const savedIds = new Set();
+  if (resuming) {
+    for (const match of existingMatches) {
+      const expected = planned.get(match._id);
+      if (!expected || match.teamA !== expected.teamA || match.teamB !== expected.teamB
+        || match.round !== expected.round || match.stage !== expected.stage || match.slot !== expected.slot) {
+        return ok(refused('已有场次与原签表不一致，请联系管理员核查'));
+      }
+      savedIds.add(match._id);
+    }
+  }
+  const writes = [...planned.values()].filter(doc => !savedIds.has(doc._id))
+    .map(doc => ({ key: 'teamMatches', doc }));
+  const nextEvent = { ...event, draw, status: TEAM_EVENT_STATUS.SCHEDULED, revision: revision + 1, updatedAt: now };
+  delete nextEvent.batchDrawPending;
+  delete nextEvent.batchDrawPlan;
+
+  // 赛事版本贯穿各批，恢复路径在事务内确认缺场仍不存在才写入。
   return ok(await commitEventChange(ctx, { event,
-    reads: existingMatches.map(doc => ({ key: 'teamMatches', doc })), writes,
-    nextEvent: { ...event, draw, status: TEAM_EVENT_STATUS.SCHEDULED, revision: revision + 1, updatedAt: now },
-    result: { matchCount: writes.length, rounds: rounds.length, byes: draw.byes || [], seed } }));
+    reads: createOnly ? [] : existingMatches.map(doc => ({ key: 'teamMatches', doc })), writes,
+    nextEvent, drawPlan: createOnly ? draw : null,
+    result: { matchCount: planned.size, rounds: rounds.length, byes: draw.byes || [], seed } }));
 }
 
 /** 赛程列表：按轮次与签位排好，供赛程页与录分页使用 */
@@ -1586,6 +1631,9 @@ async function listTeamMatches(payload = {}, ctx) {
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
   const strategy = teamSportStrategyFor(ctx.association, event);
   if (!strategy) return ok(refused('赛事运动规则与协会不符'));
+  if (isRoundRobinDrawLocked(event, strategy.adapter)) {
+    return ok({ ok: true, rounds: 0, matches: [], canManage: canManageAssociationSpace(ctx), message: '' });
+  }
 
   const teams = await repo.teams.list();
   const teamName = new Map(teams.map(team => [team._id, team.name]));
@@ -2488,6 +2536,7 @@ async function settleTeamEvent(payload = {}, ctx) {
   const strategy = teamSportStrategyFor(ctx.association, event);
   if (!strategy) return ok(refused('赛事运动规则与协会不符'));
   const adapter = strategy.adapter;
+  if (isRoundRobinDrawLocked(event, adapter)) return ok(refused('请先完成抽签并生成全部赛程'));
 
   const matches = await repo.teamMatches.listByEvent(event._id);
   if (matches.length === 0) return ok(refused('还没有赛程，无法结算'));

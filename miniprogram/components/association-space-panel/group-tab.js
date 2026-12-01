@@ -57,8 +57,8 @@ module.exports = {
       return this.write(() => this.api.updateAssociationGroup({
         groupId, name, description: this.data.groupForm.description || '',
         expectedRevision: this.data.editRevision,
-      }), '小组已更新').then(() => {
-        if (!this.data.error) this.setData({ editingId: '' });
+      }), '小组已更新').then(saved => {
+        if (saved) this.setData({ editingId: '' });
       });
     },
 
@@ -225,15 +225,18 @@ module.exports = {
 
     /** 拉取并展开某个小组的名册（移出成员后用它刷新名单） */
     loadGroupDetail(groupId) {
-      if (!groupId || !this.api) return Promise.resolve();
+      if (this.destroyed || !groupId || !this.api) return Promise.resolve();
+      const seq = this.groupDetailSeq = (this.groupDetailSeq || 0) + 1;
+      const stale = () => this.destroyed || seq !== this.groupDetailSeq || this.data.openGroupId !== groupId;
       this.setData({ openGroupId: groupId, detailMembers: [], detailLoading: true });
       return this.api.getAssociationGroup({ groupId }).then((result) => {
-        if (this.data.openGroupId !== groupId) return;
+        if (stale()) return;
         this.setData({
           detailLoading: false,
           detailMembers: (result.members || []).map((row) => this.describeMember(row)),
         });
       }).catch((err) => {
+        if (stale()) return;
         this.setData({ detailLoading: false, error: err.message || '名单读取失败' });
       });
     },
@@ -249,7 +252,7 @@ module.exports = {
       if (!this.data.canManage || !groupId || !userId || this.data.groupBusy) return undefined;
       // write 成功后会 refresh 首屏；名册此刻可能已被收起，按需再展开并重拉。
       return this.write(() => this.api.removeAssociationGroupMember({ groupId, userId }), '已移出该成员')
-        .then(() => (this.data.openGroupId === groupId ? this.loadGroupDetail(groupId) : undefined));
+        .then(saved => (saved && this.data.openGroupId === groupId ? this.loadGroupDetail(groupId) : undefined));
     },
 
     onArchiveGroup(event) {
@@ -291,10 +294,10 @@ module.exports = {
       if (!groupId || this.data.groupBusy) return undefined;
       return this.confirmAction('删除后小组与成员关系不再有效，历史活动记录保留。确定删除吗？')
         .then((confirmed) => {
-          if (!confirmed) return undefined;
+          if (!confirmed || this.destroyed) return undefined;
           return this.write(() => this.api.deleteAssociationGroup({ groupId, expectedRevision: revision }),
-            '小组已删除').then(() => {
-            if (this.data.error) return undefined;
+            '小组已删除').then(saved => {
+            if (!saved) return undefined;
             // 组已经没了：展开的名单与编辑态一起收掉，否则它们还指着一个查无此物的组
             return this.setData({ openGroupId: '', detailMembers: [], editingId: '' });
           });

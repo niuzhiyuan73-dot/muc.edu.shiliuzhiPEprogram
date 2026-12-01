@@ -12,7 +12,7 @@ const { createRepo } = require('../../cloudfunctions/data/src/adapters/cloud-rep
 const { handleSchoolRequest } = require('../../cloudfunctions/data/src/core/school-request');
 const SCOPE = { schoolId: 'muc', association: 'fb' };
 const NOW = new Date('2026-10-20T12:00:00Z');
-async function fixture({ cloud = false, count = 2, format = 'round_robin', rules = {} } = {}) {
+async function fixture({ cloud = false, count = 2, format = 'round_robin', rules = {}, skipDraw = false } = {}) {
   const seed = createSchoolDemoSeed();
   for (const id of ['recorder', 'viewer', ...Array.from({ length: count * 12 }, (_, i) => `f${i}`)]) {
     seed.users.push({ _id: id, openId: `fb_${id}`, nickName: id, platformStatus: 'active', platformRole: 'member', primarySchoolId: 'muc' });
@@ -46,8 +46,10 @@ async function fixture({ cloud = false, count = 2, format = 'round_robin', rules
     assert.equal((await call('reviewTeamEntry', { eventId, teamId, approve: true })).ok, true);
   }
   assert.equal((await call('lockTeamEntries', { eventId })).ok, true);
-  const draw = await call('drawTeamEvent', { eventId, seed: 23 });
-  assert.equal(draw.ok, true, draw.message);
+  if (!skipDraw) {
+    const draw = await call('drawTeamEvent', { eventId, seed: 23 });
+    assert.equal(draw.ok, true, draw.message);
+  }
   const matches = async () => (await repo.forScope(SCOPE).teamMatches.list()).filter(m => m.eventId === eventId);
   async function write(action, match, payload, actor) {
     const current = await repo.teamMatches.getById(typeof match === 'string' ? match : match._id);

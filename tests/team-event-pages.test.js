@@ -298,6 +298,37 @@ test('赛事详情 —— 抽签、排下一轮、结算都带赛事编号', () 
   });
 }));
 
+test('赛事详情 —— 抽签批次中断时刷新待续状态，再点击同一入口完成赛程', async () => {
+  let drawAttempts = 0;
+  const render = require('node:fs').readFileSync(
+    require('./helpers/page-registry.js').pageFileOf('team-event-detail').replace(/\.js$/, '.wxml'), 'utf8',
+  );
+  assert.match(render, /bindtap="onDraw"\s*>\{\{event\.batchDrawPending \? '继续生成赛程'/);
+  await withApi({
+    getTeamEvent: () => detailFixture({
+      event: { ...EVENT, status: drawAttempts >= 2 ? 'scheduled' : 'locked', batchDrawPending: drawAttempts === 1 },
+      matches: drawAttempts >= 2 ? [matchOf(1, 0)] : [],
+    }),
+    drawTeamEvent: () => (++drawAttempts === 1
+      ? { ok: false, message: '赛事刚被改过，请刷新后重试' }
+      : { ok: true, matchCount: 1 }),
+  }, async (calls) => {
+    const page = instantiate(loadPage('team-event-detail/team-event-detail.js'));
+    await page.onLoad({ eventId: 'tev_1' });
+    await page.onDraw();
+    assert.equal(page.data.event.batchDrawPending, true);
+    assert.equal(page.data.noticeError, true);
+    assert.equal(page.data.busy, false);
+    assert.deepEqual(page.data.rounds, []);
+
+    await page.onDraw();
+    assert.equal(page.data.event.status, 'scheduled');
+    assert.equal(page.data.event.batchDrawPending, false);
+    assert.deepEqual(calls.filter(([action]) => action === 'drawTeamEvent').map(([, payload]) => payload),
+      [{ eventId: 'tev_1' }, { eventId: 'tev_1' }]);
+  });
+});
+
 test('赛事详情 —— 录分浮层带上对阵，提交把两个比分传成数字语义的字符串', () => withApi({
   getTeamEvent: () => detailFixture(),
   recordTeamMatch: () => ({ ok: true, warnings: [] }),

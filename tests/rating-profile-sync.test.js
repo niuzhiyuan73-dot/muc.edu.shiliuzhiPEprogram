@@ -252,3 +252,28 @@ describe('会籍变更把状态同步进评级表', () => {
     assert.equal(doc.memberStatus, SCHOOL_MEMBER_STATUS.TRANSFERRED, '驳回不改变在册状态');
   });
 });
+
+test('转校往返保留原校多个协会的赛季物化列，积分留在各自学校', async () => {
+  const repo = seededRepo();
+  const userId = 'new1';
+  await join(repo, userId, 'muc', 'MUC001');
+  const key = schoolMemberKey(userId, 'muc');
+  const points = {
+    seasonPointsByAssociation: { pkb: 9, bk: 3 },
+    pointsAnchorByAssociation: { pkb: '2026-10-01', bk: '' },
+    pointsVersionByAssociation: { pkb: 7, bk: 2 }, pointsUpdatedAt: NOW.toISOString(),
+  };
+  await repo.schoolMembers.set(key, { ...await repo.schoolMembers.getById(key), ...points });
+  for (const [schoolId, studentId] of [['buaa', 'BUAA001'], ['muc', 'MUC001']]) {
+    const applied = (await request(repo, 'applySchoolTransfer', { collegeId: 'c01', studentId }, userId, schoolId)).data;
+    assert.equal(applied.ok, true, applied.message);
+    const approved = (await request(repo, 'reviewSchoolTransfer', {
+      userId, decision: 'approve', revision: applied.account.revision,
+    }, 'mock_openid_' + schoolId + '_admin', schoolId)).data;
+    assert.equal(approved.ok, true, approved.message);
+    if (schoolId === 'buaa') assert.equal(approved.account.seasonPointsByAssociation, undefined);
+  }
+  const row = await repo.schoolMembers.getById(key);
+  assert.equal(row.status, SCHOOL_MEMBER_STATUS.ACTIVE);
+  for (const [field, value] of Object.entries(points)) assert.deepEqual(row[field], value, field);
+});

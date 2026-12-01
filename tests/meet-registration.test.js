@@ -409,3 +409,47 @@ test('取消项目释放个人兼项占用，但保留旧名单并禁止继续�
   assert.equal(third.ok, true, third.message);
   assert.equal((await reg.reviewMeetEntry({ entryKey: first.data.entry._id, decision: 'approve' }, admin)).ok, false);
 });
+
+test('取完报名快照后撤回意向、转学或停用账号都不能入选', async () => {
+  for (const change of ['withdraw', 'transfer', 'disable']) {
+    const { repo, meetId } = await makeWorld();
+    const eventKey = eventKeyOf(meetId, 'sprint-100m', 'male');
+    const student = await ctxOf(repo, 'u_s1', meetId);
+    await interest(repo, 'u_s1', meetId, eventKey);
+    const transact = repo.transaction.bind(repo);
+    repo.transaction = async work => {
+      repo.transaction = transact;
+      if (change === 'withdraw') {
+        assert.equal((await reg.withdrawMeetInterest({ eventKey }, student)).ok, true);
+      } else {
+        const memberId = schoolMemberKey('u_s1', SCHOOL);
+        if (change === 'transfer') await repo.schoolMembers.set(memberId, { ...student.schoolMember, status: 'transferred' });
+        else await repo.users.set('u_s1', { ...student.actor, platformStatus: 'disabled' });
+      }
+      return transact(work);
+    };
+    const result = await submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s1'] });
+    assert.equal(result.ok, false, change);
+    assert.equal((await repo.sportsMeetEntries.list()).length, 0);
+  }
+});
+
+test('提交已落库而选中状态还未回写时，学生不能撤回已占用的意向', async () => {
+  const { repo, meetId } = await makeWorld();
+  const eventKey = eventKeyOf(meetId, 'sprint-100m', 'male');
+  const student = await ctxOf(repo, 'u_s1', meetId);
+  await interest(repo, 'u_s1', meetId, eventKey);
+  const transact = repo.transaction.bind(repo);
+  let calls = 0;
+  let withdrawal;
+  repo.transaction = async work => {
+    if (++calls === 2) {
+      repo.transaction = transact;
+      withdrawal = await reg.withdrawMeetInterest({ eventKey }, student);
+    }
+    return transact(work);
+  };
+  assert.equal((await submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s1'] })).ok, true);
+  assert.equal(withdrawal.ok, false);
+  assert.equal((await reg.getMyMeetParticipation({}, student)).data.interests[0].status, 'selected');
+});

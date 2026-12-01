@@ -127,8 +127,8 @@ module.exports = {
       this.noticeRequestId = this.noticeRequestId || `ant_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       return this.writeSub(() => this.api.publishAssociationNotice({
         requestId: this.noticeRequestId, ...draft,
-      }), '通知已发布', () => this.loadNotices()).then(() => {
-        if (!this.data.error) this.setData({ showNoticeCreate: false });
+      }), '通知已发布', () => this.loadNotices()).then(saved => {
+        if (saved) this.setData({ showNoticeCreate: false });
       });
     },
 
@@ -161,8 +161,8 @@ module.exports = {
       if (!draft) return undefined;
       return this.writeSub(() => this.api.updateAssociationNotice({
         noticeId, ...draft, expectedRevision: this.data.noticeEditRevision,
-      }), '通知已更新', () => this.loadNotices()).then(() => {
-        if (!this.data.error) this.setData({ editingNoticeId: '' });
+      }), '通知已更新', () => this.loadNotices()).then(saved => {
+        if (saved) this.setData({ editingNoticeId: '' });
       });
     },
 

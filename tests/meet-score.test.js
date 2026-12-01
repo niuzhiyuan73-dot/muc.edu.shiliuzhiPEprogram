@@ -469,3 +469,59 @@ test('按项目下推：预览 / 发布 / 已发布结果 / 报名池只读本�
   assert.equal(pool.ok, true, pool.message);
   assert.deepEqual(unscoped(), [], `报名池不该整届读：${used.join(', ')}`);
 });
+
+test('场次裁判转校立即失权，转回后需重新指派', async () => {
+  const world = await makeWorld();
+  const { repo, meetId, sprint, admin } = world;
+  const sessionKey = sessionOf(meetId, sprint);
+  const entryKey = await entryOf(world, sprint, 'c01');
+  const input = { sessionKey, entryKey, rawText: '12.30' };
+  const judgeId = 'u_j1';
+  const account = await repo.users.getById(judgeId);
+  const memberKey = schoolMemberKey(judgeId, SCHOOL);
+  const member = await repo.schoolMembers.getById(memberKey);
+  assert.equal((await score.saveMeetJudgeScore(input, await ctxOf(repo, judgeId, meetId))).ok, true);
+  for (const [primarySchoolId, status, schoolIdentityVersion] of [['buaa', 'transferred', 1], [SCHOOL, 'active', 2]]) {
+    await repo.users.set(judgeId, { ...account, primarySchoolId, schoolIdentityVersion });
+    await repo.schoolMembers.set(memberKey, { ...member, status });
+    const judge = await ctxOf(repo, judgeId, meetId);
+    const view = await score.getMeetSessionScores({ sessionKey }, judge);
+    assert.equal(view.data.canEnter, false);
+    assert.deepEqual(view.data.items, []);
+    assert.deepEqual((await schedule.getMyMeetJudgeTasks({}, judge)).data.items, []);
+    assert.equal((await score.saveMeetJudgeScore(input, judge)).ok, false);
+    assert.equal((await score.submitMeetJudgeScore(input, judge)).ok, false);
+  }
+  const appointed = await schedule.assignMeetJudge({ sessionKey, judgeId }, admin);
+  assert.equal(appointed.data.created, true);
+  assert.equal((await score.getMeetSessionScores({ sessionKey }, await ctxOf(repo, judgeId, meetId))).data.canEnter, true);
+});
+
+test('直接决赛从首份草稿起锁定正式名单，发布和补报均不能解锁', async () => {
+  const world = await makeWorld();
+  const { repo, meetId, admin, relay } = world;
+  const sessionKey = sessionOf(meetId, relay);
+  const entryKey = await entryOf(world, relay, 'c01');
+  const lead = await ctxOf(repo, 'u_lead1', meetId);
+  // 二院在锁定前有一条待审单，可在锁定后驳回。
+  for (const id of ['u_b', 'u_lead2']) {
+    assert.equal((await reg.submitMeetInterest({ eventKey: relay }, await ctxOf(repo, id, meetId))).ok, true);
+  }
+  const second = await reg.submitMeetCollegeEntry({ eventKey: relay, userIds: ['u_b', 'u_lead2'] }, await ctxOf(repo, 'u_lead2', meetId));
+  assert.equal(second.ok, true, second.message);
+  const pending = second.data.entry._id;
+  const first = { sessionKey, entryKey, judgeId: 'u_j1', rawText: '52.00' };
+  assert.equal((await score.saveMeetJudgeScore(first, admin)).ok, true);
+  assert.equal((await reg.withdrawMeetCollegeEntry({ entryKey }, lead)).ok, false);
+  assert.equal((await reg.reviewMeetEntry({ entryKey: pending, decision: 'approve' }, admin)).ok, false);
+  assert.equal((await reg.reviewMeetEntry({ entryKey: pending, decision: 'reject' }, admin)).ok, true);
+  assert.equal((await score.submitMeetJudgeScore(first, admin)).ok, true);
+  for (const id of ['u_j2', 'u_j3']) await giveScore(world, sessionKey, entryKey, id, '52.00');
+  assert.equal((await score.publishMeetResults({ eventKey: relay }, admin)).ok, true);
+  assert.equal((await reg.openMeetLateWindow(WINDOW, admin)).ok, true);
+  assert.equal((await reg.withdrawMeetCollegeEntry({ entryKey }, lead)).ok, false);
+  const retry = await reg.submitMeetCollegeEntry({ eventKey: relay, userIds: ['u_b', 'u_lead2'] }, await ctxOf(repo, 'u_lead2', meetId));
+  assert.equal(retry.ok, false);
+  assert.equal((await repo.sportsMeetEntries.getById(entryKey)).status, 'approved');
+  assert.equal((await score.getPublishedResults({ eventKey: relay }, admin)).data.items[0].points, 18);
+});

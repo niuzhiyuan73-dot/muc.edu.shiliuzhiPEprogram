@@ -18,7 +18,7 @@ const { parseMeetTime } = require('./meet-time.js');
  * 【为什么兼项要一份计数文档】
  * 云开发事务内不能查询，「这个人已经报了几个个人项目」无法用集合扫描回答。
  * 于是每人每届一份计数文档（在 claims 集合里以 kind='counter' 区分），
- * 提交时点读、写入时递增，并发提交会撞在同一份文档上，天然串行。
+ * 提交前批读计数，以届次 entriesRevision 校验快照；正式名单与计数同事务递增。
  *
  * 【为什么整院提交不是一次事务】
  * 一个学院可能报 120 个项目组别，单事务写不完（仓内预算 200 写）。
@@ -59,11 +59,8 @@ const PERSONAL_LIMIT = 2;
  * 20 人项目，学院部长点提交只会看到「事务读写总操作预算不足：请缩小本次处理
  * 范围」，这句话是给开发者看的，部长无从下手。
  *
- * 【现在为什么能到 20】（同批改动）
- * 把按人的三次点读（学籍 / 账号 / 意向）搬到事务外一次性取齐，事务内每人只剩
- * 2 个操作（声明读 + 声明写）；`team` 计数不再写（它只写不读，见写入循环的
- * 说明）；意向改「已选入」放到主事务之后独立提交。20 人 = 40 + 固定 19 ≈ 59
- * 个操作，留足余量。
+ * 满员时事务内每人读取账号、学籍，最多写入声明和个人计数各一次。
+ * 兼项与重复报名的批读快照由届次 entriesRevision 保护；意向撤回会推进项目版本。
  */
 
 /**
@@ -203,51 +200,32 @@ async function touchCollegeScope(tx, { schoolId, meetId, collegeId, now }) {
   });
 }
 
-/**
- * 事务外的候选人快照：按人取齐学籍、账号、意向。
- *
- * 【为什么要搬到事务外】（2026-10-22 第二轮审查 B-1）
- * 事务里每一次 `set` 都要先读归属（`school-repository.js` 的 buildScoped），
- * 所以"每人 3 次身份点读"其实是把事务预算直接吃掉 3/N。搬到事务外以后，
- * 事务内只留「声明占用」这一处真正需要原子性的判断（并发重复报名的唯一竞态）。
- *
- * 【为什么不改成「每人 3 次」以外的形态】（2026-10-26 第五轮审查 E）
- * 原注释写的是「受范围仓储没有 listByIds，只能点读」——账号与意向这两个前提已经
- * 不成立了，本轮改成批读：账号一次 `_.in`，意向按项目一次查询（`listByProject`）。
- * **学籍仍按人点读**：运动会上下文没有 association，`forScope` 进不去（schoolScope
- * 要求学校 + 协会），而顶层 `schoolMembers` 只有按校整表读的 `listBySchool`。
- * 换句话说，缺的是「学校级、按编号批读」的入口；补它要动仓储分层，留给运动会
- * 读放大专项（第五轮 B）一起做，不在本轮顺手加。
- *
- * 于是每次提交的读次数从 3N 降到 N + 2（N ≤ MEET_ENTRY_MAX_MEMBERS = 20）。
- *
- * @param {Object} ctx
- * @param {string} eventKey 项目组别编号
- * @param {Array<string>} userIds
- * @returns {Promise<Map<string,{userId:string,member:Object|null,user:Object|null,interest:Object|null}>>}
- */
-async function candidateSnapshotOf(ctx, eventKey, userIds) {
-  const ids = [...new Set((Array.isArray(userIds) ? userIds : [])
-    .filter((id) => typeof id === 'string' && id))];
-  if (ids.length === 0) return new Map();
-  const [users, interests, members] = await Promise.all([
-    ctx.repo.users.listByIds(ids),
-    ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId }).sportsMeetInterests.listByProject(eventKey),
-    Promise.all(ids.map((userId) => ctx.repo.schoolMembers.getById(schoolMemberKey(userId, ctx.schoolId)))),
+/** 声明和兼项计数的所有增减都随 entriesRevision 提交，先读版本，再批读事实。 */
+async function registrationSnapshot(ctx, event, userIds) {
+  const scoped = ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId });
+  const meet = await ctx.repo.sportsMeets.getById(ctx.meetId);
+  const personal = countsTowardPersonalQuota(event.entryForm);
+  const cancelled = personal ? (meet?.cancelledPersonalEvents || []) : [];
+  const keys = userIds.flatMap(userId => [
+    meetClaimKey(ctx.meetId, event._id, userId),
+    ...(personal ? [meetParticipantCounterKey(ctx.meetId, userId)] : []),
+    ...cancelled.map(key => meetClaimKey(ctx.meetId, key, userId)),
   ]);
-  const memberById = new Map(members.filter(Boolean).map((row) => [row.userId, row]));
-  const userById = new Map(users.map((row) => [row._id, row]));
-  const wanted = new Set(ids);
-  const interestById = new Map();
-  for (const row of interests) {
-    if (row && wanted.has(row.userId)) interestById.set(row.userId, row);
+  const [docs, interests] = await Promise.all([
+    scoped.sportsMeetParticipantClaims.listClaimsByIds(keys),
+    scoped.sportsMeetInterests.listByProject(event._id),
+  ]);
+  const cancelledUses = new Map();
+  for (const doc of docs) {
+    if (doc.status === 'active' && cancelled.includes(doc.eventKey)) {
+      cancelledUses.set(doc.userId, (cancelledUses.get(doc.userId) || 0) + 1);
+    }
   }
-  return new Map(ids.map((userId) => [userId, {
-    userId,
-    member: memberById.get(userId) || null,
-    user: userById.get(userId) || null,
-    interest: interestById.get(userId) || null,
-  }]));
+  return {
+    entriesRevision: Number(meet?.entriesRevision || 0), cancelled, cancelledUses,
+    byKey: new Map(docs.map(doc => [doc._id, doc])),
+    interests: new Map(interests.map(doc => [doc.userId, doc])),
+  };
 }
 
 /**
@@ -279,7 +257,9 @@ async function markInterestsSelected(ctx, eventKey, userIds, entryKey, nowIso) {
       for (const userId of chunk) {
         const key = meetInterestKey(ctx.meetId, eventKey, userId);
         const interest = await tx.sportsMeetInterests.getById(key);
-        if (!interest) continue;
+        const claim = await tx.sportsMeetParticipantClaims.getById(meetClaimKey(ctx.meetId, eventKey, userId));
+        if (!interest || interest.status === MEET_INTEREST_STATUS.WITHDRAWN
+          || claim?.status !== 'active' || claim.entryKey !== entryKey) continue;
         if (interest.status === MEET_INTEREST_STATUS.SELECTED && interest.entryKey === entryKey) continue;
         pending.push({ key, interest });
       }
@@ -307,7 +287,7 @@ async function markInterestsSelected(ctx, eventKey, userIds, entryKey, nowIso) {
  * （名单已不是待审/待撤状态）。失败只影响申请人池的展示，学生重新点一次
  * 「提交意向」即可把这条旧意向覆盖回待选拔。
  */
-async function markInterestsPending(ctx, eventKey, userIds, nowIso) {
+async function markInterestsPending(ctx, eventKey, userIds, entryKey, nowIso) {
   const CHUNK = 20;
   for (let i = 0; i < userIds.length; i += CHUNK) {
     const chunk = userIds.slice(i, i + CHUNK);
@@ -316,7 +296,9 @@ async function markInterestsPending(ctx, eventKey, userIds, nowIso) {
       for (const userId of chunk) {
         const key = meetInterestKey(ctx.meetId, eventKey, userId);
         const interest = await tx.sportsMeetInterests.getById(key);
-        if (!interest) continue;
+        const claim = await tx.sportsMeetParticipantClaims.getById(meetClaimKey(ctx.meetId, eventKey, userId));
+        if (!interest || interest.status === MEET_INTEREST_STATUS.WITHDRAWN
+          || claim?.status !== 'released' || claim.entryKey !== entryKey) continue;
         if (interest.status === MEET_INTEREST_STATUS.PENDING && !interest.entryKey) continue;
         pending.push({ key, interest });
       }
@@ -351,6 +333,7 @@ async function submitMeetInterest(payload = {}, ctx) {
     const event = await loadEvent(tx, fresh, payload.eventKey);
     if (!event.ok) return refused(event.message);
     // 抽签之后不再收新意向：正式名单已提交不了，收进来只会堆一批永远处理不了的记录
+    if (event.doc.entriesLocked) return refused('该项目已录分或发布，报名已截止');
     if (event.doc.heatDraw || event.doc.bracket) return refused('该项目已经抽签，报名已截止');
 
     // D17：没有本院学籍不能报名
@@ -410,13 +393,15 @@ async function withdrawMeetInterest(payload = {}, ctx) {
 
     const key = meetInterestKey(fresh.meetId, event.doc._id, fresh.actorId);
     const current = await tx.sportsMeetInterests.getById(key);
-    // 先判「已入选」：这类意向状态是 selected，若先判 pending 会误报成「没有意向」
-    if (current && current.entryKey) return refused('已被选入正式名单，请联系学院部长');
-    if (!isActiveInterest(current)) return refused('没有可撤回的参赛意向');
+    // 名单提交和意向展示回写之间，以同事务提交的占用声明决定能否撤回。
+    const claim = await tx.sportsMeetParticipantClaims.getById(meetClaimKey(fresh.meetId, event.doc._id, fresh.actorId));
+    if (claim?.status === 'active') return refused('已被选入正式名单，请联系学院部长');
+    if (!isPendingOrSelected(current)) return refused('没有可撤回的参赛意向');
 
     await tx.sportsMeetInterests.set(key, {
-      ...current, status: MEET_INTEREST_STATUS.WITHDRAWN, updatedAt: toIso(fresh.now),
+      ...current, entryKey: '', status: MEET_INTEREST_STATUS.WITHDRAWN, updatedAt: toIso(fresh.now),
     });
+    await touchEvent(tx, event.doc._id);
     return ok({ eventKey: event.doc._id });
   });
 }
@@ -580,24 +565,11 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
   const earlyCollege = await resolveCollege(ctx, payload);
   if (!earlyCollege.ok) return refused(earlyCollege.message);
 
-  // 事务外先解析项目组别，只为拿到 eventKey 去拼意向主键；事务内还会再读一次，
-  // 那一遍才是权威的「是否已抽签」判据。
+  // 先读项目版本再取意向快照，撤回意向、锁单以及名单变化均会推进版本。
   const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
   const preEvent = await loadEvent(ctx.repo.forMeet(scope), ctx, payload.eventKey);
   if (!preEvent.ok) return refused(preEvent.message);
-  // 按人的学籍 / 账号 / 意向一次性取齐（见 candidateSnapshotOf 的说明）。
-  const snapshot = await candidateSnapshotOf(ctx, preEvent.doc._id, userIds);
-  const before = await ctx.repo.sportsMeets.getById(ctx.meetId);
-  const cancelledKeys = Array.isArray(before?.cancelledPersonalEvents) ? before.cancelledPersonalEvents : [];
-  const cancelledUses = new Map();
-  if (cancelledKeys.length && countsTowardPersonalQuota(preEvent.doc.entryForm)) {
-    const claimIds = cancelledKeys.flatMap(eventKey => userIds.map(userId =>
-      meetClaimKey(ctx.meetId, eventKey, userId)));
-    const claims = await ctx.repo.forMeet(scope).sportsMeetParticipantClaims.listClaimsByIds(claimIds);
-    for (const claim of claims) {
-      if (claim.status === 'active') cancelledUses.set(claim.userId, (cancelledUses.get(claim.userId) || 0) + 1);
-    }
-  }
+  const snapshot = await registrationSnapshot(ctx, preEvent.doc, userIds);
 
   // 事务内的写入时间，供事务后的意向回写复用（两处时间必须一致）
   let writtenAt = '';
@@ -613,7 +585,12 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
     const event = await loadEvent(tx, fresh, payload.eventKey);
     if (!event.ok) return refused(event.message);
 
+    if (event.doc.entriesLocked) return refused('该项目已录分或发布，不能新增名单');
     if (event.doc.heatDraw || event.doc.bracket) return refused('该项目已经抽签，请在抽签前完成正式报名');
+    if (Number(event.doc.revision || 0) !== Number(preEvent.doc.revision || 0)
+      || Number(meet.entriesRevision || 0) !== snapshot.entriesRevision) {
+      return refused('报名或意向已变化，请刷新后重试');
+    }
     const resolved = await resolveCollege(fresh, payload);
     if (!resolved.ok) return refused(resolved.message);
     const collegeId = resolved.collegeId;
@@ -626,20 +603,20 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
     }
 
     // 成员资格：必须本学院在册，且提交过意向（D14／D16）。
-    // 学籍 / 账号 / 意向取自事务外的快照（省事务预算），**声明（claim）仍在事务内
-    // 点读**——它才是"同一项目组别只能报一次"的并发竞态防线，必须原子。
     for (const userId of userIds) {
-      const row = snapshot.get(userId) || {};
-      if (!row.member || row.member.status !== SCHOOL_MEMBER_STATUS.ACTIVE) {
-        return refused('名单包含非本校在册学生');
+      const member = await tx.schoolMembers.getById(schoolMemberKey(userId, fresh.schoolId));
+      const user = await tx.users.getById(userId);
+      if (!member || member.status !== SCHOOL_MEMBER_STATUS.ACTIVE) return refused('名单包含非本校在册学生');
+      if (!user || user.platformStatus !== 'active' || user.primarySchoolId !== fresh.schoolId) {
+        return refused('名单包含账号已停用或已转校的学生');
       }
-      if (!row.user || row.user.platformStatus !== 'active' || row.user.primarySchoolId !== fresh.schoolId) return refused('名单包含账号已停用或已转校的学生');
-      if (row.member.collegeId !== collegeId) return refused('名单包含其他学院的学生');
-      // D37：同一项目组别只报一次。先判重、再判意向——否则重复提交会被
-      // 「未提交意向」误导（入选后意向状态已变成 selected）。
-      const claim = await tx.sportsMeetParticipantClaims.getById(meetClaimKey(fresh.meetId, event.doc._id, userId));
-      if (claim && claim.status === 'active') return refused('名单中有学生已在本项目报名');
-      if (!isPendingOrSelected(row.interest)) return refused('名单中有学生未提交参赛意向，不能直接选入');
+      if (member.collegeId !== collegeId) return refused('名单包含其他学院的学生');
+      const claim = snapshot.byKey.get(meetClaimKey(fresh.meetId, event.doc._id, userId));
+      if (claim?.status === 'active') return refused('名单中有学生已在本项目报名');
+      const interest = snapshot.interests.get(userId);
+      if (!isPendingOrSelected(interest) || interest.collegeId !== collegeId) {
+        return refused('名单中有学生未提交参赛意向或意向学院已变化，不能直接选入');
+      }
     }
 
     // 额度（D29／D32）：used + pending 不能达到上限。
@@ -652,15 +629,19 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
 
     // 兼项（D35）：个人项与多人协作组计入个人额度，团体/接力不计
     const countsPersonal = countsTowardPersonalQuota(event.doc.entryForm);
+    const counters = new Map();
     if (countsPersonal) {
+      const cancelledKeys = snapshot.cancelled;
       const cancelledNow = Array.isArray(meet.cancelledPersonalEvents) ? meet.cancelledPersonalEvents : [];
       if (cancelledNow.length !== cancelledKeys.length
         || cancelledNow.some((key, index) => key !== cancelledKeys[index])) {
         return refused('项目取消状态已变化，请重试报名');
       }
       for (const userId of userIds) {
-        const counter = await counterOf(tx, fresh.meetId, userId);
-        if (counter.personal - (cancelledUses.get(userId) || 0) >= PERSONAL_LIMIT) return refused(`名单中有学生已达到个人项目 ${PERSONAL_LIMIT} 项上限`);
+        const doc = snapshot.byKey.get(meetParticipantCounterKey(fresh.meetId, userId));
+        const counter = { personal: Number(doc?.personal || 0), team: Number(doc?.team || 0) };
+        counters.set(userId, counter);
+        if (counter.personal - (snapshot.cancelledUses.get(userId) || 0) >= PERSONAL_LIMIT) return refused(`名单中有学生已达到个人项目 ${PERSONAL_LIMIT} 项上限`);
       }
     }
 
@@ -697,12 +678,6 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
       rejectReason: '',
       updatedAt: now,
     };
-    const counters = new Map();
-    if (countsPersonal) {
-      for (const userId of userIds) {
-        counters.set(userId, await counterOf(tx, fresh.meetId, userId));
-      }
-    }
     await touchEvent(tx, event.doc._id, { bumpEntries: true });
     await tx.sportsMeetEntries.set(key, entry);
     await tx.sportsMeetQuotaUsage.set(meetQuotaKey(fresh.meetId, event.doc._id, collegeId), {
@@ -711,7 +686,6 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
     });
 
     for (const userId of userIds) {
-      // 上一步的资格循环已经点读过同一个 key，事务读缓存命中，这里只计一次写。
       await tx.sportsMeetParticipantClaims.set(meetClaimKey(fresh.meetId, event.doc._id, userId), {
         kind: 'claim',
         schoolId: fresh.schoolId, meetId: fresh.meetId, eventKey: event.doc._id,
@@ -775,6 +749,7 @@ async function withdrawMeetCollegeEntry(payload = {}, ctx) {
     // 抽签之后正式名单已进入赛程，撤回会让签表与名单脱节；与提交侧同一道闸。
     const event = await tx.sportsMeetEvents.getById(entry.eventKey);
     if (!event || event.status === 'deleted') return refused('该项目已取消');
+    if (event.entriesLocked && entry.status === MEET_ENTRY_STATUS.APPROVED) return refused('该项目已录分或发布，不能撤回正式名单');
     if (event.heatDraw || event.bracket) return refused('该项目已抽签，名单不能再撤回');
 
     const resolved = await resolveCollege(fresh, { collegeId: entry.collegeId });
@@ -785,13 +760,13 @@ async function withdrawMeetCollegeEntry(payload = {}, ctx) {
     const window = registrationWindow(meet, fresh.now);
     if (!window.open) return refused('当前不在报名时间内');
 
-    released = { eventKey: entry.eventKey, userIds: Array.isArray(entry.userIds) ? [...entry.userIds] : [] };
+    released = { entryKey: entry._id, eventKey: entry.eventKey, userIds: Array.isArray(entry.userIds) ? [...entry.userIds] : [] };
     await releaseEntry(tx, fresh, entry, MEET_ENTRY_STATUS.WITHDRAWN);
     return ok({ entryKey: key });
   });
   if (released && result && result.ok) {
     try {
-      await markInterestsPending(ctx, released.eventKey, released.userIds, toIso(ctx.now));
+      await markInterestsPending(ctx, released.eventKey, released.userIds, released.entryKey, toIso(ctx.now));
     } catch (err) {
       // 名单与名额已释放；意向只是申请人池的展示态，失败不回滚（见 markInterestsPending）
       console.warn('[meet] 意向状态回写失败', err && (err.message || err));
@@ -873,10 +848,13 @@ async function reviewMeetEntry(payload = {}, ctx) {
     if (entry.status !== MEET_ENTRY_STATUS.PENDING_REVIEW) return refused('该名单不在待审核状态');
     const liveEvent = await loadEvent(tx, fresh, entry.eventKey);
     if (!liveEvent.ok) return refused(liveEvent.message);
+    if (decision === 'approve' && (liveEvent.doc.entriesLocked || liveEvent.doc.heatDraw || liveEvent.doc.bracket)) {
+      return refused('项目名单已锁定，不能再通过报名');
+    }
 
     const now = toIso(fresh.now);
     if (decision === 'reject') {
-      released = { eventKey: entry.eventKey, userIds: Array.isArray(entry.userIds) ? [...entry.userIds] : [] };
+      released = { entryKey: entry._id, eventKey: entry.eventKey, userIds: Array.isArray(entry.userIds) ? [...entry.userIds] : [] };
       await releaseEntry(tx, fresh, entry, MEET_ENTRY_STATUS.REJECTED);
       const rejected = await tx.sportsMeetEntries.getById(key);
       await tx.sportsMeetEntries.set(key, {
@@ -899,7 +877,7 @@ async function reviewMeetEntry(payload = {}, ctx) {
   });
   if (released && result && result.ok) {
     try {
-      await markInterestsPending(ctx, released.eventKey, released.userIds, toIso(ctx.now));
+      await markInterestsPending(ctx, released.eventKey, released.userIds, released.entryKey, toIso(ctx.now));
     } catch (err) {
       // 名单与名额已释放；意向只是申请人池的展示态，失败不回滚（见 markInterestsPending）
       console.warn('[meet] 意向状态回写失败', err && (err.message || err));

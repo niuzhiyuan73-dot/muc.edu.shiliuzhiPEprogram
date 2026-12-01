@@ -89,6 +89,7 @@ Page({
 
   onLoad(options = {}) {
     this.unloaded = false;
+    this.pendingPicked = null;
     this.pickedTouched = false;
     this.saveQueues = {};
     this.inputTimers = {};
@@ -141,6 +142,8 @@ Page({
   },
 
   onUnload() {
+    // 队列可能还在等待上一次回执。卸载后在这份快照里推进版本，不再写视图。
+    this.pendingPicked = this.data.picked.slice();
     this.unloaded = true;
     // updateMeetPage 在 unloaded 后不再 setData，但请求本身要继续发出去。
     this.flushPendingSaves();
@@ -154,7 +157,7 @@ Page({
     }
     const dirty = (this.data.picked || [])
       .filter(row => row && !row.saved && !this.isRemoving(row.key));
-    for (const row of dirty) this.persist(row).catch(() => {});
+    for (const row of dirty) this.persist(row, { onlyIfDirty: true }).catch(() => {});
   },
 
   /** 正在取消勾选的行：不能再被「未保存重试」重新写回去。 */
@@ -391,12 +394,13 @@ Page({
   },
 
   /** 同一项目串行保存；执行时读取最新行，避免在途旧快照覆盖新输入。 */
-  persist(row) {
+  persist(row, { onlyIfDirty = false } = {}) {
     const key = row.key;
     const previous = this.saveQueues?.[key] || Promise.resolve();
     const run = previous.catch(() => {}).then(() => {
-      const latest = this.data.picked.find(item => item.key === key);
-      return latest ? this.persistNow(latest) : true;
+      const latest = (this.pendingPicked || this.data.picked).find(item => item.key === key);
+      if (!latest || (onlyIfDirty && latest.saved)) return true;
+      return this.persistNow(latest);
     });
     this.saveQueues = this.saveQueues || {};
     this.saveQueues[key] = run.catch(() => {});
@@ -453,7 +457,7 @@ Page({
   },
 
   markSaved(key, saved, message = '', revision, editVersion) {
-    const picked = this.data.picked.map((row) => {
+    const picked = (this.pendingPicked || this.data.picked).map((row) => {
       if (row.key !== key) return row;
       const sameVersion = Number(row.editVersion || 0) === Number(editVersion || 0);
       return {
@@ -462,7 +466,8 @@ Page({
         ...(sameVersion ? { saved, saveError: message } : {}),
       };
     });
-    this.update({ picked });
+    if (this.unloaded) this.pendingPicked = picked;
+    else this.update({ picked });
   },
 
   /** 按 row key 找行：勾选/删除会让下标漂移，输入与防抖都不能再用 index 定位。 */
@@ -600,12 +605,14 @@ Page({
       }
       // 非防抖改动可能已经在途；不能只看 saved 快照，否则会把它们误判为失败并重复提交。
       await this.waitForSaveQueues();
+      if (this.unloaded) return;
       // 正在取消的行不参与「未保存重试」：它的删除排在队列里，重试会把它再建回来。
       const failed = this.data.picked.filter((row) => !row.saved && !this.isRemoving(row.key));
       if (failed.length > 0) {
         // 逐项重试一次：多数是网络抖动，重试就能过
         for (const row of failed) await this.persist(row);
         await this.waitForSaveQueues();
+        if (this.unloaded) return;
         const stillFailed = this.data.picked.filter((row) => !row.saved && !this.isRemoving(row.key));
         if (stillFailed.length > 0) {
           this.update({ error: `还有 ${stillFailed.length} 项没有保存成功，请检查后重试` });

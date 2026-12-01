@@ -40,7 +40,7 @@
 
 const { buildSchoolContext } = require('./school-context.js');
 const { loadColleges } = require('./college-directory.js');
-const { bumpSeasonVersion, applyEventFactDelta, refreshAfterWrite } = require('./season-points.js');
+const { applyEventFactDelta, proveEmptyPointsBeforeWrite, refreshAfterWrite } = require('./season-points.js');
 const { checkUgcContent } = require('./ugc-safety.js');
 const { maskRealName, maskPublicNickName } = require('../../shared/utils/privacy-mask.js');
 const {
@@ -950,8 +950,11 @@ async function finishSchoolEvent(payload = {}, ctx) {
   // 【2026-10-26 第六轮 D】目录只进身份闸，而 legacyActorOf 从目录里唯一取的就是
   // actorCollege。原来为此读全校名册 + 全量账号（2000 人的学校 40 次 RPC），
   // 现在一次点读学院名。
-  const dir = await actorDirectory(ctx);
-  const signups = await ctx.repo.forScope(ctx).eventSignups.listByEvent(payload.eventId);
+  const [dir, signups, emptyBeforeWrite] = await Promise.all([
+    actorDirectory(ctx),
+    ctx.repo.forScope(ctx).eventSignups.listByEvent(payload.eventId),
+    canManageAssociationSpace(ctx) && proveEmptyPointsBeforeWrite(ctx),
+  ]);
 
   const result = await ctx.repo.transaction(async tx => {
     const gate = await freshActorGate(tx, ctx, dir);
@@ -984,7 +987,7 @@ async function finishSchoolEvent(payload = {}, ctx) {
       action: 'finishEvent', schoolId: ctx.schoolId, association: ctx.association,
       actorId: ctx.actorId, eventId: doc._id, at: nowIso });
     // 名次一落库，先尝试在同一事务内对获奖者做增量积分更新；未物化/超批时再回退事务外重算
-    const deltaRes = await applyEventFactDelta(tx, ctx, next);
+    const deltaRes = await applyEventFactDelta(tx, ctx, next, emptyBeforeWrite);
     return {
       ok: true,
       event: eventSummary(next),

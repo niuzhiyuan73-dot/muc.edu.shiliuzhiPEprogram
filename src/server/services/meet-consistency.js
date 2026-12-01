@@ -1,3 +1,4 @@
+const { isLocalActiveMember } = require('./meet-permission.js');
 const { meetStandingKey } = require('../../shared/utils/meet-scope.js');
 
 /** 集合查询在事务外进行，事务内点读版本，防止旧快照覆盖新成绩/报名。 */
@@ -55,7 +56,10 @@ async function unchangedEvent(tx, snapshot) {
 async function touchEvent(tx, eventKey, options = {}) {
   const doc = await tx.sportsMeetEvents.getById(eventKey);
   if (doc) {
-    await tx.sportsMeetEvents.set(eventKey, { ...doc, revision: Number(doc.revision || 0) + 1 });
+    await tx.sportsMeetEvents.set(eventKey, {
+      ...doc, revision: Number(doc.revision || 0) + 1,
+      ...(options.lockEntries ? { entriesLocked: true } : {}),
+    });
     const bumpMeet = Boolean(options && options.bumpMeet);
     const bumpEntries = Boolean(options && options.bumpEntries);
     if (bumpMeet || bumpEntries) {
@@ -113,6 +117,13 @@ function liveMeet(ctx) {
 function isCurrentJudgeAssignment(session, assignment) {
   return Boolean(session && !session.voidedAt && assignment
     && (session.judgeAssignmentRevision || 0) === (assignment.judgeAssignmentRevision || 0));
+}
+
+/** 裁判本人须保持任命时的学校身份，转出再转回需重新任命。 */
+function canOfficiate(ctx, session, assignment) {
+  return isLocalActiveMember(ctx) && isCurrentJudgeAssignment(session, assignment)
+    && assignment.status === 'active' && assignment.judgeId === ctx.actorId
+    && Number(assignment.schoolIdentityVersion || 0) === Number(ctx.actor.schoolIdentityVersion || 0);
 }
 
 /**
@@ -201,7 +212,7 @@ async function updateMeetStandings(tx, { schoolId, meetId, oldRows, newRows, now
 }
 
 module.exports = {
-  updateMeetStandings, changedStandingCollegeCount,
+  updateMeetStandings, changedStandingCollegeCount, canOfficiate,
   unchanged, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment,
   scheduleRevisionOf, touchScheduleRevision, unchangedScheduleRevision,
 };

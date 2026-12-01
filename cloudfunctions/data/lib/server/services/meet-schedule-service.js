@@ -30,7 +30,7 @@ const { meetReadable, canManageMeet, isChiefJudge } = require('./meet-permission
 const { loadColleges } = require('./college-directory.js');
 
 const {
-  touchEvent, liveMeet, scheduleRevisionOf, unchangedScheduleRevision, isCurrentJudgeAssignment,
+  touchEvent, liveMeet, scheduleRevisionOf, unchangedScheduleRevision, isCurrentJudgeAssignment, canOfficiate,
 } = require('./meet-consistency.js');
 const { runVersionedBatchJob } = require('./versioned-batch-job.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
@@ -313,7 +313,9 @@ async function assignMeetJudge(payload = {}, ctx) {
 
     const key = meetJudgeKey(fresh.meetId, sessionKey, judgeId);
     const current = await tx.sportsMeetJudgeAssignments.getById(key);
-    const sameRevision = isCurrentJudgeAssignment(session, current);
+    const schoolIdentityVersion = Number(judge.schoolIdentityVersion || 0);
+    const sameRevision = isCurrentJudgeAssignment(session, current)
+      && Number(current.schoolIdentityVersion || 0) === schoolIdentityVersion;
     if (sameRevision && current.status === 'active') return ok({ assignment: current, created: false });
 
     const now = toIso(fresh.now);
@@ -323,6 +325,7 @@ async function assignMeetJudge(payload = {}, ctx) {
       sessionKey,
       eventKey: session.eventKey,
       judgeId,
+      schoolIdentityVersion,
       judgeAssignmentRevision: session.judgeAssignmentRevision || 0,
       status: 'active',
       assignedBy: fresh.actorId,
@@ -438,10 +441,12 @@ async function assignMeetJudges(payload = {}, ctx) {
             if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以指派裁判');
             const now = toIso(fresh.now);
             // 必须在任何写入前完成整批校验；返回 refused 不会回滚之前已经写入的数据。
+            const identityVersions = new Map();
             for (const judgeId of judges) {
               const member = await tx.schoolMembers.getById(schoolMemberKey(judgeId, fresh.schoolId));
               const user = await tx.users.getById(judgeId);
               if (!member || member.status !== 'active' || !user || user.platformStatus !== 'active' || user.primarySchoolId !== fresh.schoolId) return refused('裁判资格已变化，请刷新后重试');
+              identityVersions.set(judgeId, Number(user.schoolIdentityVersion || 0));
             }
             const currentSessions = [];
             for (const target of batch) {
@@ -471,7 +476,9 @@ async function assignMeetJudges(payload = {}, ctx) {
               for (const judgeId of judges) {
                 const key = meetJudgeKey(fresh.meetId, current._id, judgeId);
                 const assignment = existingAssignments.get(key);
-                const sameRevision = isCurrentJudgeAssignment(current, assignment);
+                const schoolIdentityVersion = identityVersions.get(judgeId);
+                const sameRevision = isCurrentJudgeAssignment(current, assignment)
+                  && Number(assignment.schoolIdentityVersion || 0) === schoolIdentityVersion;
                 if (!ids.includes(judgeId)) ids.push(judgeId);
                 if (sameRevision && assignment.status === 'active') {
                   batchExisted += 1;
@@ -483,6 +490,7 @@ async function assignMeetJudges(payload = {}, ctx) {
                   sessionKey: current._id,
                   eventKey: current.eventKey,
                   judgeId,
+                  schoolIdentityVersion,
                   judgeAssignmentRevision: current.judgeAssignmentRevision || 0,
                   status: 'active',
                   assignedBy: fresh.actorId,
@@ -567,8 +575,7 @@ async function listMeetEventSessions(payload = {}, ctx) {
 
   const sessionByKey = new Map(sessions.map((doc) => [doc._id, doc]));
   const mine = new Set(assignments
-    .filter((doc) => doc.status === 'active' && doc.judgeId === ctx.actorId
-      && isCurrentJudgeAssignment(sessionByKey.get(doc.sessionKey), doc))
+    .filter(doc => canOfficiate(ctx, sessionByKey.get(doc.sessionKey), doc))
     .map((doc) => doc.sessionKey));
 
   const items = sessions
@@ -731,6 +738,7 @@ async function getMeetSchedule(payload = {}, ctx) {
   const judgeIds = [...allJudgeIds];
   const judgeUsers = judgeIds.length > 0 ? await ctx.repo.users.listByIds(judgeIds) : [];
   const judgeUserById = new Map(judgeUsers.map(user => [user._id, user]));
+  // 产品口径：公开赛程按裁判姓名公布执裁人，缺省时取昵称。
   const judgeNames = new Map(judgeIds.map((judgeId) => {
     const user = judgeUserById.get(judgeId);
     return [judgeId, (user && (user.realName || user.nickName)) || judgeId];
@@ -824,8 +832,7 @@ async function getMyMeetJudgeTasks(payload = {}, ctx) {
   const eventOf = new Map(events.map((doc) => [doc._id, doc]));
   const sessionByKey = new Map(sessions.map((doc) => [doc._id, doc]));
   const mine = new Set(assignments
-    .filter((doc) => doc.status === 'active' && doc.judgeId === ctx.actorId
-      && isCurrentJudgeAssignment(sessionByKey.get(doc.sessionKey), doc))
+    .filter(doc => canOfficiate(ctx, sessionByKey.get(doc.sessionKey), doc))
     .map((doc) => doc.sessionKey));
 
   const items = sessions

@@ -23,6 +23,7 @@ const NON_RETRYABLE_CODES = new Set([
 const RETRYABLE_CODES = new Set([
   112,
   '112',
+  'DATABASE_TRANSACTION_CONFLICT',
   'WRITE_CONFLICT',
   'TX_CONFLICT',
   'TransientTransactionError',

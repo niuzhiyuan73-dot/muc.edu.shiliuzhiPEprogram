@@ -98,12 +98,16 @@ function querySignature(scope, kind, options) {
     season.resetTime || '']);
 }
 
-function boundaryHash(row) {
-  return createHash('sha256').update(JSON.stringify([row.nickName || '', row.realName || ''])).digest('hex').slice(0, 16);
+function rankBoundaryHash(row, options) {
+  const full = options.privacyMaskEnabled === false || options.canSeeAllRealNames === true
+    || Boolean(options.viewerId && row.userId === options.viewerId);
+  const nick = maskPublicNickName(row.nickName, row.realName, { canSeeFull: full });
+  const real = full ? (row.realName || '') : maskRealName(row.realName);
+  return createHash('sha256').update(JSON.stringify([nick, real])).digest('hex').slice(0, 16);
 }
 
-function encodeCursor({ signature, key, boundary }) {
-  return encodeURIComponent(JSON.stringify({ v: 1, q: signature, k: key, b: boundaryHash(boundary) }));
+function encodeCursor({ signature, key, boundary }, options) {
+  return encodeURIComponent(JSON.stringify({ v: 1, q: signature, k: key, b: rankBoundaryHash(boundary, options) }));
 }
 
 function decodeCursor(cursor, signature, keyLength, stringIndexes = []) {
@@ -157,7 +161,7 @@ function pageRows(rows, options, kind) {
   if (options.cursor && !cursor) return { invalidCursor: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
   if (cursor) {
     const boundary = rows.find((row) => row.userId === cursor.k[cursor.k.length - 1]);
-    if (!boundary || boundaryHash(boundary) !== cursor.b || compareKeys(boundary.sortKey, cursor.k, directions) !== 0) {
+    if (!boundary || rankBoundaryHash(boundary, options) !== cursor.b || compareKeys(boundary.sortKey, cursor.k, directions) !== 0) {
       return { resetRequired: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
     }
   }
@@ -175,7 +179,7 @@ function pageRows(rows, options, kind) {
     total: matched.length,
     hasMore,
     nextCursor: hasMore && page.length
-      ? encodeCursor({ signature, key: page[page.length - 1].sortKey, boundary: page[page.length - 1] })
+      ? encodeCursor({ signature, key: page[page.length - 1].sortKey, boundary: page[page.length - 1] }, options)
       : '',
   };
 }
@@ -194,6 +198,7 @@ function memoryRatingByUser({ ratings, users, members, scope, options = {} }) {
 }
 
 async function validPointsRows({ members, users, events, trainings, registrations, scope, options }) {
+  if (options.season?.pointsKnownEmpty && isSettled(options.season)) return [];
   const resolve = async (value) => typeof value === 'function' ? await value() : value;
   const memberRows = (await resolve(members)) || [];
   const userRows = (await resolve(users)) || [];
@@ -248,6 +253,7 @@ async function memoryPointsPosition(source) {
 
 module.exports = {
   normalizeRankKeyword,
+  rankBoundaryHash,
   ratingKey,
   pointsKey,
   compareKeys,
