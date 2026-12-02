@@ -296,3 +296,35 @@ test('排序键巡检：绕过写路径、缺 sortElo 的评级会被 diagnose �
   assert.equal(diagnosed.diagnostics.missingSortKeys, 1, '缺物化排序键的文档必须被巡检抓到');
   assert.equal(diagnosed.diagnostics.missingMemberStatus, 0);
 });
+
+test('排序键巡检逐一识别其余四段缺失', async () => {
+  for (const field of ['sortWinRate', 'sortWins', 'sortLast', 'userId']) {
+    const repo = fixture();
+    const collection = repo.forScope(SCOPE).memberRatings;
+    const id = memberRatingKey('m01', RATING_POOL.SINGLES, SCOPE);
+    const row = { ...await collection.getById(id) };
+    delete row[field];
+    await collection.set(id, row);
+    assert.equal(await collection.countRanked({ pool: RATING_POOL.SINGLES, missingSortKeys: true }), 1, field);
+  }
+});
+
+test('未物化积分只计绑定协会，调用参数不能改查其他协会', async () => {
+  const repo = fixture({ men: 1, women: 0 });
+  for (const [id, schoolId, association] of [['own', SCHOOL, ASSOC], ['other', SCHOOL, 'bk'], ['foreign', 'other', ASSOC]]) {
+    await repo.events.set(id, { _id: id, schoolId, association, status: 2, level: 3,
+      results: [{ userId: 'm01', placement: 1 }] });
+  }
+  const query = { season: { version: 1, pointsSettledVersion: -1 }, association: 'bk' };
+  const members = repo.forScope(SCOPE).schoolMembers;
+  const page = await members.listPointsPage(query);
+  assert.equal(page.rows[0].points, 22);
+  assert.equal((await members.getPointsPosition({ ...query, userId: 'm01' })).points, 22);
+});
+
+test('过期榜单游标要求重置位置，允许页面重新搜索', async () => {
+  const result = await callRanking(fixture(), { keyword: 'm', cursor: 'expired' });
+  assert.equal(result.ok, false);
+  assert.equal(result.resetRequired, true);
+  assert.equal(result.nextCursor, '');
+});

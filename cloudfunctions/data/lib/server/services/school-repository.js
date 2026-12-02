@@ -368,10 +368,15 @@ function buildScoped(repo, io, inTx, options) {
       // 物化排序键巡检：建档/结算/档案同步/调分四个写入口都会写 sortElo 等五段键。
       // 缺字段只可能来自绕过写路径的导入或控制台手改；keyset 翻页会静默漏人，
       // 所以给 diagnose 一个可核对的数字，而不是让问题只体现在名次上。
-      if (missingSortKeys) where.sortElo = io.cmd.exists(false);
       if (memberStatus) where.memberStatus = memberStatus;
       if (gender) where.gender = gender;
       if (minElo !== null && minElo !== undefined) where.elo = io.cmd.gt(minElo);
+      if (missingSortKeys) {
+        return io.cmd.and([where, io.cmd.or(
+          ['sortElo', 'sortWinRate', 'sortWins', 'sortLast', 'userId']
+            .map(field => ({ [field]: io.cmd.exists(false) })),
+        )]);
+      }
       return where;
     };
     result.memberRatings.listTop = (options = {}) => {
@@ -419,12 +424,12 @@ function buildScoped(repo, io, inTx, options) {
     result.schoolMembers.listPointsPage = (options = {}) => {
       if (inTx) throw new Error('事务内不允许查询积分榜');
       if (!io.pointsPage) throw new Error('积分分页适配器未接入');
-      return io.pointsPage(scope, options);
+      return io.pointsPage(scope, { ...options, association: scope.association });
     };
     result.schoolMembers.getPointsPosition = (options = {}) => {
       if (inTx) throw new Error('事务内不允许查询积分榜');
       if (!io.pointsPosition) throw new Error('积分名次适配器未接入');
-      return io.pointsPosition(scope, options);
+      return io.pointsPosition(scope, { ...options, association: scope.association });
     };
   }
 

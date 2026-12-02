@@ -82,7 +82,7 @@ async function readMatchPage(scope, schoolScope, options, cmd) {
             const row = rows[0] || {};
             return { total: Number(row.total) || 0, pendingCount: Number(row.pendingCount) || 0 };
           })();
-  const pagePromise = size === 0 ? Promise.resolve([]) : (async () => {
+  const pagePromise = size === 0 && !cursor ? Promise.resolve([]) : (async () => {
     // 兼容任意非负 offset；超出结果集直接返回，避免把巨大的 skip 传给数据库。
     if (!cursor && offset > 0 && offset >= (await countsPromise).total) return [];
     let query = applyMatch(collection(), pageSpec).sort({ matchTime: -1, _id: -1 });
@@ -96,9 +96,8 @@ async function readMatchPage(scope, schoolScope, options, cmd) {
   const [fetched, counts] = await Promise.all([pagePromise, countsPromise]);
   const { total, pendingCount } = counts;
   const rows = fetched.slice(0, size);
-  // size=0 是「只要计数」的调用（首页数量），此时没有「多取的那条」可判，
-  // 退回用总数判断，行为与改造前一致。
-  const hasMore = size === 0 ? total > offset : fetched.length > size;
+  // 无游标的计数调用使用总数；携带游标时用游标后的一条记录探测。
+  const hasMore = size === 0 && !cursor ? total > offset : fetched.length > size;
   return { rows, total, pendingCount, hasMore };
 }
 

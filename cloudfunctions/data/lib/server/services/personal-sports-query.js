@@ -1,5 +1,6 @@
 /** 本人体育中心的查询计划。先按学校和本人关系过滤，在数据库完成关联、排序与限量。 */
 const { fieldValues } = require('./scoped-team-reads');
+const { parseMeetTime } = require('./meet-time');
 const SECTIONS = ['schedule', 'tasks', 'passport'];
 const PAGE_MAX = 30;
 const DIRECTIONS = { schedule: 1, tasks: 1, passport: -1 };
@@ -18,6 +19,15 @@ const join = (key, localField, alias, optional = false, foreignField = '_id') =>
   ['lookup', { key, localField, foreignField, as: alias }],
   ['unwind', { path: `$${alias}`, preserveNullAndEmptyArrays: optional }],
 ];
+
+/** 排期原文可以自由填写；可解析日期统一成 UTC 排序键，无时区日期按北京时间解释。 */
+function meetTimeExpression(field) {
+  const parsed = { $ifNull: [
+    { $dateFromString: { dateString: field, timezone: '+08:00', onError: null, onNull: null } },
+    { $dateFromString: { dateString: field, onError: null, onNull: null } },
+  ] };
+  return { $dateToString: { date: parsed, format: '%Y-%m-%dT%H:%M:%S.%LZ', timezone: 'UTC', onNull: '' } };
+}
 function queryPlan(source, auth, query = {}) {
   const section = SECTIONS.find(key => SOURCES[key].includes(source));
   if (!section || !auth.schoolId || !auth.userId) throw new Error('个人体育查询范围无效');
@@ -111,7 +121,7 @@ function queryPlan(source, auth, query = {}) {
         eq('$hubAssignment.eventKey', '$eventKey'), eq('$hubAssignment.judgeId', uid), eq('$hubAssignment.status', 'active'),
         sameSchoolIdentity('$hubAssignment.schoolIdentityVersion'), sameJudgeRevision('$hubAssignment.judgeAssignmentRevision')))]);
     }
-    time = source === 'judgeDraft' ? '$updatedAt' : '$hubSession.startAt';
+    time = source === 'judgeDraft' ? '$updatedAt' : meetTimeExpression('$hubSession.startAt');
     id = source === 'judgeDraft' ? '$_id' : '$hubSession._id'; subject = 'hubSession';
     if (source !== 'judgeDraft') running = eq('$hubSession.status', 'running');
   } else if (['individualWaiting', 'personalHonor'].includes(source)) {
@@ -173,7 +183,7 @@ function queryPlan(source, auth, query = {}) {
     { __hubTime: query.cursor.time, __hubId: { [direction > 0 ? '$gt' : '$lt']: query.cursor.id } },
   ] }]);
   const fields = ['_id', 'schoolId', 'association', 'eventId', 'collegeEventId', 'tieId', 'collegeId', 'teamId', 'teamA', 'teamB',
-    'matchTime', 'location', 'winner', 'scoreA', 'scoreB', 'status', 'outcome', 'referee', 'refereeId', 'recorderId', 'recorder',
+    'title', 'matchTime', 'location', 'winner', 'scoreA', 'scoreB', 'status', 'outcome', 'referee', 'refereeId', 'recorderId', 'recorder',
     'revision', 'sportFormat', 'meetId', 'eventKey', 'sessionKey', 'rank', 'entryKey', 'publicationKey', 'version', 'reason', 'transferFrom', 'results', '__hubTime', '__hubId',
     ...['title', 'name', 'location', 'rounds'].map(field => `hubEvent.${field}`), 'hubCollegeEvent.title', 'hubCollegeEvent.location',
     ...['_id', 'eventId', 'teamA', 'teamB', 'matchTime', 'location', 'status', 'sportFormat', 'refereeId', 'recorderId'].map(field => `hubMatch.${field}`),
@@ -213,6 +223,11 @@ function evaluate(value, row) {
   if (op === '$size') return Array.isArray(args) ? args.length : 0;
   if (op === '$isArray') return Array.isArray(args);
   if (op === '$cond') return args.if ? args.then : args.else;
+  if (op === '$dateFromString') {
+    const timestamp = parseMeetTime(args.dateString);
+    return Number.isFinite(timestamp) ? new Date(timestamp) : null;
+  }
+  if (op === '$dateToString') return args.date ? args.date.toISOString() : args.onNull;
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, evaluate(item, row)]));
 }
 function matches(row, query) {

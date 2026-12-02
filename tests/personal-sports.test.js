@@ -35,6 +35,32 @@ const meetDocs = () => ({ sportsMeets: [{ _id: 'meet', schoolId: 'muc', name: '�
   sportsMeetEntries: [{ _id: 'entry', schoolId: 'muc', meetId: 'meet', eventKey: 'ev', userIds: ['u'], status: 'approved' }],
   sportsMeetJudgeAssignments: [{ _id: 'judge', schoolId: 'muc', meetId: 'meet', eventKey: 'ev', sessionKey: 'slot', judgeId: 'u', status: 'active' }] });
 
+test('对阵卡片按查看者身份遮挡默认实名昵称，本人姓名仍可见', async () => {
+  const f = fixture({ matches: [personal('own')] });
+  await patch(f.repo.users, 'u', { nickName: '李四', realName: '李四' });
+  await patch(f.repo.users, 'v', { nickName: '张三', realName: '张三' });
+  const result = await f.call({ section: 'schedule' });
+  assert.equal(result.items[0].opponents, '李四 对 张*');
+});
+
+test('当天运动会排期按北京时间筛选，混合 ISO 时间续页顺序一致', async () => {
+  const docs = meetDocs();
+  docs.sportsMeetSessions = [
+    { ...docs.sportsMeetSessions[0], _id: 'past', startAt: '2026-12-02 09:00' },
+    { ...docs.sportsMeetSessions[0], _id: 'afternoon', startAt: '2026-12-02 15:00' },
+    { ...docs.sportsMeetSessions[0], _id: 'evening', startAt: '2026-12-02T08:00:00.000Z' },
+  ];
+  const f = fixture(docs);
+  const now = new Date('2026-12-02T02:00:00.000Z');
+  const query = { section: 'schedule', project: 'meet', limit: 1 };
+  const first = await f.call(query, 'u', now);
+  assert.equal(first.items[0].time, '2026-12-02T07:00:00.000Z');
+  assert.equal(first.items[0].timeText.includes('15:00'), true);
+  const second = await f.call({ ...query, cursor: first.nextCursor }, 'u', now);
+  assert.equal(second.items[0].time, '2026-12-02T08:00:00.000Z');
+  assert.equal(second.hasMore, false);
+});
+
 for (const [name, factory] of [['演示仓储', createSchoolMemoryRepo], ['云端仓储契约', createMemoryRepo]]) {
   test(`${name}：个人赛程只含本人关系；忽略伪造用户；不回传学号、真名、电话或完整名单`, async () => {
     const f = fixture({ matches: [personal('own'), personal('other', { teamA: ['r'] }), personal('foreign', { schoolId: 'buaa' }), personal('deleted', { status: 2 })] }, factory);
@@ -164,6 +190,7 @@ test('护照只用已确认比分、已发布名次和当前发布版本；不�
   assert.equal(result.items.length, 3); assert.ok(!result.items.some(row => row.key.includes('pending') || row.key.includes('result1')));
   assert.equal(result.items.find(row => row.association === 'meet').honor, false);
   assert.equal(result.items.find(row => row.proof === '已发布个人名次').honor, true);
+  assert.equal(result.items.find(row => row.proof === '已发布个人名次').title, '单打杯');
   assert.doesNotMatch(JSON.stringify(result), /成长值|经验值|总积分/);
 });
 
@@ -226,7 +253,7 @@ test('云数据库聚合契约：每个来源先限定学校/本人或授权，�
       assert.equal(rest.length, 0);
       if (unaryAgg.has(op)) assert.ok(!Array.isArray(arg), `${String(op)} 不能传数组`);
       else if (arrayAgg.has(op)) assert.ok(Array.isArray(arg), `${String(op)} 必须传数组`);
-      else if (op === 'cond') assert.ok(arg && typeof arg === 'object' && !Array.isArray(arg));
+      else if (['cond', 'dateFromString', 'dateToString'].includes(op)) assert.ok(arg && typeof arg === 'object' && !Array.isArray(arg));
       else throw new Error(`未登记算子 ${String(op)}`);
       return { agg: op, args: arg };
     },

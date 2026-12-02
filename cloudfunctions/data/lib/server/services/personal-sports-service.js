@@ -8,6 +8,7 @@ const { canManageMeet } = require('./meet-permission');
 const { legacyRoleOf } = require('./school-actor');
 const { canConfirm, needsScore } = require('../../shared/services/match-record');
 const { formatDateTime } = require('../../shared/utils/format');
+const { maskPublicNickName } = require('../../shared/utils/privacy-mask');
 const { meetPublicationKey, meetResultRowKey, meetCollegeKey } = require('../../shared/utils/meet-scope');
 const { SOURCES, DIRECTIONS, PAGE_MAX } = require('./personal-sports-query');
 const ok = data => ({ ok: true, data });
@@ -48,7 +49,7 @@ function sourcesFor(section, auth, project) {
 }
 function fingerprint(auth, section, project) {
   return JSON.stringify([auth.schoolId, auth.userId, section, project, auth.associations,
-    auth.managedAssociations, auth.collegeScopes, auth.canReviewMembers]);
+    auth.managedAssociations, auth.collegeScopes, auth.canReviewMembers, 'time-v2']);
 }
 function decodeCursor(cursor, key, sources, now) {
   if (!cursor) return { asOf: now.toISOString(), positions: {} };
@@ -142,7 +143,7 @@ function baseItem(source, row, section, auth, ctx) {
   if (!item.title || !item.target) return null;
   return item;
 }
-async function hydrate(items, ctx) {
+async function hydrate(items, ctx, auth) {
   const users = [...new Set(items.flatMap(item => [...(item.playersA || []), ...(item.playersB || [])]))];
   const teams = [...new Set(items.flatMap(item => [item.teamA, item.teamB]).filter(Boolean))];
   const historical = items.filter(item => item.historicalSchoolId);
@@ -155,7 +156,7 @@ async function hydrate(items, ctx) {
     Promise.all(schoolIds.map(id => ctx.repo.schools.getById(id))),
     Promise.all(collegeKeys.map(id => ctx.repo.sportsMeetColleges.getById(id))),
   ]);
-  const names = new Map(accounts.map(row => [row._id, row.nickName || '会员']));
+  const accountById = new Map(accounts.map(row => [row._id, row]));
   const teamNames = new Map(teamDocs.filter(row => row && row.schoolId === ctx.schoolId).map(row => [row._id, { name: row.name || '球队', association: row.association }]));
   const schoolById = new Map(schoolDocs.filter(Boolean).map(row => [row._id, row]));
   const collegeById = new Map(collegeDocs.filter(Boolean).map(row => [row._id, row]));
@@ -175,7 +176,15 @@ async function hydrate(items, ctx) {
       delete result.historicalCollegeId;
       delete result.historicalMeetId;
     }
-    if (item.playersA) result.opponents = `${item.playersA.map(id => names.get(id) || '会员').join(' / ')} 对 ${item.playersB.map(id => names.get(id) || '会员').join(' / ')}`;
+    if (item.playersA) {
+      const nameOf = id => {
+        const account = accountById.get(id);
+        return maskPublicNickName(account?.nickName || '会员', account?.realName, {
+          canSeeFull: id === ctx.actorId || auth.managedAssociations.includes(item.association),
+        });
+      };
+      result.opponents = `${item.playersA.map(nameOf).join(' / ')} 对 ${item.playersB.map(nameOf).join(' / ')}`;
+    }
     if (item.teamA) result.opponents = [item.teamA, item.teamB].map(id => teamNames.get(id)?.association === item.association ? teamNames.get(id).name : '球队').join(' 对 ');
     result.projectName = item.association === 'meet' ? '运动会' : item.association ? getAssociation(item.association).sportName : '学校事务';
     result.waiting = item.time === '9999-12-31T23:59:59.999Z';
@@ -241,7 +250,7 @@ async function pageFor(section, payload, auth, ctx, concurrency = SOURCE_CONCURR
   }
   const hasMore = pages.some(page => page.hasMore || candidates.some(row => row.source === page.source && (!positions[page.source]
     || comparePosition(position(row.row), positions[page.source]) * DIRECTIONS[section] > 0)));
-  return { items: await hydrate([...selected.values()], ctx), hasMore,
+  return { items: await hydrate([...selected.values()], ctx, scoped), hasMore,
     nextCursor: hasMore ? encodeURIComponent(JSON.stringify({ key, asOf: cursor.asOf, positions })) : '', asOf: cursor.asOf };
 }
 async function getMySportsDashboard(payload = {}, ctx) {

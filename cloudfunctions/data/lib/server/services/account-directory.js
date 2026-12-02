@@ -65,14 +65,8 @@ function maskedDirectoryEntry(row, query, keyword) {
   const realName = isSelf
     ? (row.realName || '')
     : maskRealName(row.realName || '', { enabled: true });
-  const normNick = normalizeText(row.nickName || '');
-  const normReal = normalizeText(row.realName || '');
-  const searchNick = isSelf
-    ? normNick
-    : maskPublicNickName(normNick, normReal, { canSeeFull: false, enabled: true });
-  const searchReal = isSelf
-    ? normReal
-    : maskRealName(normReal, { enabled: true });
+  const searchNick = normalizeText(nickName);
+  const searchReal = normalizeText(realName);
   const prefixRank = !keyword
     ? 0
     : ((searchNick.startsWith(keyword) || searchReal.startsWith(keyword)) ? 0 : 1);

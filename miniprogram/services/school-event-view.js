@@ -445,6 +445,19 @@ function buildListRow(summary, ctx = {}) {
  * 装载器：向协会空间要数，交给上面的纯适配
  * ============================================================ */
 
+async function loadEventMatches(api, eventId) {
+  const matches = new Map();
+  let cursor = '';
+  for (;;) {
+    const page = await api.listSchoolMatches({ eventId, limit: 99, cursor });
+    if (!page || page.ok === false) throw new Error(page?.message || '赛事对阵读取失败');
+    for (const match of asArray(page.matches)) matches.set(match.matchId, match);
+    if (!page.hasMore) return [...matches.values()];
+    if (!page.nextCursor || page.nextCursor === cursor) throw new Error('赛事对阵分页位置无效，请刷新');
+    cursor = page.nextCursor;
+  }
+}
+
 /**
  * 报名名单 + 比赛台账 + 选手成绩，一次取齐（详情与名次页共用）。
  *
@@ -466,15 +479,14 @@ async function loadEventParts(api, eventId, extraUserIds = []) {
   const ids = Array.from(new Set([...memberIdsOf(rosterRows), ...asArray(extraUserIds).filter(Boolean)]));
 
   const [matches, stats] = await Promise.all([
-    api.listSchoolMatches({ eventId }),
+    loadEventMatches(api, eventId),
     ids.length > 0
       ? api.getSchoolMemberStats({ userIds: ids })
       : Promise.resolve({ ok: true, members: [] }),
   ]);
-  if (matches && matches.ok === false) throw new Error(matches.message || '赛事对阵读取失败');
   if (stats && stats.ok === false) throw new Error(stats.message || '选手信息读取失败');
   return {
-    matchDtos: (matches && matches.ok && matches.matches) || [],
+    matchDtos: matches,
     statsRows: (stats && stats.ok && stats.members) || [],
     rosterRows,
   };

@@ -211,21 +211,23 @@ function maskRealExpression($, value, full) {
 function searchNameExpressions($, options) {
   const nick = normalizedName($, 'account', 'nickName', 'directoryNickName');
   const real = normalizedName($, 'account', 'realName', 'directoryRealName');
+  const rawNick = safeString($, '$account.nickName');
+  const rawReal = safeString($, '$account.realName');
   const full = (options.privacyMaskEnabled === false || options.canSeeAllRealNames === true)
     ? $.literal(true)
     : (options.viewerId ? $.eq(['$userId', $.literal(String(options.viewerId))]) : $.literal(false));
-  const nickLength = $.strLenCP(nick);
-  const realLength = $.strLenCP(real);
+  const nickLength = $.strLenCP(rawNick);
+  const realLength = $.strLenCP(rawReal);
   const sameName = $.or([
-    $.eq([nick, real]),
+    $.eq([rawNick, rawReal]),
     $.and([
       $.gte([nickLength, 2]),
       $.lt([nickLength, realLength]),
-      $.eq([$.indexOfCP([real, nick]), 0]),
+      $.eq([$.indexOfCP([rawReal, rawNick]), 0]),
     ]),
   ]);
   const searchNick = $.cond({
-    if: $.and([$.neq([real, '']), sameName]),
+    if: $.and([$.neq([rawReal, '']), sameName]),
     then: maskRealExpression($, nick, full),
     else: nick,
   });
@@ -450,7 +452,7 @@ async function materializedPointsFresh(db, command, scope, options) {
   const season = options.season || {};
   if (!isSettled(season)) return false;
   const _ = command;
-  const association = String(options.association || scope.association || '');
+  const association = scope.association;
   const versionPath = 'pointsVersionByAssociation.' + association;
   const pointsPath = 'seasonPointsByAssociation.' + association;
   const anchorPath = 'pointsAnchorByAssociation.' + association;
@@ -476,7 +478,7 @@ async function materializedPointsFresh(db, command, scope, options) {
 function pointsBase(db, command, scope, options, materialized) {
   const _ = command;
   const $ = command.aggregate;
-  const association = String(options.association || scope.association || '');
+  const association = scope.association;
   const match = { schoolId: scope.schoolId, status: 'active' };
   if (options.onlyUserId) match.userId = options.onlyUserId;
   if (options.userIds) {

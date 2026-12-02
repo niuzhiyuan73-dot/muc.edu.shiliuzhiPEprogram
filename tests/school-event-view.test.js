@@ -33,6 +33,32 @@ const NOW = new Date('2026-10-13T10:00:00Z');
 const DAY = 24 * 60 * 60 * 1000;
 const startAt = new Date(NOW.getTime() + DAY).toISOString();
 
+test('赛事详情继续取后续比赛页，累计超过 99 场仍显示全部对阵', async () => {
+  const repo = fixture();
+  const client = spaceClient(repo);
+  const eventId = await publish(client, 'paged-detail');
+  const calls = [];
+  const matches = Array.from({ length: 105 }, (_, index) => ({ matchId: `m${index}`, eventId,
+    teamA: ['demo_muc_member'], teamB: ['demo_muc_member_2'], status: 0, matchTime: startAt,
+    round: 1, slot: index + 1, scoreA: [], scoreB: [], capabilities: {} }));
+  client.listSchoolMatches = async query => {
+    calls.push(query);
+    return query.cursor
+      ? { ok: true, matches: matches.slice(99), hasMore: false }
+      : { ok: true, matches: matches.slice(0, 99), hasMore: true, nextCursor: 'page2' };
+  };
+  const original = assocSpace.forScope;
+  assocSpace.forScope = () => client;
+  try {
+    const detail = await view.loadSchoolEventDetailView(eventId, { schoolId: 'muc', association: 'pkb' });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].cursor, 'page2');
+    assert.equal(detail.bracketRows.length, 105);
+  } finally {
+    assocSpace.forScope = original;
+  }
+});
+
 /**
  * 民大 pkb：管理员 + 四名在册男会员（够排单打 4 人与双打 2 队）。
  * @param {number} [extraCount] 再补几名在册男会员（8 人签位 / 场地看板要用）

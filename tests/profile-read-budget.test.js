@@ -252,5 +252,28 @@ test('个人主页按页读比赛：单页不超过 99 条，场次多时继续�
     assert.ok(call.args[0].limit <= 99,
       `单页必须夹到 99 条（多取 1 条判 hasMore），实际 ${call.args[0].limit}`);
   }
-  assert.deepEqual(pages.map(call => call.args[0].offset), [0, 99], '偏移量应按上一页条数前进');
+  assert.equal(pages[0].args[0].cursor, null);
+  assert.ok(pages[1].args[0].cursor.id, '续页携带上一页末条主键');
+  assert.ok(pages.every(call => call.args[0].skipCount === true && !call.args[0].offset));
+});
+
+test('个人战绩续读期间新增较新比赛，不重复计入上一页末场', async () => {
+  const repo = fixture({ matches: Array.from({ length: 150 }, (_, i) => ratedMatch(`history_${i}`, 'u_me', 'u_rival', i + 10)) });
+  const original = repo.forScope;
+  let pages = 0;
+  repo.forScope = input => {
+    const scoped = original(input);
+    const listPage = scoped.matches.listPage;
+    scoped.matches.listPage = async options => {
+      pages += 1;
+      if (pages === 2) await repo.matches.set('new', ratedMatch('new', 'u_me', 'u_rival', 1));
+      return listPage(options);
+    };
+    return scoped;
+  };
+  const data = await callProfile(repo, { userId: 'u_me', historyLimit: 200 });
+  const ids = data.history.map(row => row.matchId);
+  assert.equal(ids.length, 150);
+  assert.equal(new Set(ids).size, 150);
+  assert.equal(ids.includes('new'), false);
 });

@@ -80,8 +80,7 @@ function boardSearchOf(payload) {
 }
 
 function searchPageOf(page) {
-  if (page.invalidCursor) return { ok: false, message: '榜单搜索位置无效，请重新搜索' };
-  if (page.resetRequired) {
+  if (page.invalidCursor || page.resetRequired) {
     return { ok: false, resetRequired: true, rows: [], total: 0, hasMore: false, nextCursor: '',
       message: '榜单已变化，请重新搜索' };
   }
@@ -124,15 +123,16 @@ const PROFILE_MATCH_PAGE = 99;
  */
 async function loadProfileMatches(scopeRepo, userId) {
   const rows = [];
-  let offset = 0;
+  let cursor = null;
   for (;;) {
     const page = await scopeRepo.matches.listPage({
-      filter: { userId }, limit: PROFILE_MATCH_PAGE, offset,
+      filter: { userId }, limit: PROFILE_MATCH_PAGE, cursor, skipCount: true,
     });
     const batch = Array.isArray(page.rows) ? page.rows : [];
     rows.push(...batch);
     if (!page.hasMore || rows.length >= PROFILE_MATCH_FETCH || batch.length === 0) break;
-    offset += batch.length;
+    const last = batch[batch.length - 1];
+    cursor = { matchTime: last.matchTime, id: last._id };
   }
   return rows.slice(0, PROFILE_MATCH_FETCH);
 }

@@ -125,6 +125,14 @@ function cloudDatabase(docs) {
   } };
 }
 
+test('带游标的零条查询在末页正确返回 hasMore=false，双端一致', async () => {
+  const doc = match('last');
+  const options = { limit: 0, cursor: { matchTime: TIME, id: doc._id } };
+  const cloud = createRepo(cloudDatabase([doc])).forScope(SCOPE);
+  const memory = createSchoolMemoryRepo({ matches: [doc] }).forScope(SCOPE);
+  assert.deepEqual(await cloud.matches.listPage(options), await memory.matches.listPage(options));
+});
+
 const fixtures = [
   ['本地 mock', docs => ({ repo: createSchoolMemoryRepo({ matches: docs }) })],
   ['云端业务内存夹具', docs => ({ repo: createMemoryRepo({ matches: docs }) })],

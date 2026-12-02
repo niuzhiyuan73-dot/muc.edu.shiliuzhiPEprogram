@@ -5,6 +5,22 @@ const { memoryDirectoryPage, memoryDirectoryCount, accountDirectoryFields } = re
 const scope = { schoolId: 'muc', association: 'pkb' };
 const { directoryDatabase } = require('../tools/audit-directory-database.cjs');
 
+test('大小写和全角自选昵称按显示值搜索，云端目录和计数与内存一致', async () => {
+  for (const nickName of ['ALICE', 'ＡＬＩＣＥ']) {
+    const account = { _id: 'u', nickName, realName: 'Alice', platformStatus: 'active', primarySchoolId: 'muc' };
+    const tables = {
+      users: [{ ...account, ...accountDirectoryFields(account) }],
+      school_members: [{ _id: 'm', userId: 'u', schoolId: 'muc', status: 'active' }],
+    };
+    const query = { keyword: nickName, viewerId: 'viewer' };
+    const db = directoryDatabase(tables);
+    const page = await readMemberPage(db, db.command, scope, query);
+    assert.equal(page.members[0].nickName, nickName);
+    assert.deepEqual(page, memoryDirectoryPage(tables.school_members, tables.users, scope, query));
+    assert.equal(await readMemberCount(db, db.command, scope, query), 1);
+  }
+});
+
 function fixture(names) {
   const tables = { users: [], school_members: [] };
   names.forEach((name, i) => {

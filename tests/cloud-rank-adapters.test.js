@@ -519,3 +519,12 @@ test('物化排序键与读端口径一致：写路径产物即为 keyset 使用
     [1800, 75e10, 3, doc.lastMatchTime, 'u1'],
   );
 });
+
+test('云端积分页与个人名次均使用绑定协会，忽略参数覆盖', async () => {
+  for (const read of [readPointsPage, readPointsPosition]) {
+    const { db, command, calls } = recordingDb();
+    await read(db, command, scope, { association: 'bk', userId: 'u', season: { version: 1, pointsSettledVersion: -1 } });
+    assert.doesNotMatch(JSON.stringify(calls), /"association":"bk"|ByAssociation\.bk/);
+    assert.match(JSON.stringify(calls), /"association":"pkb"/);
+  }
+});

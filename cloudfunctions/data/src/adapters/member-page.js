@@ -61,8 +61,10 @@ function maskedSearchExpressions($, query = {}) {
   const full = selfExpr($, query);
   const nick = safeString($, '$account.directoryNickName');
   const real = safeString($, '$account.directoryRealName');
+  const rawNick = safeString($, '$account.nickName');
+  const rawReal = safeString($, '$account.realName');
   const searchNick = $.cond({
-    if: $.and([$.neq([real, '']), sameNameExpression($, nick, real)]),
+    if: $.and([$.neq([rawReal, '']), sameNameExpression($, rawNick, rawReal)]),
     then: maskRealExpression($, nick, full),
     else: nick,
   });

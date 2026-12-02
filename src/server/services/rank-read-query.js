@@ -51,8 +51,9 @@ function searchNames(user, viewerId, canSeeAllRealNames, privacyMaskEnabled = tr
   const full = privacyMaskEnabled === false || canSeeAllRealNames === true || (viewerId && userId === viewerId);
   const nick = normalizedAccountName(user, 'nickName');
   const real = normalizedAccountName(user, 'realName');
+  const visibleNick = maskPublicNickName(user?.nickName, user?.realName, { canSeeFull: full, enabled: privacyMaskEnabled });
   return {
-    nickName: full ? nick : maskPublicNickName(nick, real, { canSeeFull: false, enabled: privacyMaskEnabled !== false }),
+    nickName: visibleNick === (user?.nickName || '') ? nick : normalizeRankKeyword(visibleNick),
     realName: full ? real : maskRealName(real, { enabled: privacyMaskEnabled !== false }),
   };
 }
@@ -207,10 +208,11 @@ async function validPointsRows({ members, users, events, trainings, registration
     && member.status === SCHOOL_MEMBER_STATUS.ACTIVE);
   // 新鲜度判据与云端一致：只看本校 active 会员行。原先传全量 memberRows，
   // 别校或已离校的脏行会把整个协会打回实时聚合（本地慢、云端快）。
-  const settled = settledPointsOf(options.season, activeMembers, options.association);
-  const eventRows = settled ? [] : ((await resolve(events)) || []);
-  const trainingRows = settled ? [] : ((await resolve(trainings)) || []);
-  const registrationRows = settled ? [] : ((await resolve(registrations)) || []);
+  const settled = settledPointsOf(options.season, activeMembers, scope.association);
+  const inScope = row => row.schoolId === scope.schoolId && row.association === scope.association;
+  const eventRows = settled ? [] : ((await resolve(events)) || []).filter(inScope);
+  const trainingRows = settled ? [] : ((await resolve(trainings)) || []).filter(inScope);
+  const registrationRows = settled ? [] : ((await resolve(registrations)) || []).filter(inScope);
   const pointsByUser = settled || aggregatePoints({
     events: eventRows,
     trainings: trainingRows,
