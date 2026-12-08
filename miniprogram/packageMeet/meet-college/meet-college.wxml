@@ -108,7 +108,7 @@
           bindtap="onToggleApplicant"
         >
           <text class="meet-person-name">{{person.name}}</text>
-          <text class="meet-person-gender">{{person.gender === 'female' ? '女' : person.gender === 'male' ? '男' : ''}}</text>
+          <text class="meet-person-gender">{{person.gender === 'F' ? '女' : person.gender === 'M' ? '男' : '性别未完善'}}</text>
           <text class="meet-person-check">{{person.checked ? '✓' : ''}}</text>
         </view>
         <button wx:if="{{!activeClosed}}" class="btn btn-primary" bindtap="onSubmitEntry" disabled="{{busy}}">提交本院名单</button>

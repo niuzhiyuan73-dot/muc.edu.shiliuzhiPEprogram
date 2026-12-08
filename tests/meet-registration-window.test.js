@@ -31,7 +31,7 @@ const AFTER_CLOSE = new Date('2026-10-25T08:00:00Z');
 
 const users = ['u_admin', LEAD, ...STUDENTS].map((id) => ({
   _id: id, openId: `o_${id}`, nickName: id, realName: id,
-  platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
+  gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
 }));
 const members = ['u_admin', LEAD, ...STUDENTS].map((id) => ({
   _id: schoolMemberKey(id, SCHOOL), schoolId: SCHOOL, userId: id, collegeId: 'c01',

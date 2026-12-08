@@ -37,7 +37,7 @@ const STUDENTS = ['u_s1', 'u_s2', 'u_s3', 'u_s4', 'u_s5'];
 
 const users = ['u_admin', LEAD, CHIEF, 'member', ...STUDENTS].map((id) => ({
   _id: id, openId: `o_${id}`, nickName: id, realName: id,
-  platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
+  gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
 }));
 const members = ['u_admin', LEAD, CHIEF, 'member', ...STUDENTS].map((id) => ({
   _id: schoolMemberKey(id, SCHOOL), schoolId: SCHOOL, userId: id, collegeId: 'c01',

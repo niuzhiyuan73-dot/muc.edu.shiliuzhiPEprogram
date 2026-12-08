@@ -229,6 +229,29 @@ test('「我是不是部长」：在任返回本院，撤销后返回空串', as
   assert.equal(after.data.collegeId, '');
 });
 
+test('授权记录还在，但学籍失效 / 账号停用 / 主校不是本校时一律不认部长身份', async () => {
+  const repo = makeRepo();
+  const admin = await ctxOf(repo, 'u_admin');
+  await grantMeetCollegeLead({ collegeId: 'c01', userId: 'u_lead' }, admin);
+  assert.equal((await getMyMeetCollegeLead({}, await ctxOf(repo, 'u_lead'))).data.collegeId, 'c01');
+
+  const memberId = schoolMemberKey('u_lead', SCHOOL);
+  const member = await repo.schoolMembers.getById(memberId);
+  const mine = () => getMyMeetCollegeLead({}, ctxOf(repo, 'u_lead'));
+
+  await repo.schoolMembers.set(memberId, { ...member, status: 'transferred' });
+  assert.equal((await mine()).data.collegeId, '', '转校后残留授权不应继续生效');
+
+  await repo.schoolMembers.set(memberId, member);
+  await repo.users.set('u_lead', { ...users.find((u) => u._id === 'u_lead'), platformStatus: 'disabled' });
+  assert.equal((await mine()).data.collegeId, '', '停用账号不应继续生效');
+
+  await repo.users.set('u_lead', { ...users.find((u) => u._id === 'u_lead'), primarySchoolId: 'other' });
+  assert.equal((await mine()).data.collegeId, '', '主校不是本校时不应继续生效');
+
+  assert.equal((await readLead(repo, 'c01')).status, MEET_COLLEGE_LEAD_STATUS.ACTIVE, '只读判定不改动授权记录');
+});
+
 test('停用账号不能行使部长权限', async () => {
   const repo = makeRepo();
   const admin = await ctxOf(repo, 'u_admin');

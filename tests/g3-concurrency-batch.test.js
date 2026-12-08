@@ -192,7 +192,7 @@ describe('3. 百人成绩发布（100 学院报名）+ 20 路并发录分无全�
       { _id: 'u_admin', openId: 'o_admin', name: '校管理员', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL },
       { _id: 'u_j1', openId: 'o_j1', name: '裁判', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL },
       ...colleges.map((c) => ({ _id: `u_l_${c}`, openId: `o_l_${c}`, name: `${c}部长`, platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL })),
-      ...colleges.map((c) => ({ _id: `u_s_${c}`, openId: `o_s_${c}`, name: `${c}选手`, platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL })),
+      ...colleges.map((c) => ({ _id: `u_s_${c}`, openId: `o_s_${c}`, name: `${c}选手`, gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL })),
     ];
     const members = [
       { _id: schoolMemberKey('u_admin', SCHOOL), schoolId: SCHOOL, userId: 'u_admin', collegeId: 'c001', status: 'active', gender: 'male' },
@@ -276,7 +276,7 @@ describe('3. 百人成绩发布（100 学院报名）+ 20 路并发录分无全�
     const users = [
       { _id: 'u_admin', openId: 'o_admin', name: '校管理员', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL },
       ...Array.from({ length: N }, (_, i) => ({ _id: `u_j_${i}`, openId: `o_j_${i}`, name: `裁判${i}`, platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL })),
-      ...Array.from({ length: N }, (_, i) => ({ _id: `u_s_${i}`, openId: `o_s_${i}`, name: `学生${i}`, platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL })),
+      ...Array.from({ length: N }, (_, i) => ({ _id: `u_s_${i}`, openId: `o_s_${i}`, name: `学生${i}`, gender: i < 10 ? 'M' : 'F', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL })),
     ];
     const members = users.map((u) => {
       const idx = u._id.startsWith('u_s_') ? Number(u._id.slice(4)) : 0;

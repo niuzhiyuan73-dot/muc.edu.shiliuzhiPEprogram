@@ -36,7 +36,7 @@ const users = [
   ['u_a', '甲'], ['u_a2', '甲二'], ['u_b', '乙'], ['u_c', '丙'],
   ['u_j1', '裁判一'], ['u_j2', '裁判二'], ['u_j3', '裁判三'],
 ].map(([id, name]) => ({
-  _id: id, openId: `o_${id}`, name, platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
+  _id: id, openId: `o_${id}`, name, gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
 }));
 
 const colleges = COL.map((id, index) => ({

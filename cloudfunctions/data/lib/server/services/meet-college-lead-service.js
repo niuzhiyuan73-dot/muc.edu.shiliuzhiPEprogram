@@ -28,7 +28,7 @@ const {
   meetCollegeLeadKey, MEET_COLLEGE_LEAD_STATUS,
 } = require('../../shared/utils/meet-scope.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
-const { canManageMeet, isActiveMeetLead } = require('./meet-permission.js');
+const { canManageMeet, canLeadCollegeMeet, isActiveMeetLead } = require('./meet-permission.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
 
 // DTO 补 ok:true，与其余三域同形（见 meet-service.js 的说明）。
@@ -213,8 +213,9 @@ async function getMyMeetCollegeLead(payload = {}, ctx) {
     ctx.repo.sportsMeetCollegeLeads.listBySchool(fresh.schoolId),
     ctx.repo.colleges.listBySchool(fresh.schoolId),
   ]);
-  const mine = leads.find((doc) => doc.schoolId === fresh.schoolId
-    && isActiveMeetLead(doc) && doc.userId === fresh.actorId);
+  // 与报名侧同一把尺子：授权记录有效还不够，账号得有效、本校在册、主校就是这里。
+  // 只比对 userId 会让转校后残留的授权继续点亮工作台入口。
+  const mine = leads.find((doc) => canLeadCollegeMeet(fresh, doc, doc.collegeId));
   if (!mine) return ok({ collegeId: '', collegeName: '', message: '' });
 
   const college = colleges.find((doc) => doc.collegeId === mine.collegeId);

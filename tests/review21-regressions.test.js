@@ -253,7 +253,7 @@ test('P0-1：真实微信注册账号 acc:<40位hex> 可完整走通运动会部
 
   const users = [adminId, leadId, stuId, judgeId].map((id) => ({
     _id: id, openId: id, nickName: id.slice(0, 10),
-    platformStatus: 'active', platformRole: 'member', primarySchoolId: 'muc',
+    gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: 'muc',
   }));
   const schoolMembers = [adminId, leadId, stuId, judgeId].map((id) => ({
     _id: schoolMemberKey(id, 'muc'), schoolId: 'muc', userId: id,

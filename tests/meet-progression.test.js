@@ -43,7 +43,7 @@ const people = [
   ['u_j1', '裁判一'], ['u_j2', '裁判二'], ['u_j3', '裁判三'],
 ];
 const users = people.map(([id, name]) => ({
-  _id: id, openId: `o_${id}`, name, platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
+  _id: id, openId: `o_${id}`, name, gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
 }));
 const colleges = COLLEGES.map((id, index) => ({
   _id: collegeKey(SCHOOL, id), schoolId: SCHOOL, collegeId: id, name: `${index + 1} 院`, status: 'active',

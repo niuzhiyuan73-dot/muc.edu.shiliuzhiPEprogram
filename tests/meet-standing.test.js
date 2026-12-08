@@ -39,7 +39,7 @@ const ids = ['u_admin', ...COLLEGES.map((c) => LEAD[c]), ...JUDGES,
   ...COLLEGES.flatMap((c) => STUDENTS[c])];
 const users = ids.map((id) => ({
   _id: id, openId: `o_${id}`, nickName: id, realName: id,
-  platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
+  gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
 }));
 const colleges = COLLEGES.map((id, index) => ({
   _id: collegeKey(SCHOOL, id), schoolId: SCHOOL, collegeId: id, name: `${index + 1} 院`, status: 'active',

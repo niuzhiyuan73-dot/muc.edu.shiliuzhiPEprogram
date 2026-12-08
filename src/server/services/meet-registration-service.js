@@ -35,10 +35,11 @@ const {
 const { schoolMemberKey, collegeKey, SCHOOL_MEMBER_STATUS } = require('../../shared/utils/school.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const {
-  meetReadable, canManageMeet, canPublishMeetResult, canLeadCollegeMeet, isActiveMeetLead,
+  meetReadable, canManageMeet, canPublishMeetResult, canLeadCollegeMeet,
 } = require('./meet-permission.js');
 const { meetCollegeLeadKey } = require('../../shared/utils/meet-scope.js');
 const { countsTowardPersonalQuota } = require('../../shared/services/meet-measure.js');
+const { GENDER } = require('../../shared/utils/constants.js');
 
 // DTO 补 ok:true，与其余三域同形（见 meet-service.js 的说明）。
 const ok = (data) => ({ ok: true, data: { ...data, ok: data.ok === undefined ? true : data.ok } });
@@ -145,7 +146,7 @@ async function resolveCollege(ctx, payload = {}) {
   let isOwnLead = false;
   if (ownCollege) {
     const lead = await leadOf(ctx, ownCollege);
-    isOwnLead = Boolean(isActiveMeetLead(lead) && lead.userId === ctx.actorId);
+    isOwnLead = canLeadCollegeMeet(ctx, lead, ownCollege);
   }
   const canProxy = canPublishMeetResult(ctx);
   if (requested && canProxy && (!isOwnLead || requested !== ownCollege)) {
@@ -473,7 +474,7 @@ async function listMeetCollegeEvents(payload = {}, ctx) {
 
   const rows = events.map((event) => {
     const mine = entries.filter((row) => row.eventKey === event._id
-      && row.collegeId === collegeId && row.status !== MEET_ENTRY_STATUS.WITHDRAWN);
+      && row.collegeId === collegeId && isLiveEntry(row));
     const applicants = interests.filter((doc) => doc.eventKey === event._id
       && doc.collegeId === collegeId && isActiveInterest(doc));
     return {
@@ -517,24 +518,22 @@ async function getMeetApplicantPool(payload = {}, ctx) {
   // 原实现 `Promise.all(interests.map(async ...))` 里每人两次 `getById`：
   // 热门项目（800 米、入场式）一个学院几百人报名就是上千次点读，`Promise.all`
   // 只是并发、不减少总量，读配额照付。
-  // 现在：本院在册名单**一次范围读**（`listBySchool`），账号按这批人**批读**
-  // （`users.listByIds`，每 100 个一批）。2000 人的学校从 2N 次降到约 25 次。
+  // 现在：账号按这批人**批读**（`users.listByIds`，每 100 个一批），2000 人的学校
+  // 从 2N 次降到约 20 次。原先那次全校学籍范围读只为取性别，而学籍文档不写性别
+  // （性别按设计只留在平台账号上），已经连同下面的口径一起去掉。
   const userIds = interests.map((doc) => doc.userId);
-  const [roster, userRows] = await Promise.all([
-    ctx.repo.schoolMembers.listBySchool(ctx.schoolId),
-    userIds.length > 0 ? ctx.repo.users.listByIds(userIds) : [],
-  ]);
-  const memberByUser = new Map(roster.map((row) => [row.userId, row]));
+  const userRows = userIds.length > 0 ? await ctx.repo.users.listByIds(userIds) : [];
   const userById = new Map(userRows.map((user) => [user._id, user]));
 
   const members = interests.map((doc) => {
     const user = userById.get(doc.userId);
-    const member = memberByUser.get(doc.userId);
     return {
       userId: doc.userId,
       // 账号姓名在 nickName / realName 上；只读 name 会让整张申请人池都是「未命名」
       name: (user && (user.realName || user.nickName || user.name)) || '未命名',
-      gender: (member && member.gender) || '',
+      // 与提交名单的资格校验同源：性别只认平台账号（'M' / 'F'）。读学籍副本会让
+      // 部长看到一个空性别、提交时才被拒。
+      gender: (user && user.gender) || '',
     };
   });
 
@@ -602,6 +601,8 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
       return refused(`该项目每组需 ${expected} 人，当前选了 ${userIds.length} 人`);
     }
 
+    const requiredGender = event.doc.group === 'male' ? GENDER.MALE
+      : event.doc.group === 'female' ? GENDER.FEMALE : null;
     // 成员资格：必须本学院在册，且提交过意向（D14／D16）。
     for (const userId of userIds) {
       const member = await tx.schoolMembers.getById(schoolMemberKey(userId, fresh.schoolId));
@@ -611,6 +612,10 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
         return refused('名单包含账号已停用或已转校的学生');
       }
       if (member.collegeId !== collegeId) return refused('名单包含其他学院的学生');
+      // 性别属于平台账号，不能用学籍副本或客户端字段替代；混合组不设性别限制。
+      if (requiredGender && user.gender !== requiredGender) {
+        return refused(`该项目为${event.doc.group === 'male' ? '男子' : '女子'}组，名单包含性别不符或未完善性别的学生`);
+      }
       const claim = snapshot.byKey.get(meetClaimKey(fresh.meetId, event.doc._id, userId));
       if (claim?.status === 'active') return refused('名单中有学生已在本项目报名');
       const interest = snapshot.interests.get(userId);

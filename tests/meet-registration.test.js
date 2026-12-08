@@ -28,7 +28,8 @@ const users = [
   ['u_admin', '校管理员'], ['u_lead', '一部部长'], ['u_s1', '学生一'], ['u_s2', '学生二'],
   ['u_s3', '学生三'], ['u_o1', '二院学生'], ['u_lead2', '二部部长'], ['u_none', '无学院学生'],
 ].map(([id, name]) => ({
-  _id: id, openId: `o_${id}`, name, platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
+  _id: id, openId: `o_${id}`, name, gender: id === 'u_s2' ? 'F' : 'M',
+  platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
 }));
 
 const colleges = [
@@ -56,7 +57,7 @@ const ctxOf = (repo, actorId, meetId = '', at = T0) => buildMeetContext({
 });
 
 /** 建一个「已发布报名、配好项目、授好部长」的世界 */
-async function makeWorld() {
+async function makeWorld({ female = false } = {}) {
   const repo = createSchoolMemoryRepo({
     schools: [{ _id: SCHOOL, schoolId: SCHOOL, name: '中央民族大学', status: 'active' }],
     users, colleges, schoolMembers, schoolRoles,
@@ -74,6 +75,7 @@ async function makeWorld() {
   await meetService.configureMeetEvent({ templateId: 'sprint-400m', group: 'male' }, admin);
   await meetService.configureMeetEvent({ templateId: 'relay-4x100', group: 'male', members: 4 }, admin);
   await meetService.configureMeetEvent({ templateId: 'show-gymnastics', group: 'mixed', members: 3, perCollegeLimit: 1 }, admin);
+  if (female) await meetService.configureMeetEvent({ templateId: 'sprint-100m', group: 'female' }, admin);
   await meetService.publishMeetRegistration(WINDOW, admin);
 
   await leadService.grantMeetCollegeLead({ collegeId: 'c01', userId: 'u_lead' }, admin);
@@ -174,11 +176,11 @@ test('超过每学院上限被拒绝（D29）', async () => {
   const { repo, meetId } = await makeWorld();
   const eventKey = eventKeyOf(meetId, 'sprint-200m', 'male'); // 上限 1
   await interest(repo, 'u_s1', meetId, eventKey);
-  await interest(repo, 'u_s2', meetId, eventKey);
+  await interest(repo, 'u_s3', meetId, eventKey);
 
   const first = await submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s1'] });
   assert.equal(first.ok, true, first.message);
-  const second = await submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s2'] });
+  const second = await submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s3'] });
   assert.equal(second.ok, false);
   assert.match(second.message, /名额已满/);
 });
@@ -187,11 +189,11 @@ test('并发抢最后一个名额只有一个成功', async () => {
   const { repo, meetId } = await makeWorld();
   const eventKey = eventKeyOf(meetId, 'sprint-200m', 'male');
   await interest(repo, 'u_s1', meetId, eventKey);
-  await interest(repo, 'u_s2', meetId, eventKey);
+  await interest(repo, 'u_s3', meetId, eventKey);
 
   const [a, b] = await Promise.all([
     submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s1'] }),
-    submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s2'] }),
+    submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s3'] }),
   ]);
   const okCount = [a, b].filter((result) => result.ok).length;
   assert.equal(okCount, 1, '并发提交超卖了名额');
@@ -229,7 +231,7 @@ test('个人项目最多 2 项；团体项目不计入个人额度（D35）', as
   const relay = eventKeyOf(meetId, 'relay-4x100', 'male');
 
   for (const key of [k100, k200, k400]) await interest(repo, 'u_s1', meetId, key);
-  for (const id of ['u_s1', 'u_s2', 'u_s3', 'u_lead']) await interest(repo, id, meetId, relay);
+  for (const id of ['u_s1', 'u_admin', 'u_s3', 'u_lead']) await interest(repo, id, meetId, relay);
 
   assert.equal((await submit(repo, 'u_lead', meetId, { eventKey: k100, userIds: ['u_s1'] })).ok, true);
   assert.equal((await submit(repo, 'u_lead', meetId, { eventKey: k200, userIds: ['u_s1'] })).ok, true);
@@ -241,7 +243,7 @@ test('个人项目最多 2 项；团体项目不计入个人额度（D35）', as
 
   // 接力是团体项目，不计入个人额度，仍可报名
   const team = await submit(repo, 'u_lead', meetId, {
-    eventKey: relay, userIds: ['u_s1', 'u_s2', 'u_s3', 'u_lead'],
+    eventKey: relay, userIds: ['u_s1', 'u_admin', 'u_s3', 'u_lead'],
   });
   assert.equal(team.ok, true, team.message);
 });
@@ -282,8 +284,17 @@ test('驳回：释放名额、意向回退，可重新提交（B5 回退）', as
   const mine = await reg.getMyMeetParticipation({}, await ctxOf(repo, 'u_s1', meetId));
   assert.equal(mine.data.interests[0].status, 'pending', '意向应回到待选拔');
 
+  const board = await reg.listMeetCollegeEvents({}, await ctxOf(repo, 'u_lead', meetId));
+  const reopened = board.data.items.find(row => row.eventKey === eventKey);
+  assert.equal(reopened.closed, false, '驳回历史不能让页面隐藏重报按钮');
+  assert.equal(reopened.used, 0);
+  assert.equal(reopened.pending, 0);
+
   const resubmit = await submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s1'] });
   assert.equal(resubmit.ok, true, '驳回后应可重新提交');
+  const pendingBoard = await reg.listMeetCollegeEvents({}, await ctxOf(repo, 'u_lead', meetId));
+  assert.equal(pendingBoard.data.items.find(row => row.eventKey === eventKey).closed, true,
+    '重新提交后的待审名单仍应关闭重复提交入口');
 });
 
 test('本院本项目提交后，其他学生不能再提交意向（D25）', async () => {
@@ -363,17 +374,22 @@ test('学院工作台给出已报/上限/待审/意向人数', async () => {
   assert.equal(row.applicants, 1, '已入选者不再计入待选人数');
 });
 
-test('申请人池只列本院意向，带姓名与性别', async () => {
+test('申请人池只列本院意向，姓名与性别都取自平台账号', async () => {
   const { repo, meetId } = await makeWorld();
   const eventKey = eventKeyOf(meetId, 'sprint-100m', 'male');
   await interest(repo, 'u_s1', meetId, eventKey);
   await interest(repo, 'u_s2', meetId, eventKey);
   await interest(repo, 'u_o1', meetId, eventKey);
+  // 学籍副本故意与账号相反：线上学籍文档根本不写性别，池子不能拿它当依据。
+  const memberId = schoolMemberKey('u_s2', SCHOOL);
+  await repo.schoolMembers.set(memberId, { ...await repo.schoolMembers.getById(memberId), gender: 'male' });
+  await repo.users.set('u_s1', { ...await repo.users.getById('u_s1'), gender: '' });
 
   const pool = await reg.getMeetApplicantPool({ eventKey }, await ctxOf(repo, 'u_lead', meetId));
   assert.equal(pool.ok, true, pool.message);
   assert.deepEqual(pool.data.items.map((row) => row.userId).sort(), ['u_s1', 'u_s2']);
-  assert.equal(pool.data.items.find((row) => row.userId === 'u_s2').gender, 'female');
+  assert.equal(pool.data.items.find((row) => row.userId === 'u_s2').gender, 'F');
+  assert.equal(pool.data.items.find((row) => row.userId === 'u_s1').gender, '', '账号没填性别时不能显示成男或女');
 });
 
 
@@ -452,4 +468,136 @@ test('提交已落库而选中状态还未回写时，学生不能撤回已占�
   assert.equal((await submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s1'] })).ok, true);
   assert.equal(withdrawal.ok, false);
   assert.equal((await reg.getMyMeetParticipation({}, student)).data.interests[0].status, 'selected');
+});
+
+test('部长授权残留时，失效的学校身份不能读取申请人、提交或撤回名单', async () => {
+  for (const change of ['transferred', 'left', 'disabled', 'foreign-primary', 'disabled-account']) {
+    const { repo, meetId } = await makeWorld();
+    const eventKey = eventKeyOf(meetId, 'sprint-100m', 'male');
+    await interest(repo, 'u_s1', meetId, eventKey);
+    await interest(repo, 'u_s3', meetId, eventKey);
+    const entry = await submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s1'] });
+    assert.equal(entry.ok, true, entry.message);
+    const lead = await ctxOf(repo, 'u_lead', meetId);
+    if (['transferred', 'left', 'disabled'].includes(change)) {
+      await repo.schoolMembers.set(lead.schoolMember._id, { ...lead.schoolMember, status: change });
+    } else {
+      await repo.users.set(lead.actorId, { ...lead.actor,
+        ...(change === 'foreign-primary' ? { primarySchoolId: 'buaa' } : { platformStatus: 'disabled' }),
+      });
+    }
+    // 故意保留 active 的学院部长授权，模拟转校事务已提交而授权清理尚未完成。
+    const fresh = await ctxOf(repo, 'u_lead', meetId);
+    const before = await repo.sportsMeetEntries.getById(entry.data.entry._id);
+    for (const response of [
+      await reg.listMeetCollegeEvents({}, fresh),
+      await reg.getMeetApplicantPool({ eventKey }, fresh),
+      await reg.listMeetEntries({}, fresh),
+      await reg.submitMeetCollegeEntry({ eventKey, userIds: ['u_s3'] }, fresh),
+      await reg.withdrawMeetCollegeEntry({ entryKey: entry.data.entry._id }, fresh),
+    ]) assert.equal(response.ok, false, change);
+    assert.deepEqual(await repo.sportsMeetEntries.getById(before._id), before);
+    assert.equal((await repo.sportsMeetEntries.list()).length, 1);
+    const quota = await repo.sportsMeetQuotaUsage.getById(meetQuotaKey(meetId, eventKey, 'c01'));
+    assert.equal(quota.pending, 1, '无权撤回不能释放名额');
+  }
+});
+
+test('部长在请求取完快照后转校，事务内仍拒绝提交', async () => {
+  const { repo, meetId } = await makeWorld();
+  const eventKey = eventKeyOf(meetId, 'sprint-100m', 'male');
+  await interest(repo, 'u_s1', meetId, eventKey);
+  const lead = await ctxOf(repo, 'u_lead', meetId);
+  const transact = repo.transaction.bind(repo);
+  repo.transaction = async work => {
+    repo.transaction = transact;
+    await repo.schoolMembers.set(lead.schoolMember._id, { ...lead.schoolMember, status: 'transferred' });
+    await repo.users.set(lead.actorId, { ...lead.actor, primarySchoolId: 'buaa' });
+    return transact(work);
+  };
+  const result = await reg.submitMeetCollegeEntry({ eventKey, userIds: ['u_s1'] }, lead);
+  assert.equal(result.ok, false);
+  assert.equal((await repo.sportsMeetEntries.list()).length, 0);
+  assert.equal(await repo.sportsMeetQuotaUsage.getById(meetQuotaKey(meetId, eventKey, 'c01')), null);
+});
+
+test('男、女组按平台账号性别校验名单，代报与学籍副本不能绕过', async () => {
+  for (const [group, studentId, gender, allowed, byAdmin] of [
+    ['male', 'u_s1', 'M', true, false],
+    ['male', 'u_s2', 'F', false, false],
+    ['female', 'u_s2', 'F', true, false],
+    ['female', 'u_s1', 'M', false, true],
+    ['male', 'u_s1', '', false, false],
+  ]) {
+    const { repo, meetId } = await makeWorld({ female: group === 'female' });
+    const account = await repo.users.getById(studentId);
+    await repo.users.set(studentId, { ...account, gender });
+    // 学籍副本不作为性别凭证，特意让它与账号相反。
+    const memberId = schoolMemberKey(studentId, SCHOOL);
+    const member = await repo.schoolMembers.getById(memberId);
+    await repo.schoolMembers.set(memberId, { ...member, gender: gender === 'M' ? 'female' : 'male' });
+    const eventKey = eventKeyOf(meetId, 'sprint-100m', group);
+    assert.equal((await interest(repo, studentId, meetId, eventKey)).ok, true);
+    const response = await submit(repo, byAdmin ? 'u_admin' : 'u_lead', meetId,
+      { eventKey, userIds: [studentId], ...(byAdmin ? { collegeId: 'c01' } : {}) });
+    assert.equal(response.ok, allowed, `${group}/${gender}/${byAdmin}: ${response.message}`);
+    assert.equal((await repo.sportsMeetEntries.list()).length, allowed ? 1 : 0);
+    if (!allowed) {
+      assert.match(response.message, /性别/);
+      assert.equal(await repo.sportsMeetQuotaUsage.getById(meetQuotaKey(meetId, eventKey, 'c01')), null);
+    }
+  }
+});
+
+test('混合组接受不同性别的队员，男子接力逐人校验且拒绝时不占名额', async () => {
+  const { repo, meetId } = await makeWorld();
+  const mixed = eventKeyOf(meetId, 'show-gymnastics', 'mixed');
+  const relay = eventKeyOf(meetId, 'relay-4x100', 'male');
+  for (const eventKey of [mixed, relay]) {
+    for (const userId of ['u_s1', 'u_s2', 'u_s3', 'u_lead']) {
+      assert.equal((await interest(repo, userId, meetId, eventKey)).ok, true);
+    }
+  }
+  const accepted = await submit(repo, 'u_lead', meetId, { eventKey: mixed, userIds: ['u_s1', 'u_s2', 'u_s3'] });
+  assert.equal(accepted.ok, true, accepted.message);
+  const rejected = await submit(repo, 'u_lead', meetId, { eventKey: relay, userIds: ['u_s1', 'u_s2', 'u_s3', 'u_lead'] });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.message, /性别/);
+  assert.equal(await repo.sportsMeetQuotaUsage.getById(meetQuotaKey(meetId, relay, 'c01')), null);
+  assert.equal((await repo.sportsMeetEntries.list()).length, 1);
+});
+
+test('撤回最后一条有效名单后工作台重开，驳回历史不影响其他待审或已通过名单', async () => {
+  const { repo, meetId } = await makeWorld();
+  const eventKey = eventKeyOf(meetId, 'sprint-100m', 'male');
+  for (const userId of ['u_s1', 'u_s3']) await interest(repo, userId, meetId, eventKey);
+  const first = await submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s1'] });
+  const second = await submit(repo, 'u_lead', meetId, { eventKey, userIds: ['u_s3'] });
+  const admin = await ctxOf(repo, 'u_admin', meetId);
+  const lead = await ctxOf(repo, 'u_lead', meetId);
+  assert.equal((await reg.reviewMeetEntry({ entryKey: first.data.entry._id, decision: 'reject' }, admin)).ok, true);
+  const rowOf = async () => (await reg.listMeetCollegeEvents({}, lead)).data.items.find(row => row.eventKey === eventKey);
+  assert.equal((await rowOf()).closed, true, '另一条待审名单仍然有效');
+  assert.equal((await reg.reviewMeetEntry({ entryKey: second.data.entry._id, decision: 'approve' }, admin)).ok, true);
+  assert.equal((await rowOf()).used, 1);
+  assert.equal((await rowOf()).closed, true, '已通过名单仍然有效');
+  assert.equal((await reg.withdrawMeetCollegeEntry({ entryKey: second.data.entry._id }, lead)).ok, true);
+  const reopened = await rowOf();
+  assert.equal(reopened.closed, false);
+  assert.equal(reopened.used, 0);
+  assert.equal(reopened.pending, 0);
+});
+
+test('转校后残留的部长授权不再点亮运动会详情里的学院工作台入口', async () => {
+  const { repo, meetId } = await makeWorld();
+  const before = await meetService.getSportsMeet({}, await ctxOf(repo, 'u_lead', meetId));
+  assert.equal(before.data.permissions.collegeId, 'c01');
+  assert.equal(before.data.permissions.canLeadCollege, true);
+
+  const memberId = schoolMemberKey('u_lead', SCHOOL);
+  await repo.schoolMembers.set(memberId, { ...await repo.schoolMembers.getById(memberId), status: 'transferred' });
+
+  const after = await meetService.getSportsMeet({}, await ctxOf(repo, 'u_lead', meetId));
+  assert.equal(after.data.permissions.collegeId, '', '授权记录仍在，但身份已失效');
+  assert.equal(after.data.permissions.canLeadCollege, false);
 });

@@ -41,7 +41,7 @@ const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const { schoolMemberKey } = require('../../shared/utils/school.js');
 const { countsTowardPersonalQuota } = require('../../shared/services/meet-measure.js');
 const { registrationWindow } = require('./meet-registration-service.js');
-const { meetReadable, canManageMeet, canPublishMeetResult, isActiveMeetLead } = require('./meet-permission.js');
+const { meetReadable, canManageMeet, canPublishMeetResult, canLeadCollegeMeet } = require('./meet-permission.js');
 const { meetCollegeLeadKey } = require('../../shared/utils/meet-scope.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
 
@@ -872,10 +872,12 @@ async function getSportsMeet(payload = {}, ctx) {
   const canManage = canManageMeet(fresh);
   if (met.status === MEET_STATUS.DRAFT && !canManage) return refused('运动会尚未发布');
 
-  const lead = fresh.schoolMember && fresh.schoolMember.collegeId
-    ? await ctx.repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(fresh.schoolId, fresh.schoolMember.collegeId))
+  const ownCollege = fresh.schoolMember ? fresh.schoolMember.collegeId : '';
+  const lead = ownCollege
+    ? await ctx.repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(fresh.schoolId, ownCollege))
     : null;
-  const collegeId = lead && isActiveMeetLead(lead) && lead.userId === fresh.actorId ? lead.collegeId : '';
+  // 入口标记与报名侧同一把尺子：转校后残留的授权不能继续点亮学院工作台。
+  const collegeId = canLeadCollegeMeet(fresh, lead, ownCollege) ? ownCollege : '';
 
   const events = await listEventsOf(ctx.repo, fresh);
   if (canManage) {

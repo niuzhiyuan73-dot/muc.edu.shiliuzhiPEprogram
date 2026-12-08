@@ -109,13 +109,13 @@ const STUDENTS = Object.fromEntries(COLLEGE_IDS.map((id) => [
 function demoUsers() {
   const users = [{
     _id: 'm_admin', openId: 'mock_openid_m_admin', nickName: '演示校管', realName: '演示校管',
-    platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
+    gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
   }];
   for (const judgeId of JUDGES) {
     users.push({
       _id: judgeId, openId: `mock_openid_${judgeId}`, nickName: JUDGE_NAMES[judgeId],
       realName: JUDGE_NAMES[judgeId],
-      platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
+      gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
     });
   }
   for (const collegeId of COLLEGE_IDS) {
@@ -123,14 +123,14 @@ function demoUsers() {
       _id: LEAD_OF[collegeId], openId: `mock_openid_m_lead_${collegeId}`,
       nickName: `${COLLEGES[COLLEGE_IDS.indexOf(collegeId)]}部长（演示）`,
       realName: `${COLLEGES[COLLEGE_IDS.indexOf(collegeId)]}部长（演示）`,
-      platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
+      gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
     });
     for (const userId of STUDENTS[collegeId]) {
       users.push({
         _id: userId, openId: `mock_openid_${userId}`,
         nickName: `${COLLEGES[COLLEGE_IDS.indexOf(collegeId)]}${userId.slice(-1)}号（演示）`,
         realName: `${COLLEGES[COLLEGE_IDS.indexOf(collegeId)]}${userId.slice(-1)}号（演示）`,
-        platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
+        gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
       });
     }
   }

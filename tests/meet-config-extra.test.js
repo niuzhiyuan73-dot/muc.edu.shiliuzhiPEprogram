@@ -51,7 +51,7 @@ const users = ids.map((id) => ({
   // 姓名只在 nickName / realName 上，没有 name —— 与线上账号一致
   nickName: NAMES[id] || '',
   realName: NAMES[id] || '',
-  platformStatus: 'active',
+  gender: 'M', platformStatus: 'active',
   platformRole: 'member',
   primarySchoolId: SCHOOL,
 }));

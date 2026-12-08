@@ -46,7 +46,7 @@ function makeBaseRepo(extra = {}) {
   ];
   const users = userIds.map(([id]) => ({
     _id: id, openId: `o_${id}`, nickName: id, realName: id,
-    platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
+    gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: SCHOOL,
   }));
   const schoolMembers = userIds.map(([userId, collegeId]) => ({
     _id: schoolMemberKey(userId, SCHOOL), schoolId: SCHOOL, userId, collegeId, status: 'active', gender: 'male',
