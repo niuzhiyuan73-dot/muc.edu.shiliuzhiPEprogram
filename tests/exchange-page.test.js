@@ -66,6 +66,21 @@ test('裁判选人分页追加、失败清旧名单并允许重试', async () =>
   assert.equal(p.data.refereePicker.loading, false);
 });
 
+test('漏填一方比分不会提交，显式填写 0 可以提交', async () => {
+  const p = page();
+  p.data.detail = { event: { _id: 'event' }, matches: [{ _id: 'match', revision: 2 }] };
+  const submitted = [];
+  p.write = action => action({ submitExchangeScore: payload => submitted.push(payload) });
+  const submit = { currentTarget: { dataset: { matchid: 'match' } } };
+  p.onScoreInput({ ...submit, currentTarget: { dataset: { matchid: 'match', side: 'a' } }, detail: { value: '21' } });
+  await p.onSubmitScore(submit);
+  assert.equal(submitted.length, 0);
+  assert.match(p.data.error, /双方比分/);
+  p.onScoreInput({ currentTarget: { dataset: { matchid: 'match', side: 'b' } }, detail: { value: '0' } });
+  await p.onSubmitScore(submit);
+  assert.deepEqual(submitted, [{ eventId: 'event', matchId: 'match', scoreA: 21, scoreB: 0, expectedRevision: 2 }]);
+});
+
 test('local page completes invitation, guest acceptance, two-school signup and locking', async () => {
   const p = page();
   await p.onLoad();

@@ -79,7 +79,7 @@ probe('F5', '已下线的撤销接口不能改变已生效半决赛及下游决�
   const repo = fixture();
   const event = required(await call(repo, 'publishSchoolEvent', { requestId: 'bracket', title: '验收四人淘汰赛',
     matchType: MATCH_TYPE.SINGLES, level: 3, format: 'single_elim', bronzeMode: 'tied', seedMode: 'elo', seedCount: 4,
-    startTime: '2026-10-16T09:00:00Z', courtCount: 2 })).event;
+    startTime: new Date(now.getTime() + 60_000).toISOString(), courtCount: 2 })).event;
   for (const actor of [admin, member, 'audit_player_2', 'audit_player_3']) required(await call(repo, 'signUpSchoolEvent', { eventId: event.eventId }, actor));
   required(await call(repo, 'drawSchoolEvent', { eventId: event.eventId, seedValue: 42 }));
   required(await call(repo, 'startSchoolEvent', { eventId: event.eventId }));
@@ -87,9 +87,9 @@ probe('F5', '已下线的撤销接口不能改变已生效半决赛及下游决�
   assert.equal(firstRound.length, 2);
   for (const match of firstRound) {
     const wins = Math.floor(match.bestOf / 2) + 1;
-    required(await call(repo, 'submitSchoolMatch', { matchId: match.matchId,
-      scoreA: Array(wins).fill(match.gamePoints), scoreB: Array(wins).fill(0) }));
-    required(await call(repo, 'confirmSchoolMatch', { matchId: match.matchId }));
+    const recorded = required(await call(repo, 'submitSchoolMatch', { matchId: match.matchId,
+      scoreA: Array(wins).fill(match.gamePoints), scoreB: Array(wins).fill(0) })).match;
+    required(await call(repo, 'confirmSchoolMatch', { matchId: match.matchId, expectedRevision: recorded.revision }));
   }
   const downstream = required(await call(repo, 'listSchoolMatches', { eventId: event.eventId })).matches.filter(m => !firstRound.some(f => f.matchId === m.matchId));
   assert.ok(downstream.length > 0, '确认半决赛后应生成下游');

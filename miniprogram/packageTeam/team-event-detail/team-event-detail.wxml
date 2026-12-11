@@ -33,6 +33,8 @@
         class="btn btn-primary"
         bindtap="onDraw"
       >{{event.batchDrawPending ? '继续生成赛程' : '抽签并生成赛程'}}</view>
+      <view wx:if="{{event.status === 'locked' && !event.batchDrawPending}}" class="btn btn-outline"
+        bindtap="onReopenEntries">恢复报名</view>
       <view
         wx:if="{{event.format === 'single_elim' && (event.status === 'scheduled' || event.status === 'running') && rounds.length > 0}}"
         class="btn btn-ghost"
@@ -155,6 +157,8 @@
               data-matchid="{{match.matchId}}"
               bindtap="onRejectScore"
             >驳回</view>
+            <view wx:if="{{!isFootball && match.canReopenScore}}" class="mini"
+              data-matchid="{{match.matchId}}" bindtap="onReopenScore">退回更正</view>
             <view
               wx:if="{{!isFootball && match.canRecord && match.status !== 'canceled' && statFields.length > 0}}"
               class="mini"

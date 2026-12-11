@@ -142,12 +142,14 @@
             wx:if="{{item.canConfirm}}"
             class="mini-btn is-primary"
             data-match-id="{{item.matchId}}"
+            data-revision="{{item.revision}}"
             bindtap="onConfirm"
           >确认比分</view>
           <view
             wx:if="{{item.canConfirm}}"
             class="mini-btn"
             data-match-id="{{item.matchId}}"
+            data-revision="{{item.revision}}"
             data-kind="reject"
             bindtap="onOpenAction"
           >驳回</view>

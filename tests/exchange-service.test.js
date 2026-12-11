@@ -602,16 +602,35 @@ test('小组赛+淘汰：小组打完后自动接上淘汰签表，名次含小�
   assert.equal(done.event.results[0].placement, 1);
 });
 
-test('双败淘汰不满四人时拒绝抽签', async () => {
+test('双败淘汰不满四人时拒绝锁定并保留报名入口', async () => {
   const repo = fixture();
   const id = await create(repo, { format: 'double_elim' });
   await accept(repo, id);
   await signup(repo, id, 'demo_muc_member');
   await signup(repo, id, 'demo_buaa_member', 'buaa');
-  assert.equal((await call(repo, 'lockExchangeRoster', { eventId: id })).ok, true);
-  const drawn = await call(repo, 'drawExchangeEvent', { eventId: id, seedValue: 3 });
-  assert.equal(drawn.ok, false);
-  assert.match(drawn.message, /至少需要 4 名/);
+  const locked = await call(repo, 'lockExchangeRoster', { eventId: id });
+  assert.equal(locked.ok, false);
+  assert.match(locked.message, /至少需要 4 名/);
+  assert.equal((await repo.exchangeEvents.getById(id)).status, 'signup');
+});
+
+test('跨校弃权保留真实胜者并推进签表，比分留空', async () => {
+  const repo = fixture();
+  const eventId = await readyFour(repo);
+  assert.equal((await call(repo, 'drawExchangeEvent', { eventId, seedValue: 7 })).ok, true);
+  const detail = await call(repo, 'getExchangeEvent', { eventId });
+  const first = detail.matches.find(row => row.canForfeitA && row.nameA && row.nameB);
+  assert.ok(first);
+  const saved = await call(repo, 'submitExchangeScore', {
+    eventId, matchId: first._id, forfeitSide: 'A', expectedRevision: first.revision,
+  });
+  assert.equal(saved.ok, true, saved.message);
+  const stored = await repo.exchangeMatches.getById(first._id);
+  assert.equal(stored.status, 'active');
+  assert.equal(stored.winner, stored.playerB);
+  assert.equal(stored.forfeitSide, 'A');
+  assert.equal(stored.scoreA, null);
+  assert.equal(stored.scoreB, null);
 });
 
 test('六种赛制都能从创建走到确认名次：名次连续无空洞、第一名存在', async () => {

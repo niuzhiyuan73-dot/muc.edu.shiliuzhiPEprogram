@@ -56,6 +56,10 @@
         <view wx:if="{{item.isCollegeTeam}}" class="team-meta">学院队 · {{item.memberCount}} 人{{item.college ? ' · ' + item.college : ''}}</view>
         <view wx:else class="team-meta">队长 {{item.captainName}} · {{item.memberCount}} 人{{item.college ? ' · ' + item.college : ''}}</view>
       </view>
+      <view wx:if="{{canManage && item.status === 'pending'}}">
+        <button size="mini" data-teamid="{{item.teamId}}" data-approve="{{true}}" catchtap="onReviewTeam" disabled="{{reviewing}}">通过</button>
+        <button size="mini" data-teamid="{{item.teamId}}" data-approve="{{false}}" catchtap="onReviewTeam" disabled="{{reviewing}}">拒绝</button>
+      </view>
       <view class="team-arrow">›</view>
     </view>
     <view wx:if="{{hasMore || loadingMore}}" class="hint" bindtap="onMore">

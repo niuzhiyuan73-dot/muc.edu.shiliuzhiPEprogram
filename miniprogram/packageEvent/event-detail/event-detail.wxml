@@ -198,7 +198,7 @@
                 <view wx:if="{{match.canAssignReferee || match.canRecord || match.canConfirm}}" class="bracket-node-actions">
                   <view wx:if="{{match.canAssignReferee}}" class="mini-btn" data-match-id="{{match.matchId}}" bindtap="onOpenReferee">裁判</view>
                   <view wx:if="{{match.canRecord}}" class="mini-btn is-primary" data-match-id="{{match.matchId}}" bindtap="onRecordMatch">录分</view>
-                  <view wx:elif="{{match.canConfirm}}" class="mini-btn is-primary" data-match-id="{{match.matchId}}" bindtap="onConfirmMatch">确认</view>
+                  <view wx:elif="{{match.canConfirm}}" class="mini-btn is-primary" data-match-id="{{match.matchId}}" data-revision="{{match.revision}}" bindtap="onConfirmMatch">确认</view>
                 </view>
               </view>
             </view>
@@ -257,6 +257,7 @@
           wx:elif="{{item.canConfirm}}"
           class="mini-btn is-primary"
           data-match-id="{{item.matchId}}"
+          data-revision="{{item.revision}}"
           bindtap="onConfirmMatch"
         >确认</view>
       </view>

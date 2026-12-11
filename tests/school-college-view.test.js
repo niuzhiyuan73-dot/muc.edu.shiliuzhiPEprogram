@@ -21,13 +21,14 @@ const { createCollegeFixture, ADMIN, MEMBER } = require('./helpers/school-colleg
 const view = require('../miniprogram/packageCollege/services/school-college-view.js');
 
 const SCOPE = { schoolId: 'muc', association: 'pkb' };
+const nextDay = offset => new Date(Date.now() + offset * 86_400_000).toISOString();
 
 /** 发布一场学院赛（S2 写路径），返回 eventId。 */
 async function publish(fixture, token, extra = {}) {
   const published = await fixture.publishCollegeEvent({
     title: `置顶测试学院赛 ${token}`,
     legPlan: ['MS', 'WS'],
-    startTime: '2026-10-01T09:00:00',
+    startTime: nextDay(1),
     rosterMin: 1,
     rosterMax: 20,
     courtCount: 4,
@@ -43,8 +44,8 @@ describe('学院赛列表行 —— 旧栈置顶端到端的 S2 对应', () => {
     try {
       // 服务端排序：置顶优先，同状态按开赛时间升序——
       // 先发的 A 开赛更早，默认排前面；置顶后发的 B 才能看出被提到最前。
-      const first = await publish(fixture, 'a', { startTime: '2026-10-01T09:00:00' });
-      const second = await publish(fixture, 'b', { startTime: '2026-10-02T09:00:00' });
+      const first = await publish(fixture, 'a', { startTime: nextDay(1) });
+      const second = await publish(fixture, 'b', { startTime: nextDay(2) });
 
       fixture.to(ADMIN);
       const before = await view.loadCollegeEventListRows(SCOPE);

@@ -289,6 +289,7 @@ function buildCollegeEntryRow(entry, ctx = {}) {
 
   return {
     entryId: source._id || '',
+    revision: Number(source.revision || 1),
     eventId: source.eventId || '',
     college: source.college || '',
     status: state.status,

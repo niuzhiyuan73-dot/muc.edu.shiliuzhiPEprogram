@@ -105,6 +105,13 @@ function toIso(now) {
  * 正常窗口：meet.status=registration 且 now 落在 registration 区间内。
  * 补报窗口（D27）：校管理员开的 lateWindow 覆盖同一判断，仍由部长提交。
  */
+function registrationStillOpen(meet, now, { includeLate = true } = {}) {
+  if (!meet || ['deleted', 'draft', 'finished', 'archived'].includes(meet.status)) return false;
+  const nowMs = now instanceof Date ? now.getTime() : parseMeetTime(now);
+  const hasTime = window => window && parseMeetTime(window.closeAt) >= nowMs;
+  return Boolean((meet.status === MEET_STATUS.REGISTRATION && hasTime(meet.registration)) || (includeLate && hasTime(meet.lateWindow)));
+}
+
 function registrationWindow(meet, now) {
   if (!meet || ['deleted', 'finished', 'draft'].includes(meet.status)) return { open: false, late: false };
   const at = now instanceof Date ? now.getTime() : parseMeetTime(now);
@@ -971,7 +978,7 @@ async function listMeetEntries(payload = {}, ctx) {
 }
 
 module.exports = {
-  registrationWindow,
+  registrationWindow, registrationStillOpen,
   submitMeetInterest,
   withdrawMeetInterest,
   getMyMeetParticipation,

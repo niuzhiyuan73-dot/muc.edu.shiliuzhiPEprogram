@@ -127,7 +127,11 @@ test('配齐后可以发布赛程，运动会转为「赛程已发布」', async
     eventKey: eventOf(meetId, 'sprint-200m'), ...SESSION, startAt: '2026-10-24T10:00', endAt: '2026-10-24T10:30',
   }, admin);
 
-  const result = await schedule.publishMeetSchedule({}, admin);
+  const early = await schedule.publishMeetSchedule({}, admin);
+  assert.equal(early.ok, false);
+  assert.match(early.message, /报名尚未截止/);
+  const afterClose = await ctxOf(repo, 'u_admin', meetId, new Date('2026-10-21T00:00:00+08:00'));
+  const result = await schedule.publishMeetSchedule({}, afterClose);
   assert.equal(result.ok, true, result.message);
   assert.equal(result.data.meet.status, 'scheduled');
 });
@@ -191,7 +195,8 @@ test('没有裁判不能开赛；指派后可以开赛并转进行中', async ()
   assert.match(blocked.message, /还没有指派裁判/);
 
   await schedule.assignMeetJudge({ sessionKey, judgeId: 'u_judge' }, admin);
-  const started = await schedule.startMeetEvent({ sessionKey }, admin);
+  const afterClose = await ctxOf(repo, 'u_admin', meetId, new Date('2026-10-21T00:00:00+08:00'));
+  const started = await schedule.startMeetEvent({ sessionKey }, afterClose);
   assert.equal(started.ok, true, started.message);
 
   const meet = await repo.sportsMeets.getById(meetId);

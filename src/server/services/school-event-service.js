@@ -476,14 +476,16 @@ async function getSchoolEvent(payload = {}, ctx) {
   if (!canParticipate) signupNote = '只有本协会有效会员可以报名';
   else if (doc.status !== EVENT_STATUS.SIGNUP) signupNote = '报名已截止';
   else if (doc.draw) signupNote = '已抽签，报名名单已定';
+  else if (Date.parse(doc.startTime) <= ctx.now.getTime()) signupNote = '已到计划开赛时间，报名已截止';
   else if (!genderOk) signupNote = `本赛事为${disciplineLabelOf(doc.discipline)}，仅限${GENDER_LABEL[genderLimit]}会员报名`;
   else if (!groupOk) signupNote = '本次赛事仅限指定小组成员报名';
   else if (state.signed) signupNote = '';
   else if (full) signupNote = '名额已满';
 
-  const canSignUp = canParticipate && doc.status === EVENT_STATUS.SIGNUP && !doc.draw &&
+  const beforeStart = Date.parse(doc.startTime) > ctx.now.getTime();
+  const canSignUp = canParticipate && doc.status === EVENT_STATUS.SIGNUP && !doc.draw && beforeStart &&
     genderOk && groupOk && !state.signed && !full;
-  const canCancelSignup = doc.status === EVENT_STATUS.SIGNUP && !doc.draw &&
+  const canCancelSignup = doc.status === EVENT_STATUS.SIGNUP && !doc.draw && beforeStart &&
     Boolean(mySignup && mySignup.status === SIGNUP_STATUS.SIGNED);
 
   // 管理动作的按钮可见性由服务端算好，页面照着渲染。
@@ -626,6 +628,10 @@ async function publishSchoolEvent(payload = {}, ctx) {
         ? { ok: true, event: eventSummary(existing), message: '' }
         : refused('请求编号已使用，请重新发布');
     }
+    if (built.record.startTime <= fresh.now) {
+      const message = '赛事开始时间必须在未来';
+      return refused(message, { errors: { startTime: message } });
+    }
     await tx.events.set(eventId, doc);
     await tx.audit.append({ _id: eventAuditKey(eventId, 'publishEvent', 1),
       action: 'publishEvent', schoolId: fresh.schoolId, association: fresh.association,
@@ -652,6 +658,7 @@ async function signUpSchoolEvent(payload = {}, ctx) {
     if (!isEventDoc(doc) || !belongsToSchoolScope(doc, fresh)) return refused('赛事不存在');
     if (doc.status !== EVENT_STATUS.SIGNUP) return refused('报名已经截止了');
     if (doc.draw) return refused('已抽签，报名名单已定');
+    if (Date.parse(doc.startTime) <= fresh.now.getTime()) return refused('已到计划开赛时间，报名已截止');
 
     const genderLimit = singleGenderOf(doc.discipline);
     if (genderLimit && (!fresh.actor || fresh.actor.gender !== genderLimit)) {
@@ -723,7 +730,9 @@ async function cancelSchoolEventSignup(payload = {}, ctx) {
     if (!reg || reg.status === SIGNUP_STATUS.CANCELED) {
       return { ok: true, event: eventSummary(doc, reg), message: '' };
     }
-    if (doc.status !== EVENT_STATUS.SIGNUP || doc.draw) return refused('报名已经截止，不能取消');
+    if (doc.status !== EVENT_STATUS.SIGNUP || doc.draw || Date.parse(doc.startTime) <= ctx.now.getTime()) {
+      return refused('报名已经截止，不能取消');
+    }
 
     const nowIso = iso(ctx.now);
     const canceled = { ...reg, status: SIGNUP_STATUS.CANCELED, cancelTime: nowIso,
@@ -950,11 +959,15 @@ async function finishSchoolEvent(payload = {}, ctx) {
   // 【2026-10-26 第六轮 D】目录只进身份闸，而 legacyActorOf 从目录里唯一取的就是
   // actorCollege。原来为此读全校名册 + 全量账号（2000 人的学校 40 次 RPC），
   // 现在一次点读学院名。
-  const [dir, signups, emptyBeforeWrite] = await Promise.all([
+  const scoped = ctx.repo.forScope(ctx);
+  const snapshot = await scoped.events.getById(payload.eventId);
+  const [dir, signups, emptyBeforeWrite, matches] = await Promise.all([
     actorDirectory(ctx),
-    ctx.repo.forScope(ctx).eventSignups.listByEvent(payload.eventId),
+    scoped.eventSignups.listByEvent(payload.eventId),
     canManageAssociationSpace(ctx) && proveEmptyPointsBeforeWrite(ctx),
+    scoped.matches.listByEvent(payload.eventId),
   ]);
+  const unfinishedCount = matches.filter(row => row.status !== MATCH_STATUS.ACTIVE).length;
 
   const result = await ctx.repo.transaction(async tx => {
     const gate = await freshActorGate(tx, ctx, dir);
@@ -977,6 +990,10 @@ async function finishSchoolEvent(payload = {}, ctx) {
     if (checked.results.some(row => !validUsers.has(row.userId))) {
       return refused('名次里出现了没有报名这场赛事的会员');
     }
+    if (!snapshot || snapshot.revision !== doc.revision) return refused('赛事已变化，请刷新后重新核对名次');
+    if (unfinishedCount && payload.allowUnfinished !== true) {
+      return refused(`还有 ${unfinishedCount} 场比赛未确认，结束后将无法补录`, { unfinishedCount });
+    }
 
     const nowIso = iso(ctx.now);
     const next = { ...doc, status: EVENT_STATUS.FINISHED, results: checked.results,
@@ -985,7 +1002,7 @@ async function finishSchoolEvent(payload = {}, ctx) {
     await tx.events.set(next._id, next);
     await tx.audit.append({ _id: eventAuditKey(doc._id, 'finishEvent', next.revision),
       action: 'finishEvent', schoolId: ctx.schoolId, association: ctx.association,
-      actorId: ctx.actorId, eventId: doc._id, at: nowIso });
+      actorId: ctx.actorId, eventId: doc._id, unfinishedCount, at: nowIso });
     // 名次一落库，先尝试在同一事务内对获奖者做增量积分更新；未物化/超批时再回退事务外重算
     const deltaRes = await applyEventFactDelta(tx, ctx, next, emptyBeforeWrite);
     return {

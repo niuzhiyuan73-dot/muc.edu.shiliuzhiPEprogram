@@ -488,9 +488,20 @@ Page(withFormExperience({
       ? { audienceMode: 'groups', audienceGroupIds: this.data.selectedGroupIds }
       : { audienceMode: 'all', audienceGroupIds: [] };
 
+    const payload = { ...form, ...audience };
+    const fingerprint = JSON.stringify(payload);
+    const attempt = this.publishAttempt?.fingerprint === fingerprint
+      ? this.publishAttempt : { fingerprint, requestId: nextRequestId() };
+    this.publishAttempt = attempt;
     this.setData({ submitting: true, errors: {}, errorText: '' });
-    const result = await space.forScope(this.scope || this.currentScope())
-      .publishSchoolEvent({ ...form, ...audience, requestId: nextRequestId() });
+    let result;
+    try {
+      result = await space.forScope(this.scope || this.currentScope())
+        .publishSchoolEvent({ ...payload, requestId: attempt.requestId });
+    } catch (error) {
+      this.setData({ submitting: false, errorText: error.message || '发布结果未返回，请重试' });
+      return undefined;
+    }
 
     if (!result.ok) {
       this.setData({

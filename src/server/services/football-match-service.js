@@ -175,6 +175,9 @@ async function recordTeamMatch(payload, ctx) {
   return mutate(payload, ctx, 'record', async ({ fresh, match, event, rosters }) => {
     if (!canEdit(fresh, match)) return refused('只有指派的录入人或协会管理者可以录分');
     if (!['scheduled', 'running', 'finished'].includes(event.status)) return refused('赛事当前不可录分');
+    if (!match.sportPublished && match.matchTime && Date.parse(match.matchTime) > Date.parse(fresh.now)) {
+      return refused('比赛时间未到，请核对赛程后再录分');
+    }
     const reason = typeof payload.reason === 'string' ? payload.reason.trim() : '';
     if (reason.length > 500) return refused('更正理由不超过 500 字');
     if (match.sportPublished && !reason) return refused('更正已发布报告必须填写理由');

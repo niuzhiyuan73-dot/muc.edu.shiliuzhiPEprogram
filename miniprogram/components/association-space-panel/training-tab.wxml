@@ -115,7 +115,7 @@
               bindtap="onToggleTrainingDetail">
               {{openTrainingId === training.trainingId ? '收起详情' : '详情 / 报名'}}
             </button>
-            <button wx:if="{{canManage && !training.canceled}}" class="btn btn-outline space-mini"
+            <button wx:if="{{canManage && training.state !== 'finished' && !training.canceled}}" class="btn btn-outline space-mini"
               data-trainingid="{{training.trainingId}}" data-revision="{{training.revision}}"
               bindtap="onToggleTrainingEdit" disabled="{{groupBusy}}">
               {{editingTrainingId === training.trainingId ? '取消编辑' : '编辑'}}
@@ -228,7 +228,7 @@
               </view>
 
               <view class="space-roster-note">报名名单（{{trainingRoster.length}}）</view>
-              <view wx:if="{{trainingRoster.length === 0}}" class="space-roster-note">还没有人报名</view>
+              <view wx:if="{{trainingRoster.length === 0 && !trainingRosterError}}" class="space-roster-note">还没有人报名</view>
               <view wx:else>
                 <view wx:for="{{trainingRoster}}" wx:key="userId" wx:for-item="player" class="space-roster-item">
                   <view class="space-roster-row">
@@ -262,6 +262,11 @@
                   <view wx:if="{{player.rejectionReason}}" class="space-roster-note">退回原因：{{player.rejectionReason}}</view>
                 </view>
               </view>
+              <view wx:if="{{trainingRosterError}}" class="space-roster-note">{{trainingRosterError}}</view>
+              <button wx:if="{{trainingRosterCursor || trainingRosterError}}" class="btn btn-outline btn-block"
+                bindtap="onLoadMoreTrainingRoster" disabled="{{trainingRosterLoading || groupBusy}}">
+                {{trainingRosterLoading ? '加载中…' : (trainingRosterError ? '重试' : '加载更多报名')}}
+              </button>
             </block>
           </view>
         </view>

@@ -199,8 +199,8 @@ const memberMapOf = dir => new Map(dir.members.map(item => [item._id, item]));
  * @param {Object} dir buildCollegeDirectory 的结果
  * @returns {string[]} collegeId 列表
  */
-function submittableCollegeIdsOf(event, actor, dir) {
-  if (!event || event.status !== COLLEGE_EVENT_STATUS.SIGNUP) return [];
+function submittableCollegeIdsOf(event, actor, dir, now) {
+  if (!event || event.status !== COLLEGE_EVENT_STATUS.SIGNUP || Date.parse(event.startTime) <= now.getTime()) return [];
   return dir.colleges
     .filter(item => canSubmitCollegeEntry(event, actor, { college: item.name }))
     .map(item => item.collegeId);
@@ -249,7 +249,7 @@ async function listCollegeEvents(payload = {}, ctx) {
   const buildRow = doc => ({
     ...buildCollegeEventRow(doc, { actor }),
     canReview,
-    canSubmit: !canReview && canSubmitCollegeEntry(doc, actor),
+    canSubmit: !canReview && Date.parse(doc.startTime) > ctx.now.getTime() && canSubmitCollegeEntry(doc, actor),
   });
 
   // ── 主路径下推：范围 + 状态 + 排序 + 分页交给数据库 ─────────────────────
@@ -325,7 +325,7 @@ async function getCollegeEvent(payload = {}, ctx) {
   const actor = legacyActorOf(ctx, dir);
   // 名单操作能力随赛事一起下发：详情页据此决定「提交名单」入口，名单页据此
   // 决定「能不能替本学院提交」与默认选中学院——判权仍在服务端（同一把尺子）。
-  const submittableCollegeIds = submittableCollegeIdsOf(doc, actor, dir);
+  const submittableCollegeIds = submittableCollegeIdsOf(doc, actor, dir, ctx.now);
   return ok({
     ok: true,
     canManage: canManageCollegeEvent(actor),
@@ -478,6 +478,10 @@ async function publishCollegeEvent(payload = {}, ctx) {
         ? { ok: true, event: buildCollegeEventRow(existing, { actor }), message: '' }
         : refused('请求编号已使用，请重新发布');
     }
+    if (built.record.startTime <= fresh.now) {
+      const message = '赛事开始时间必须在未来';
+      return refused(message, { errors: { startTime: message } });
+    }
     await tx.collegeEvents.set(eventId, doc);
     await tx.audit.append({ _id: collegeEventAuditKey(eventId, 'publishCollegeEvent', 1),
       action: 'publishCollegeEvent', schoolId: fresh.schoolId, association: fresh.association,
@@ -525,6 +529,7 @@ async function submitCollegeEntry(payload = {}, ctx) {
     const doc = await tx.collegeEvents.getById(payload.eventId);
     if (!isCollegeEventDoc(doc) || !belongsToSchoolScope(doc, ctx)) return refused('学院赛不存在');
     if (!canSchoolAction(fresh, 'manageCollege', { ...ctx, collegeId })) return refused('只能提交本学院的名单');
+    if (Date.parse(doc.startTime) <= fresh.now.getTime()) return refused('已到计划开赛时间，名单提交已截止');
 
     // 校验复用旧栈纯规则：在册、同学院、人数上下限。有效学院清单取本校目录。
     const built = buildCollegeEntryRecord(
@@ -607,6 +612,9 @@ async function reviewCollegeEntry(payload = {}, ctx) {
     // 审核权与旧栈同一门槛：仅管理员；退回必须给理由。
     const checked = validateEntryReview(actor, entry, payload.action, payload.reason);
     if (!checked.ok) return refused(checked.message);
+    if (payload.expectedRevision !== undefined && payload.expectedRevision !== Number(entry.revision || 1)) {
+      return refused('名单已修改，请刷新后重新审核');
+    }
 
     const nowIso = iso(ctx.now);
     const next = {
@@ -964,8 +972,12 @@ async function finishCollegeEvent(payload = {}, ctx) {
   if (!canFinishCollegeEvent(event, actor)) return ok(refused('只有管理员可以录入名次'));
 
   // 只能给「已通过审核」的学院记名次，挡住手滑写进来的学院名。
-  const entries = (await ctx.repo.forScope(ctx).collegeEntries.listByEvent(event._id))
-    .filter(row => row.eventId === event._id && row.status === COLLEGE_ENTRY_STATUS.APPROVED);
+  const scoped = ctx.repo.forScope(ctx);
+  const [allEntries, ties] = await Promise.all([
+    scoped.collegeEntries.listByEvent(event._id), scoped.ties.listByEvent(event._id),
+  ]);
+  const entries = allEntries.filter(row => row.eventId === event._id && row.status === COLLEGE_ENTRY_STATUS.APPROVED);
+  const unfinishedCount = ties.filter(tie => tie.status !== TIE_STATUS.FINISHED).length;
   const checked = validateCollegePlacements(payload.results, { colleges: entries.map(row => row.college) });
   if (!checked.ok) return ok(refused(checked.firstError));
 
@@ -976,13 +988,17 @@ async function finishCollegeEvent(payload = {}, ctx) {
     if (current.status !== COLLEGE_EVENT_STATUS.ONGOING) return refused('这场学院赛已经结束了');
     // 事务内复查权限：撤权之后不能再录名次（F2 同类）
     if (!canFinishCollegeEvent(current, actor)) return refused('只有管理员可以录入名次');
+    if (current.revision !== event.revision) return refused('赛事已变化，请刷新后重新核对名次');
+    if (unfinishedCount && payload.allowUnfinished !== true) {
+      return refused(`还有 ${unfinishedCount} 个大场未结束，结束后将无法补录`, { unfinishedCount });
+    }
 
     const next = { ...current, status: COLLEGE_EVENT_STATUS.FINISHED, results: checked.results,
       finishedAt: nowIso, revision: Number(current.revision || 1) + 1, updatedAt: nowIso };
     await tx.collegeEvents.set(payload.eventId, next);
     await tx.audit.append({ _id: collegeEventAuditKey(payload.eventId, 'finishCollegeEvent', next.revision),
       action: 'finishCollegeEvent', schoolId: ctx.schoolId, association: ctx.association,
-      actorId: ctx.actorId, eventId: payload.eventId, at: nowIso });
+      actorId: ctx.actorId, eventId: payload.eventId, unfinishedCount, at: nowIso });
     return { ok: true, event: buildCollegeEventRow(next, { actor }), results: next.results, message: '' };
   });
   return ok(result);

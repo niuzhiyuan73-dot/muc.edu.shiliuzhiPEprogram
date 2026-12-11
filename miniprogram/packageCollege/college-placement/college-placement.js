@@ -170,8 +170,20 @@ Page({
     const scope = this.scope || this.currentScope();
     this.setData({ submitting: true, errorText: '' });
     try {
-      const result = await space.forScope(scope)
-        .finishCollegeEvent({ eventId: this.eventId, results: collected.results });
+      const client = space.forScope(scope);
+      const payload = { eventId: this.eventId, results: collected.results };
+      let result = await client.finishCollegeEvent(payload);
+      if (result?.unfinishedCount && typeof wx.showModal === 'function') {
+        const override = await new Promise(resolve => wx.showModal({
+          title: '仍有场次未完结',
+          content: result.message + '。如果已在线下核实名次，可以确认发布。',
+          confirmText: '发布名次',
+          success: res => resolve(Boolean(res.confirm)),
+          fail: () => resolve(false),
+        }));
+        if (!override) return undefined;
+        result = await client.finishCollegeEvent({ ...payload, allowUnfinished: true });
+      }
 
       if (!result || !result.ok) {
         this.setData({

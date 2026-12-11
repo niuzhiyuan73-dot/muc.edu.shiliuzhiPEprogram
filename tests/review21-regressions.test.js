@@ -308,8 +308,9 @@ test('P0-1：真实微信注册账号 acc:<40位hex> 可完整走通运动会部
 
   const assigned = await scheduleService.assignMeetJudge({ sessionKey, judgeId }, adminCtx);
   assert.equal(assigned.ok, true, assigned.message);
-  assert.equal((await scheduleService.publishMeetSchedule({}, adminCtx)).ok, true);
-  assert.equal((await scheduleService.startMeetEvent({ sessionKey }, adminCtx)).ok, true);
+  const afterClose = { ...adminCtx, now: new Date('2026-11-21T00:00:00+08:00') };
+  assert.equal((await scheduleService.publishMeetSchedule({}, afterClose)).ok, true);
+  assert.equal((await scheduleService.startMeetEvent({ sessionKey }, afterClose)).ok, true);
 
   const scored = await scoreService.saveMeetJudgeScore({
     sessionKey, entryKey, rawText: '11.25',

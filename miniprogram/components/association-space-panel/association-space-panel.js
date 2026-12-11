@@ -168,6 +168,9 @@ Component({
     trainingDetail: null,
     trainingDetailError: '',
     trainingRoster: [],
+    trainingRosterCursor: '',
+    trainingRosterLoading: false,
+    trainingRosterError: '',
     trainingDetailLoading: false,
     /**
      * 退回 / 撤销需要写原因。WXML 不便弹输入框，于是在名单行下方就地展开一个

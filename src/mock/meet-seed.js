@@ -31,6 +31,7 @@
 const { createSchoolMemoryRepo } = require('./school-memory-repo.js');
 const { buildMeetContext } = require('../server/services/meet-context.js');
 const meetService = require('../server/services/meet-service.js');
+const { parseMeetTime } = require('../server/services/meet-time.js');
 const leadService = require('../server/services/meet-college-lead-service.js');
 const reg = require('../server/services/meet-registration-service.js');
 const schedule = require('../server/services/meet-schedule-service.js');
@@ -60,9 +61,9 @@ const pad2 = value => String(value).padStart(2, '0');
  * 平移。锚点本身见 demo-clock.js：同一天内恒定，跨天整体前移。
  */
 const MEET_DAY_OFFSET = 4;
-/** 报名窗口：开赛前 23 天打开、之后 68 天截止（沿用原先 10-01～12-31 的跨度） */
+/** 报名窗口：开赛前 23 天打开，当天早晨截止。 */
 const WINDOW_OPEN_DAYS = -23;
-const WINDOW_CLOSE_DAYS = 68;
+const WINDOW_CLOSE_TIME = '08:30';
 
 /** 某一届的开赛日：月日沿用本届，只换年份 */
 function meetDayOf(year) {
@@ -78,7 +79,7 @@ function dateText(date) {
 /** 把某届的开赛日挪到指定的时:分，用于「创建届」的时间戳 */
 function meetAt(year, hour, minute) {
   const day = meetDayOf(year);
-  return new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute, 0, 0);
+  return new Date(`${dateText(day)}T${pad2(hour)}:${pad2(minute)}:00+08:00`);
 }
 
 /** 届次名：2026 年是第 59 届（1967 起算），年份一滚，届次跟着滚 */
@@ -90,10 +91,10 @@ const DRAFT_NAME = `第 ${ordinalOf(CURRENT_YEAR) - 1} 届田径运动会（演�
 // 两届的创建时间必须错开：meetId 由「学校 + 创建秒数」生成，同一秒建两届
 // 会拿到同一个编号（createSportsMeet 对同人同秒是幂等的，会把草稿当成主届）。
 const T0 = meetAt(CURRENT_YEAR - 1, 8, 0); // 草稿届
-const T1 = meetAt(CURRENT_YEAR, 8, 10); // 主届（之后全程用它）
+const T1 = meetAt(CURRENT_YEAR, 8, 10); // 报名阶段
 const WINDOW = {
   openAt: `${dateText(new Date(meetDayOf(CURRENT_YEAR).getTime() + WINDOW_OPEN_DAYS * DAY_MS))}T00:00`,
-  closeAt: `${dateText(new Date(meetDayOf(CURRENT_YEAR).getTime() + WINDOW_CLOSE_DAYS * DAY_MS))}T23:59`,
+  closeAt: `${dateText(meetDayOf(CURRENT_YEAR))}T${WINDOW_CLOSE_TIME}`,
 };
 
 const JUDGES = ['m_j1', 'm_j2', 'm_j3'];
@@ -270,7 +271,7 @@ async function runMeetDemo(options = {}) {
     { name: meetName, year, startDate: date, endDate, location: '田径场' },
     await ctxOf('m_admin'), '创建主届');
   const meetId = created.meet.meetId;
-  const admin = await ctxOf('m_admin', meetId);
+  let admin = await ctxOf('m_admin', meetId);
   for (const collegeId of COLLEGE_IDS) {
     await call(leadService.grantMeetCollegeLead,
       { collegeId, userId: LEAD_OF[collegeId] }, admin, `任命${collegeId}部长`);
@@ -377,6 +378,7 @@ async function runMeetDemo(options = {}) {
     await call(schedule.assignMeetJudges,
       { judgeIds: JUDGES, eventKey: eventKeyOf[templateId] }, admin, `${templateId} 派裁判`);
   }
+  admin = await ctxOf('m_admin', meetId, new Date(parseMeetTime(window.closeAt) + 60_000));
   await call(schedule.publishMeetSchedule, {}, admin, '发布赛程');
 
   // ── 9. 逐场次开赛 ───────────────────────────────────────────────────
@@ -600,7 +602,7 @@ function editionOptions(year) {
     draftEnd: dateText(new Date(draft.getTime() + DAY_MS)),
     t0: meetAt(year - 1, 8, 0),
     t1: meetAt(year, 8, 10),
-    window: { openAt: `${windowOf(WINDOW_OPEN_DAYS)}T00:00`, closeAt: `${windowOf(WINDOW_CLOSE_DAYS)}T23:59` },
+    window: { openAt: `${windowOf(WINDOW_OPEN_DAYS)}T00:00`, closeAt: `${windowOf(0)}T${WINDOW_CLOSE_TIME}` },
     schedule: scheduleFor(dateText(day)),
   };
 }

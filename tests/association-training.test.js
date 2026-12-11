@@ -144,6 +144,13 @@ test('T03 报名与取消幂等，名单随状态增减', async () => {
   assert.equal(adminRoster.canManage, true);
   assert.equal(adminRoster.registrations.length, 1, '管理端可见取消记录');
   assert.equal(adminRoster.registrations[0].signupStatus, 'canceled');
+
+  const rejoined = await call(repo, 'registerTraining', { trainingId: t.trainingId }, { actor: 'demo_muc_member' });
+  assert.equal(rejoined.ok, true);
+  const serverRoster = await call(repo, 'listTrainingRegistrations', { trainingId: t.trainingId });
+  assert.ok(serverRoster.registrations[0].revision > adminRoster.registrations[0].revision);
+  const actions = (await repo.auditLogs.list()).filter(row => row.trainingId === t.trainingId && row.action === 'registerTraining');
+  assert.equal(actions.length, 2, '重报的审计记录不得覆盖初次报名');
 });
 
 test('T02 并发抢最后一个名额：只成功一人，人数与记录一致', async () => {

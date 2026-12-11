@@ -67,8 +67,8 @@ function fixtureFor(teamCount, roster) {
   return createSchoolMemoryRepo(seed);
 }
 
-async function call(repo, action, payload = {}, actor = 'u_leader') {
-  const ctx = await buildSchoolContext({ repo, actorId: actor, scope: SCOPE, now: NOW });
+async function call(repo, action, payload = {}, actor = 'u_leader', now = NOW) {
+  const ctx = await buildSchoolContext({ repo, actorId: actor, scope: SCOPE, now });
   return (await handlers[action](payload, ctx)).data;
 }
 
@@ -318,9 +318,14 @@ test('整轮顺延 —— 只挪未发布且有时间的场次，已发布的跳
       matchId: row.matchId, matchTime: '2026-10-21 14:00',
     });
   }
-  // 第一场打完并发布：它不该再被顺延
-  await call(repo, 'recordTeamMatch', { matchId: matches[0].matchId, scoreA: 80, scoreB: 70 });
-  await call(repo, 'publishTeamMatch', { matchId: matches[0].matchId, approve: true });
+  const score = { matchId: matches[0].matchId, scoreA: 80, scoreB: 70 };
+  const early = await call(repo, 'recordTeamMatch', score);
+  assert.equal(early.ok, false);
+  assert.match(early.message, /时间未到/);
+  // 第一场打完并发布：它不该再被顺延。
+  const afterStart = new Date('2026-10-21T15:00:00+08:00');
+  assert.equal((await call(repo, 'recordTeamMatch', score, 'u_leader', afterStart)).ok, true);
+  assert.equal((await call(repo, 'publishTeamMatch', { matchId: matches[0].matchId, approve: true }, 'u_leader', afterStart)).ok, true);
 
   const shifted = await call(repo, 'updateTeamRoundSchedule', {
     eventId, round: 1, shiftMinutes: 60,

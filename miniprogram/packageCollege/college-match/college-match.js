@@ -180,6 +180,7 @@ Page({
 
   async onConfirm() {
     if (this.data.acting || !this.data.view.canConfirm) return undefined;
+    const expectedRevision = this.data.view.revision;
 
     // 确认即最终结算：核对 + 不可撤销提示（交接文档 §4.3）
     if (typeof wx === 'undefined' || typeof wx.showModal !== 'function') return undefined;
@@ -197,7 +198,7 @@ Page({
     let result;
     try {
       result = await space.forScope(this.scope || this.currentScope())
-        .confirmSchoolMatch({ matchId: this.matchId });
+        .confirmSchoolMatch({ matchId: this.matchId, expectedRevision });
     } catch (err) {
       this.showToast((err && err.message) || '确认失败，请重试');
       return undefined;

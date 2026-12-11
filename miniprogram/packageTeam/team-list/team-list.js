@@ -191,6 +191,22 @@ Page({
     }
   },
 
+  async onReviewTeam(event) {
+    const { teamid, approve } = event.currentTarget.dataset;
+    if (!teamid || !this.data.canManage || this.data.reviewing) return;
+    this.setData({ reviewing: true, notice: '', noticeError: false });
+    try {
+      const result = await space.forScope(this.scope).reviewTeamApplication({ teamId: teamid, approve });
+      if (!result.ok) throw new Error(result.message || '建队审核失败');
+      await this.refresh();
+      this.setData({ notice: approve ? '已通过建队申请' : '已拒绝建队申请' });
+    } catch (error) {
+      this.setData({ notice: error.message || '建队审核失败', noticeError: true });
+    } finally {
+      this.setData({ reviewing: false });
+    }
+  },
+
   onOpenTeam(event) {
     const { teamid } = event.currentTarget.dataset;
     return wx.navigateTo({ url: `/packageTeam/team-detail/team-detail?teamId=${encodeURIComponent(teamid)}` });

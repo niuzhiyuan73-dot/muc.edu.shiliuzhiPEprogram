@@ -508,7 +508,7 @@ test('装载器回传真实编号：名次页提交（结束赛事）也落在�
   assert.equal(placement.canEdit, true);
 
   const finished = await admin.finishSchoolEvent({
-    eventId: placement.eventId,
+    allowUnfinished: true, eventId: placement.eventId,
     results: placement.rows.map((row, index) => ({ userId: row.userId, placement: index + 1 })),
   });
   assert.equal(finished.ok, true, finished.message);
@@ -638,7 +638,7 @@ test('打三四名：首轮打完同时补出决赛与季军赛', async () => {
     '打三四名模式下必须排出季军赛，否则季军要凭空造');
 });
 
-test('重抽：被驳回的签位回到待确认，不再卡在已撤销', async () => {
+test('赛程比分驳回后直接回到原签位重录，旧版本不可确认', async () => {
   const repo = fixture();
   const admin = spaceClient(repo);
   const eventId = await publish(admin, 'r_redraw');
@@ -649,18 +649,20 @@ test('重抽：被驳回的签位回到待确认，不再卡在已撤销', async
   assert.equal(drawn.ok, true, drawn.message);
   const target = drawn.matchIds[0];
 
-  // 某一签位被对手驳回：比赛记录上压一条 REVOKED 改判
+  assert.equal((await admin.startSchoolEvent({ eventId })).ok, true);
   const doc = await repo.matches.getById(target);
+  const original = { ...doc, scoreA: [11, 11], scoreB: [7, 7], winner: 'A', recorder: doc.teamA[0] };
+  await repo.matches.set(target, original);
   const rejected = await call(repo, 'rejectSchoolMatch',
-    { matchId: target, reason: '比分记错了' }, doc.teamB[0]);
+    { matchId: target, reason: '比分记错了', expectedRevision: doc.revision }, doc.teamB[0]);
   assert.equal(rejected.ok, true, rejected.message);
-  assert.equal((await repo.matches.getById(target)).status, MATCH_STATUS.REVOKED);
-
-  // 再抽一次：编号是确定的，会落到同一个 _id 上
-  const redrawn = await admin.drawSchoolEvent({ eventId, seedValue: 42 });
-  assert.equal(redrawn.ok, true, redrawn.message);
-  assert.equal((await repo.matches.getById(target)).status, MATCH_STATUS.PENDING,
-    '重抽清掉旧改判，该签位回到待确认，而不是永远卡在已撤销');
+  const pending = await repo.matches.getById(target);
+  assert.equal(pending.status, MATCH_STATUS.PENDING);
+  assert.equal(pending.winner, null);
+  assert.deepEqual(pending.scoreA, []);
+  const stale = await admin.confirmSchoolMatch({ matchId: target, expectedRevision: doc.revision });
+  assert.equal(stale.ok, false);
+  assert.match(stale.message, /比分已变化/);
 });
 
 test('手工种子：下发候选人名单与需凑齐的人数，没点名不许抽', async () => {
@@ -782,7 +784,7 @@ test('名次积分端到端：结束后参赛者积分上涨、没参赛的一�
   const before = await statsOf([...players, outsider]);
 
   const finished = await admin.finishSchoolEvent({
-    eventId,
+    allowUnfinished: true, eventId,
     results: [
       { userId: 'demo_muc_member', placement: 1 },
       { userId: 'demo_muc_member_2', placement: 2 },

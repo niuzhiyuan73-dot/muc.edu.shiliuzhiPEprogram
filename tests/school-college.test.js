@@ -755,25 +755,25 @@ test('裁判 / 名次：仅管理员指派，名次只记参赛学院且冠军�
 
   // 名次录给不在参赛学院里的名字被拒。
   const badPlacement = await call(repo, 'finishCollegeEvent',
-    { eventId, results: [{ college: '不存在的学院', placement: 1 }] });
+    { allowUnfinished: true, eventId, results: [{ college: '不存在的学院', placement: 1 }] });
   assert.equal(badPlacement.ok, false);
   assert.match(badPlacement.message, /参赛学院/);
 
   // 没有唯一冠军被拒。
   const noChampion = await call(repo, 'finishCollegeEvent',
-    { eventId, results: [{ college: NAME_C01, placement: 2 }, { college: NAME_C02, placement: 2 }] });
+    { allowUnfinished: true, eventId, results: [{ college: NAME_C01, placement: 2 }, { college: NAME_C02, placement: 2 }] });
   assert.equal(noChampion.ok, false);
   assert.match(noChampion.message, /冠军/);
 
   const finished = await call(repo, 'finishCollegeEvent',
-    { eventId, results: [{ college: NAME_C01, placement: 1 }, { college: NAME_C02, placement: 2 }] });
+    { allowUnfinished: true, eventId, results: [{ college: NAME_C01, placement: 1 }, { college: NAME_C02, placement: 2 }] });
   assert.equal(finished.ok, true, finished.message);
   assert.equal(finished.event.status, COLLEGE_EVENT_STATUS.FINISHED);
   assert.equal(finished.results.length, 2);
 
   // 结束后再录名次被拒。
   const again = await call(repo, 'finishCollegeEvent',
-    { eventId, results: [{ college: NAME_C01, placement: 1 }] });
+    { allowUnfinished: true, eventId, results: [{ college: NAME_C01, placement: 1 }] });
   assert.equal(again.ok, false);
   assert.match(again.message, /已经结束/);
 });
@@ -907,7 +907,7 @@ async function mockEntriesReady() {
     requestId: 'route-college-1', title: '路由编号学院赛', description: '',
     legPlan: [LEG_DISCIPLINE.MS], allowMultiEntry: true, rosterMin: 1, rosterMax: 20,
     tieAlgo: TIE_ALGO.FULL_POINTS, tieNetMode: TIE_NET_MODE.WIN_DIFF,
-    startTime: at(DAY), location: '综合体育馆', courtCount: 1,
+    startTime: new Date(Date.now() + DAY).toISOString(), location: '综合体育馆', courtCount: 1,
   });
   assert.equal(published.ok, true, published.message);
   const eventId = published.event.eventId;
@@ -981,7 +981,7 @@ test('路由编号：未解码 query 下的抽签 / 开赛 / 名次，照回传�
     );
 
     const finished = await api.finishCollegeEvent({
-      eventId: placement.eventId,
+      allowUnfinished: true, eventId: placement.eventId,
       results: [{ college: NAME_C01, placement: 1 }, { college: NAME_C02, placement: 2 }],
     });
     assert.equal(finished.ok, true, finished.message);
@@ -1164,7 +1164,7 @@ describe('名次与隔离 —— 旧栈 college-placement 的 S2 对应', () => 
 
     // 只记冠军，其余学院可能没到场
     const only = await call(repo, 'finishCollegeEvent',
-      { eventId, results: [{ college: NAME_C01, placement: 1 }] });
+      { allowUnfinished: true, eventId, results: [{ college: NAME_C01, placement: 1 }] });
     assert.equal(only.ok, true, only.message);
     assert.equal((await repo.collegeEvents.getById(eventId)).results.length, 1);
   });
@@ -1175,7 +1175,7 @@ describe('名次与隔离 —— 旧栈 college-placement 的 S2 对应', () => 
     await approveCollege(repo, t.eventId, C01, ['demo_muc_member_2']);
 
     const result = await call(repo, 'finishCollegeEvent',
-      { eventId: t.eventId, results: [{ college: NAME_C01, placement: 1 }] });
+      { allowUnfinished: true, eventId: t.eventId, results: [{ college: NAME_C01, placement: 1 }] });
     assert.equal(result.ok, false);
     assert.match(result.message, /还没开始/);
     assert.equal((await repo.collegeEvents.getById(t.eventId)).status, COLLEGE_EVENT_STATUS.SIGNUP);
@@ -1186,7 +1186,7 @@ describe('名次与隔离 —— 旧栈 college-placement 的 S2 对应', () => 
     const eventId = await toOngoing(repo);
 
     for (const actor of ['demo_muc_member_3', 'demo_muc_member']) {
-      const result = await call(repo, 'finishCollegeEvent', { eventId, results: resultsOf() }, { actor });
+      const result = await call(repo, 'finishCollegeEvent', { allowUnfinished: true, eventId, results: resultsOf() }, { actor });
       assert.equal(result.ok, false);
       assert.match(result.message, /只有管理员/);
     }
@@ -1217,7 +1217,7 @@ describe('名次与隔离 —— 旧栈 college-placement 的 S2 对应', () => 
       return transaction(fn);
     };
 
-    const result = await call(repo, 'finishCollegeEvent', { eventId, results: resultsOf() });
+    const result = await call(repo, 'finishCollegeEvent', { allowUnfinished: true, eventId, results: resultsOf() });
     assert.equal(result.ok, false, '撤权之后不能再录名次');
     assert.equal((await repo.collegeEvents.getById(eventId)).status, COLLEGE_EVENT_STATUS.ONGOING,
       '状态没有被改动');
@@ -1228,7 +1228,7 @@ describe('名次与隔离 —— 旧栈 college-placement 的 S2 对应', () => 
     const eventId = await toOngoing(repo);
 
     const twice = await call(repo, 'finishCollegeEvent', {
-      eventId,
+      allowUnfinished: true, eventId,
       results: [
         { college: NAME_C01, placement: 1 },
         { college: NAME_C01, placement: 2 },
@@ -1258,7 +1258,7 @@ describe('名次与隔离 —— 旧栈 college-placement 的 S2 对应', () => 
       COLLECTIONS.map(async key => [key, await repo[key].list()])));
 
     const before = await snapshot();
-    const finished = await call(repo, 'finishCollegeEvent', { eventId, results: resultsOf() });
+    const finished = await call(repo, 'finishCollegeEvent', { allowUnfinished: true, eventId, results: resultsOf() });
     assert.equal(finished.ok, true, finished.message);
     const after = await snapshot();
 
@@ -1275,7 +1275,7 @@ describe('名次与隔离 —— 旧栈 college-placement 的 S2 对应', () => 
   test('隔离 —— 学院赛不进个人赛事集合', async () => {
     const repo = fixture();
     const eventId = await toOngoing(repo);
-    await call(repo, 'finishCollegeEvent', { eventId, results: resultsOf() });
+    await call(repo, 'finishCollegeEvent', { allowUnfinished: true, eventId, results: resultsOf() });
 
     const personal = await repo.forScope({ schoolId: 'muc', association: 'pkb' }).events.list();
     assert.equal(
@@ -1343,7 +1343,7 @@ describe('名次与隔离 —— 旧栈 college-placement 的 S2 对应', () => 
       assert.equal(guestView.canSubmit, false);
       assert.match(guestView.blockReason, /请先登录/);
 
-      const finished = await api.finishCollegeEvent({ eventId, results: resultsOf() });
+      const finished = await api.finishCollegeEvent({ allowUnfinished: true, eventId, results: resultsOf() });
       assert.equal(finished.ok, true, finished.message);
       const doneView = await collegeView.loadCollegePlacementView(eventId,
         { ...MOCK_SCOPE, actorId: MOCK_ADMIN });
@@ -1362,7 +1362,7 @@ describe('名次与隔离 —— 旧栈 college-placement 的 S2 对应', () => 
       assert.equal(ongoing.canFinish, true, '进行中的赛事给管理员录入入口');
       assert.equal(ongoing.hasResults, false);
 
-      const done = await api.finishCollegeEvent({ eventId, results: resultsOf() });
+      const done = await api.finishCollegeEvent({ allowUnfinished: true, eventId, results: resultsOf() });
       assert.equal(done.ok, true, done.message);
 
       const finished = await collegeView.loadCollegeEventDetailView(eventId,

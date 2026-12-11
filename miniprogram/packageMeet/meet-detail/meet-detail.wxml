@@ -29,7 +29,8 @@
         报名：{{meet.registration.openAt}} 至 {{meet.registration.closeAt}}
         <text wx:if="{{meet.registration.late}}">（补报中，{{meet.registration.lateEndText}} 截止）</text>
       </view>
-      <view wx:if="{{registrationClosed}}" class="meet-meta meet-meta-strong">报名已截止</view>
+      <view wx:if="{{registrationUpcoming}}" class="meet-meta">报名尚未开始</view>
+      <view wx:elif="{{registrationClosed}}" class="meet-meta meet-meta-strong">报名已截止</view>
     </view>
 
     <view class="meet-section-title">项目清单</view>
@@ -72,10 +73,12 @@
           data-event-key="{{item.eventKey}}" catchtap="onCancelEvent" disabled="{{busy}}">取消项目</button>
         <!-- 学生报名：意向不占名额；已入选后不能再撤（D10／D19）。
              用 catchtap 阻止冒泡，否则点报名会同时打开成绩弹层 -->
-        <block wx:if="{{isRegistration}}">
-          <view wx:if="{{item.myInterestStatus === 'selected'}}" class="meet-event-state">已在正式名单</view>
+        <view wx:if="{{item.myEntryStatus === 'approved'}}" class="meet-event-state">已在正式名单</view>
+        <view wx:elif="{{item.myEntryStatus === 'pending_review'}}" class="meet-event-state">名单待学校审核</view>
+        <view wx:elif="{{item.myEntryStatus === 'rejected' && !isRegistration}}" class="meet-event-state">名单已退回</view>
+        <block wx:elif="{{isRegistration}}">
           <view
-            wx:elif="{{item.myInterestStatus === 'pending'}}"
+            wx:if="{{item.myInterestStatus === 'pending'}}"
             class="meet-event-btn is-pending"
             data-event-key="{{item.eventKey}}"
             catchtap="onWithdrawInterest"
@@ -93,7 +96,7 @@
 
     <view id="detail-members"></view>
     <!-- 我的参与：意向与正式名单要能分清（D10 的三态） -->
-    <block wx:if="{{isRegistration && interests.length > 0}}">
+    <block wx:if="{{interests.length > 0}}">
       <view class="meet-section-title">我的参赛意向</view>
       <view wx:for="{{interests}}" wx:key="eventKey" class="card meet-entry">
         <view class="meet-entry-main">

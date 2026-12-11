@@ -161,7 +161,8 @@ test('重抽后恢复待排期的决赛，旧裁判任务失效，同一人可�
   assert.equal(assigned.data.created, 1);
   assert.equal((await schedule.getMyMeetJudgeTasks({}, chief)).data.items.length, 1);
   assert.equal((await getMeetSessionScores({ sessionKey }, chief)).data.canEnter, true);
-  assert.equal((await schedule.startMeetEvent({ sessionKey }, admin)).ok, true);
+  const afterClose = await ctxOf(repo, 'u_admin', meetId, new Date('2026-10-26T00:00:00+08:00'));
+  assert.equal((await schedule.startMeetEvent({ sessionKey }, afterClose)).ok, true);
 });
 
 test('三队签表按先读后写提交，自动轮空不妨碍重抽，实判结果仍会阻止', async () => {
@@ -260,7 +261,10 @@ test('结束运动会时总裁判自动卸任（N5）', async () => {
   const appointed = await meetService.appointMeetChiefJudge({ userId: CHIEF }, admin);
   assert.equal(appointed.ok, true, appointed.message);
 
-  const finished = await meetService.finishSportsMeet({}, admin);
+  const refused = await meetService.finishSportsMeet({}, admin);
+  assert.equal(refused.ok, false);
+  assert.match(refused.message, /尚未截止/);
+  const finished = await meetService.finishSportsMeet({ confirmCloseRegistration: true }, admin);
   assert.equal(finished.ok, true, finished.message);
   const meet = await repo.sportsMeets.getById(meetId);
   assert.equal(meet.chiefJudge.status, 'revoked', '本届收口后总裁判自动卸任');

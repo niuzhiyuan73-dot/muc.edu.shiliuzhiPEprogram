@@ -274,8 +274,8 @@ async function listTeams(payload = {}, ctx) {
     // 院队从石榴籽杯页与我的球队进（见 getCollegeTeam）。
     .filter(team => !isCollegeTeam(team))
     .filter(team => team.status !== TEAM_STATUS.ARCHIVED || manage)
-    // 待审/未通过的队只给管理者看，学生看不到别人还没过审的申请
-    .filter(team => team.status === TEAM_STATUS.ACTIVE || manage)
+    // 申请人可追踪自己的建队申请；他人的未审核球队仅管理者可见。
+    .filter(team => team.status === TEAM_STATUS.ACTIVE || manage || team.captainId === ctx.actorId)
     .filter(team => !keyword || String(team.name || '').toLowerCase().includes(keyword))
     .map(team => {
       const rowsOfTeam = byTeam.get(team._id) || [];
@@ -535,6 +535,7 @@ async function reviewTeamMember(payload = {}, ctx) {
     const team = await loadTeam(tx, fresh, payload.teamId);
     if (!team) return refused('球队不存在，或不在本协会');
     if (!canManageTeam(fresh, team, fresh.actorId)) return refused('只有队长或协会负责人可以审批入队');
+    if (team.status !== TEAM_STATUS.ACTIVE) return refused('只有正常状态的球队可以审批入队');
 
     const key = teamMemberKey(team._id, payload.userId);
     const row = await tx.teamMembers.getById(key);

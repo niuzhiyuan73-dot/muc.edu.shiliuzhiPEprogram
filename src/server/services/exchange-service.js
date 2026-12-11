@@ -93,11 +93,15 @@ const canScoreMatch = (event, match, ctx) => {
   return (ctx.actorId === match.playerA && ctx.schoolId === match.schoolA)
     || (ctx.actorId === match.playerB && ctx.schoolId === match.schoolB);
 };
-const summary = event => ({
+const canDeclareForfeit = (event, match, ctx, side) => isPlatformAdmin(ctx) ||
+  (managesParticipant(event, ctx) && (ctx.schoolId === event.schoolId || ctx.schoolId === (side === 'A' ? match.schoolA : match.schoolB)));
+const registrationClosed = (event, now) => event.status === 'signup' && new Date(event.startTime) <= now;
+const summary = (event, now) => ({
   _id: event._id, schoolId: event.schoolId, association: event.association,
   title: event.title, location: event.location, startTime: event.startTime, status: event.status,
   schoolNames: event.schoolNames, participantSchoolIds: event.participantSchoolIds,
   invitations: event.invitations, quota: event.quota, schoolQuotas: event.schoolQuotas,
+  registrationClosed: Boolean(now && registrationClosed(event, now)),
   signupCount: event.signupCount, schoolCounts: event.schoolCounts,
   ratingPolicy: 'unrated', eventScope: 'inter_school', matchType: 'singles',
   // 赛制与它的参数：读端据此在页面上展示「单败淘汰」「小组赛+淘汰」等
@@ -135,6 +139,9 @@ async function createExchangeEvent(payload = {}, ctx) {
   const schoolQuotas = Object.fromEntries(schoolIds.map(id => [id, quotas[id]]));
   // 赛制进指纹：同一请求编号下改了赛制就该被拒绝，而不是静默沿用旧的那一场
   const formatConfig = normalizeExchangeFormat(payload);
+  const capacityCheck = planExchangeDraw({ ...formatConfig, seedValue: 0,
+    entries: Array.from({ length: quota }, (_, index) => ({ userId: String(index) })) });
+  if (!capacityCheck.ok) return ok(refused(capacityCheck.message));
   const fingerprint = JSON.stringify([title, location, start.toISOString(), schoolIds, quota, schoolQuotas, formatConfig]);
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
@@ -178,6 +185,7 @@ async function respondExchangeInvitation(payload = {}, ctx) {
     if (event.status === 'canceled') return refused('赛事已取消');
     if (event.invitations[fresh.schoolId] === payload.decision) return { ok: true, event: summary(event), message: '' };
     if (event.status !== 'signup' || event.invitations[fresh.schoolId] !== 'pending') return refused('邀请已处理或报名已锁定');
+    if (registrationClosed(event, fresh.now)) return refused('报名已截止，邀请已过期');
     const next = { ...event, invitations: { ...event.invitations, [fresh.schoolId]: payload.decision }, revision: event.revision + 1 };
     await tx.exchangeEvents.set(event._id, next);
     await audit(tx, fresh, next, 'respondExchangeInvitation');
@@ -446,7 +454,8 @@ async function lockExchangeRoster(payload = {}, ctx) {
     if (event.status !== 'signup') return refused('名单已锁定');
     // 复查期间可能有人报名或退出：版本不一致就要求重来，避免锁进一份过期名册。
     if (event.revision !== snapshot.revision) return refused('报名名单已变化，请刷新后重试');
-    if (Object.values(event.invitations).some(value => value === 'pending')) return refused('请等待受邀学校处理邀请');
+    const closed = registrationClosed(event, fresh.now);
+    if (!closed && Object.values(event.invitations).some(value => value === 'pending')) return refused('请等待受邀学校处理邀请');
     if (signups.length !== event.signupCount) return refused('报名计数不一致，请联系管理员');
 
     const { roster, pruned } = reviewed;
@@ -455,13 +464,21 @@ async function lockExchangeRoster(payload = {}, ctx) {
         ? '清理失效身份后不足两校各一名参赛者，请补充报名'
         : '至少需要两校各有一名参赛者');
     }
+    const { rows, map } = entrantsOf({ roster });
+    const planned = planExchangeDraw({ entries: rows, seedValue: 0, format: formatOf(event),
+      groupCount: event.groupCount, advancePerGroup: event.advancePerGroup });
+    if (!planned.ok) return refused(planned.message);
+    const { matches } = planExchangeMatches({ event, draw: planned.draw, entrantsById: map, matches: [] });
+    if (matches.length > 85) return refused('本次抽签超过安全场次上限，请减少人数或使用单败淘汰');
     // 名额计数按名册重算，与锁定后的权威来源保持一致
     const schoolCounts = {};
     for (const row of roster) {
       schoolCounts[row.representedSchoolId] = (schoolCounts[row.representedSchoolId] || 0) + 1;
     }
+    const invitations = Object.fromEntries(Object.entries(event.invitations).map(([id, value]) =>
+      [id, value === 'pending' ? 'expired' : value]));
     const next = { ...event, status: 'ready', lockedAt: fresh.now, lockedBy: fresh.actorId,
-      roster,        // 名册快照：锁定之后唯一的参赛者来源
+      invitations, roster,        // 名册快照：锁定之后唯一的参赛者来源
       checkIns: {},  // 签到表 userId → 时间；逐人一条，仍只写这一个文档
       signupCount: roster.length,
       schoolCounts,
@@ -584,17 +601,26 @@ async function submitExchangeScore(payload = {}, ctx) {
   // 与「台账里的冠军」会静默分叉。要更正得走赛事修订，不是改比分。
   if (snapshot.status === 'finished') return ok(refused('赛事已结束，不能再改比分'));
   if (snapshot.status === 'canceled') return ok(refused('赛事已取消'));
-  if (!canScoreMatch(snapshot, match, ctx)) return ok(refused('没有比分确认权限'));
+  const forfeitSide = payload.forfeitSide || '';
+  if (forfeitSide && !['A', 'B'].includes(forfeitSide)) return ok(refused('请选择弃权一方'));
+  const allowed = (event, row, actor) => forfeitSide
+    ? canDeclareForfeit(event, row, actor, forfeitSide) : canScoreMatch(event, row, actor);
+  if (!allowed(snapshot, match, ctx)) return ok(refused('没有比分确认权限'));
   if (match.status !== 'pending') return ok(refused('这场比赛已确认比分'));
   if (!match.playerA || !match.playerB) return ok(refused('对阵尚未确定'));
-  const scoreA = payload.scoreA;
-  const scoreB = payload.scoreB;
-  if (!Number.isInteger(scoreA) || !Number.isInteger(scoreB) || scoreA < 0 || scoreB < 0 ||
-      scoreA > 99 || scoreB > 99) return ok(refused('请填写有效的比分'));
-  if (scoreA === scoreB) return ok(refused('淘汰赛不能打平'));
+  const scoreA = forfeitSide ? null : payload.scoreA;
+  const scoreB = forfeitSide ? null : payload.scoreB;
+  if (!forfeitSide && (!Number.isInteger(scoreA) || !Number.isInteger(scoreB) || scoreA < 0 || scoreB < 0 ||
+      scoreA > 99 || scoreB > 99)) return ok(refused('请填写有效的比分'));
+  if (!forfeitSide && scoreA === scoreB) return ok(refused('淘汰赛不能打平'));
+  const winner = forfeitSide ? (forfeitSide === 'A' ? match.playerB : match.playerA)
+    : (scoreA > scoreB ? match.playerA : match.playerB);
+  if (payload.expectedRevision !== undefined && payload.expectedRevision !== match.revision) {
+    return ok(refused('场次已变化，请刷新后重新核对'));
+  }
   const { map } = entrantsOf(snapshot);
   const existing = await ctx.repo.exchangeMatches.listByEvent(snapshot._id, eventScope(snapshot));
-  const preview = { ...match, scoreA, scoreB, winner: scoreA > scoreB ? match.playerA : match.playerB, status: 'active' };
+  const preview = { ...match, scoreA, scoreB, winner, forfeitSide, status: 'active' };
   const ledger = existing.map(row => row._id === match._id ? preview : row);
   const built = planExchangeMatches({ event: snapshot, draw: snapshot.draw, entrantsById: map, matches: ledger });
   // 【只写「真的变了」的场次】（2026-10-23 第三轮审查 X-1）
@@ -609,7 +635,7 @@ async function submitExchangeScore(payload = {}, ctx) {
     const event = await tx.exchangeEvents.getById(payload.eventId);
     const current = await tx.exchangeMatches.getById(payload.matchId);
     if (!current || !event || current.eventId !== event._id) return refused('比赛不存在');
-    if (!canScoreMatch(event, current, fresh)) return refused('没有比分确认权限');
+    if (!allowed(event, current, fresh)) return refused('没有比分确认权限');
     if (event.status === 'finished') return refused('赛事已结束，不能再改比分');
     if (event.status === 'canceled') return refused('赛事已取消');
     if (current.status !== 'pending') return refused('这场比赛已确认比分');
@@ -618,7 +644,7 @@ async function submitExchangeScore(payload = {}, ctx) {
     for (const row of changed) {
       clashes.set(row._id, await tx.exchangeMatches.getById(row._id));
     }
-    const scored = { ...current, scoreA, scoreB, winner: scoreA > scoreB ? current.playerA : current.playerB,
+    const scored = { ...current, scoreA, scoreB, winner, forfeitSide,
       status: 'active', recordedBy: fresh.actorId, recordedAt: fresh.now, revision: current.revision + 1 };
     await tx.exchangeMatches.set(scored._id, scored);
     // 把「此刻应当存在」的比赛补齐 / 刷新：新确定的对阵补进来；撤销后重录导致的
@@ -638,7 +664,7 @@ async function submitExchangeScore(payload = {}, ctx) {
     }
     const nextEvent = { ...event, revision: event.revision + 1 };
     await tx.exchangeEvents.set(nextEvent._id, nextEvent);
-    await audit(tx, fresh, nextEvent, 'submitExchangeScore');
+    await audit(tx, fresh, nextEvent, forfeitSide ? 'recordExchangeForfeit' : 'submitExchangeScore');
     return { ok: true, event: summary(nextEvent), message: '' };
   }));
 }
@@ -681,7 +707,7 @@ async function getExchangeEvents(payload = {}, ctx) {
   const invitations = await ctx.repo.exchangeInvitations.listByScope(ctx);
   const eventIds = [...new Set(invitations.map(row => row.eventId).filter(Boolean))];
   const eventDocs = await Promise.all(eventIds.map(id => ctx.repo.exchangeEvents.getById(id)));
-  const events = eventDocs.filter(event => canSee(event, ctx)).map(summary)
+  const events = eventDocs.filter(event => canSee(event, ctx)).map(event => summary(event, ctx.now))
     .sort((a, b) => (a.startTime < b.startTime ? -1 : a.startTime > b.startTime ? 1 : 0));
   const total = events.length;
   const offset = Math.max(0, Number(payload.offset) || 0);
@@ -725,7 +751,7 @@ async function getExchangeEvent(payload = {}, ctx) {
   //   · 已锁定 → 只认名册快照（锁定后报名表不再变化，也不再有权威）
   //   · 报名中 → 读报名表，页面要靠它显示「已报名」和当前名单
   // 签到时间挂在赛事的 checkIns 上（userId → 时间），与名册同一个文档。
-  const locked = event.status !== 'signup';
+  const locked = Array.isArray(event.roster);
   const checkIns = event.checkIns || {};
   const rows = locked
     ? (Array.isArray(event.roster) ? event.roster : [])
@@ -752,16 +778,18 @@ async function getExchangeEvent(payload = {}, ctx) {
   const isOrganizer = isPlatformAdmin(ctx) || (event.schoolId === ctx.schoolId && manages(ctx));
   // 签到：名单锁定后到结束前，管理员替参赛者签（与普通赛事的代签同一口径）
   const canCheckIn = !canceled && (event.status === 'ready' || event.status === 'drawn') && managesExchange(event, ctx);
-  return ok({ ok: true, event: summary(event), participants: rows.map(row => ({
+  return ok({ ok: true, event: summary(event, ctx.now), participants: rows.map(row => ({
     userId: row.userId, nickName: row.nickName, representedSchoolId: row.representedSchoolId, schoolName: row.schoolName,
     checkInTime: row.checkInTime || null, checkedIn: Boolean(row.checkInTime),
     canCheckIn: canCheckIn && (isPlatformAdmin(ctx) || row.representedSchoolId === ctx.schoolId),
     canRemove: !canceled && event.status === 'signup' && managesExchange(event, ctx) &&
       (isPlatformAdmin(ctx) || row.representedSchoolId === ctx.schoolId),
-  })), referees, canManage, canRespond: event.schoolId !== ctx.schoolId && event.invitations[ctx.schoolId] === 'pending' && manages(ctx),
+  })), referees, canManage, canRespond: event.status === 'signup' && !registrationClosed(event, ctx.now) &&
+    event.schoolId !== ctx.schoolId && event.invitations[ctx.schoolId] === 'pending' && manages(ctx),
     canSignup: !canceled && participates(ctx) && event.invitations[ctx.schoolId] === 'accepted' && event.status === 'signup' && new Date(event.startTime) > new Date(ctx.now),
     signed: rows.some(row => row.userId === ctx.actorId),
     canceled, canCheckIn,
+    canLock: event.status === 'signup' && event.schoolId === ctx.schoolId && manages(ctx),
     canCancel: !canceled && event.status !== 'finished' && isOrganizer,
     canWithdrawInvitation: !canceled && event.status === 'signup' && Boolean(canManage),
     canDraw: !canceled && canManage && (event.status === 'ready' || event.status === 'drawn') &&
@@ -781,9 +809,12 @@ async function getExchangeEvent(payload = {}, ctx) {
       nameA: (byUser.get(match.playerA) || {}).nickName || '', nameB: (byUser.get(match.playerB) || {}).nickName || '',
       schoolNameA: event.schoolNames[match.schoolA] || '', schoolNameB: event.schoolNames[match.schoolB] || '',
       scoreA: match.scoreA, scoreB: match.scoreB, winner: match.winner,
+      forfeitSide: match.forfeitSide || '', revision: match.revision,
       referee: match.referee || '', refereeName: names.get(match.referee) || '',
       canAssignReferee: !canceled && canManage && match.status === 'pending',
       canScore: !canceled && match.status === 'pending' && canScoreMatch(event, match, ctx),
+      canForfeitA: event.status === 'drawn' && match.status === 'pending' && canDeclareForfeit(event, match, ctx, 'A'),
+      canForfeitB: event.status === 'drawn' && match.status === 'pending' && canDeclareForfeit(event, match, ctx, 'B'),
       // canRevoke 已随撤销取消移除：已确认的交流赛比分不可撤销
     })),
     message: '' });

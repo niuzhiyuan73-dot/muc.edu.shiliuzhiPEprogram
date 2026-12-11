@@ -322,9 +322,6 @@ function createSchoolHandlers({ claimKey }) {
         return refused('你已被目标学校禁用，请联系学校管理员');
       }
       if (previous && previous.status === SCHOOL_MEMBER_STATUS.ACTIVE) return refused('你已是本校有效会员，无需转校');
-      if (previous && previous.status === SCHOOL_MEMBER_STATUS.PENDING && !previous.transferFrom) {
-        return refused('你已有本校入会申请待审核');
-      }
       const college = typeof payload.collegeId === 'string' && payload.collegeId
         ? await tx.colleges.getById(collegeKey(fresh.schoolId, payload.collegeId)) : null;
       let application;

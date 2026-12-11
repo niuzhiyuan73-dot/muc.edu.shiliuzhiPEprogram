@@ -161,10 +161,13 @@ test('校内个人赛：赛事结束之后，比赛不可确认 / 撤销 / 弃�
   const first = await repo.matches.getById(drawn.matchIds[0]);
   await repo.matches.set(first._id, { ...first, scoreA: [11], scoreB: [9], winner: 'A', recorder: 'demo_muc_admin' });
 
-  const finished = await eventCall(repo, 'finishSchoolEvent', {
-    eventId,
-    results: [{ userId: 'demo_muc_member', placement: 1 }, { userId: 'demo_muc_member_2', placement: 2 }],
-  });
+  const placements = {
+    eventId, results: [{ userId: 'demo_muc_member', placement: 1 }, { userId: 'demo_muc_member_2', placement: 2 }],
+  };
+  const blockedFinish = await eventCall(repo, 'finishSchoolEvent', placements);
+  assert.equal(blockedFinish.ok, false);
+  assert.equal(blockedFinish.unfinishedCount, 2);
+  const finished = await eventCall(repo, 'finishSchoolEvent', { ...placements, allowUnfinished: true });
   assert.equal(finished.ok, true, finished.message);
   assert.equal(finished.event.status, EVENT_STATUS.FINISHED);
   assert.equal((await eventMatches(repo, eventId)).length, 2, '结束时只有首轮两场');
@@ -257,7 +260,7 @@ test('学院赛：名次录入之后，大场与小场的写动作全部被拒',
   assert.equal(began.ok, true, began.message);
 
   const finished = await collegeCall(repo, 'finishCollegeEvent', {
-    eventId, results: [{ college: NAME_C01, placement: 1 }, { college: NAME_C02, placement: 2 }],
+    allowUnfinished: true, eventId, results: [{ college: NAME_C01, placement: 1 }, { college: NAME_C02, placement: 2 }],
   });
   assert.equal(finished.ok, true, finished.message);
   assert.equal((await repo.collegeEvents.getById(eventId)).status, COLLEGE_EVENT_STATUS.FINISHED);

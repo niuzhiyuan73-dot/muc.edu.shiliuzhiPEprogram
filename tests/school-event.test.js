@@ -54,6 +54,27 @@ const valid = (extra = {}) => ({
   startTime: startAt, courtCount: 2, ...extra,
 });
 
+test('拒绝发布过去或当前时刻开赛的赛事，到点后收口报名与退赛', async () => {
+  const repo = fixture();
+  for (const offset of [-1, 0]) {
+    const rejected = await call(repo, 'publishSchoolEvent', {
+      ...valid({ startTime: new Date(NOW.getTime() + offset).toISOString() }), requestId: 'closed_time',
+    });
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.errors.startTime, /必须在未来/);
+  }
+  const event = await publish(repo, 'deadline');
+  const eventId = event.eventId;
+  const actor = 'demo_muc_member';
+  assert.equal((await call(repo, 'signUpSchoolEvent', { eventId }, { actor })).ok, true);
+  const atStart = { actor, now: new Date(startAt) };
+  assert.equal((await call(repo, 'getSchoolEvent', { eventId }, atStart)).capabilities.canCancelSignup, false);
+  assert.equal((await call(repo, 'cancelSchoolEventSignup', { eventId }, atStart)).ok, false);
+  const late = await call(repo, 'signUpSchoolEvent', { eventId }, { ...atStart, actor: 'demo_muc_member_2' });
+  assert.equal(late.ok, false);
+  assert.match(late.message, /报名已截止/);
+});
+
 test('列表分页：超过 50 场可读完，不重复、不跨学校', async () => {
   const repo = fixture();
   for (let i = 0; i < 52; i += 1) await publish(repo, `page_${i}`);

@@ -509,10 +509,10 @@ Page(withDetailExperience({
 
   /** 确认一场已录分的比赛，成绩随即计入等级分 */
   onConfirmMatch(event) {
-    const matchId = event.currentTarget.dataset.matchId;
+    const { matchId, revision } = event.currentTarget.dataset;
     if (!matchId) return undefined;
     return this.runWrite(
-      () => space.forScope(this.scope || this.currentScope()).confirmSchoolMatch({ matchId }),
+      () => space.forScope(this.scope || this.currentScope()).confirmSchoolMatch({ matchId, expectedRevision: revision }),
       '已确认，成绩已计入等级分'
     );
   },

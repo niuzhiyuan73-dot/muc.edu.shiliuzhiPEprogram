@@ -138,7 +138,7 @@ Page({
     let result;
     try {
       result = await space.forScope(this.scope || this.currentScope()).reviewCollegeEntry({
-        eventId: this.eventId, college: row.college, action: REVIEW_ACTION.APPROVE, reason: '',
+        eventId: this.eventId, college: row.college, expectedRevision: row.revision, action: REVIEW_ACTION.APPROVE, reason: '',
       });
     } catch (err) {
       this.showToast((err && err.message) || '操作失败，请重试');
@@ -162,7 +162,9 @@ Page({
     const { entryId, college } = event.currentTarget.dataset;
     if (!entryId) return;
 
-    this.setData({ reject: { open: true, entryId, college: college || '' }, reason: '', actionError: '' });
+    const row = (this.data.view.rows || []).find(item => item.entryId === entryId);
+    if (!row) return;
+    this.setData({ reject: { open: true, entryId, college: college || '', revision: row.revision }, reason: '', actionError: '' });
   },
 
   onInputReason(event) {
@@ -184,12 +186,12 @@ Page({
       return undefined;
     }
 
-    const { entryId, college } = this.data.reject;
+    const { entryId, college, revision } = this.data.reject;
     this.setData({ acting: entryId, actionError: '' });
     let result;
     try {
       result = await space.forScope(this.scope || this.currentScope()).reviewCollegeEntry({
-        eventId: this.eventId, college, action: REVIEW_ACTION.REJECT, reason,
+        eventId: this.eventId, college, expectedRevision: revision, action: REVIEW_ACTION.REJECT, reason,
       });
     } catch (err) {
       this.setData({ actionError: (err && err.message) || '操作失败，请重试' });

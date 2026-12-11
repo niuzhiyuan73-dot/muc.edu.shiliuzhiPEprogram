@@ -76,7 +76,10 @@
             <input class="field score-input" type="number" placeholder="{{item.nameB}}" value="{{scoreDraft[item._id].b}}" data-matchid="{{item._id}}" data-side="b" bindinput="onScoreInput" />
             <button size="mini" disabled="{{busy}}" data-matchid="{{item._id}}" bindtap="onSubmitScore">确认比分</button>
           </view>
-          <!-- 撤销比分已取消：已确认的比分不可撤销，录错时与对手协商后按实际重录前的口径处理 -->
+          <view wx:if="{{item.canForfeitA || item.canForfeitB}}" class="actions">
+            <button wx:if="{{item.canForfeitA}}" size="mini" disabled="{{busy}}" data-matchid="{{item._id}}" data-side="A" bindtap="onDeclareForfeit">{{item.nameA}}弃权</button>
+            <button wx:if="{{item.canForfeitB}}" size="mini" disabled="{{busy}}" data-matchid="{{item._id}}" data-side="B" bindtap="onDeclareForfeit">{{item.nameB}}弃权</button>
+          </view>
         </view>
       </block>
       <view wx:if="{{refereePicker}}" class="card">

@@ -249,6 +249,7 @@ function matchView(match, teamName, rights = {}) {
     // 自己猜一遍迟早与接口的口径分叉
     canRecord: rights.canRecord === true,
     canPublish: rights.canPublish === true,
+    canReopenScore: rights.canReopenScore === true,
     canSetLineup: rights.canSetLineup === true,
     canSchedule: rights.canSchedule === true,
     canSeePending: rights.canSeePending === true,
@@ -449,6 +450,7 @@ async function getTeamEvent(payload = {}, ctx) {
         manage, captain, isRecorder, supportsMatchData: strategy.supportsMatchData,
       }),
       canPublish: strategy.supportsMatchData && manage,
+      canReopenScore: strategy.supportsMatchData && manage && canReopenPublishedScore(event, match),
       canSetLineup: adapter.permissions.canSetLineup({ active, manage, captain, match }),
       canSchedule: adapter.permissions.canEditSchedule({ manage, eventActive, match }),
       canSeePending: adapter.permissions.canSeePending({ manage, captain, isRecorder }),
@@ -1257,6 +1259,18 @@ async function lockTeamEntries(payload = {}, ctx) {
   }
   const entries = (await repo.teamEventEntries.listByEvent(event._id)).filter(entry =>
     [TEAM_ENTRY_STATUS.APPROVED, TEAM_ENTRY_STATUS.LOCKED].includes(entry.status));
+  if (payload.reopen === true) {
+    if (event.status !== TEAM_EVENT_STATUS.LOCKED || event.draw || event.batchDrawPending) {
+      return ok(refused('只能在名单已锁定且尚未抽签时恢复报名'));
+    }
+    const writes = entries.filter(entry => entry.status === TEAM_ENTRY_STATUS.LOCKED).map(entry => ({
+      key: 'teamEventEntries', doc: { ...entry, status: TEAM_ENTRY_STATUS.APPROVED, lockedAt: null, updatedAt: ctx.now },
+    }));
+    return ok(await commitEventChange(ctx, { event, reads: entries.map(doc => ({ key: 'teamEventEntries', doc })), writes,
+      nextEvent: { ...event, status: TEAM_EVENT_STATUS.REGISTRATION, lockedCount: 0,
+        revision: (Number(event.revision) || 0) + 1, updatedAt: ctx.now }, result: { reopened: true } }));
+  }
+  if (entries.length < 2) return ok(refused('至少需要两支已通过审核的球队才能锁定名单'));
   if (entries.some(entry => (entry.roster || []).length < (Number(event.entryMin) || 5))) {
     return ok(refused('有球队名单人数不足，先补齐再锁定'));
   }
@@ -1652,6 +1666,7 @@ async function listTeamMatches(payload = {}, ctx) {
           manage, captain, isRecorder, supportsMatchData: strategy.supportsMatchData,
         }),
         canPublish: manage,
+        canReopenScore: manage && canReopenPublishedScore(event, match),
         canSeePending: strategy.adapter.permissions.canSeePending({ manage, captain, isRecorder }),
       });
     });
@@ -1798,7 +1813,10 @@ async function recordTeamMatch(payload = {}, ctx) {
     if (event.status !== TEAM_EVENT_STATUS.SCHEDULED && event.status !== TEAM_EVENT_STATUS.RUNNING) {
       return refused('赛事当前不可录分');
     }
-    if (match.status === TEAM_MATCH_STATUS.PUBLISHED) return refused('这场已发布，要改请先驳回');
+    if (match.status === TEAM_MATCH_STATUS.PUBLISHED) return refused('这场比分已发布，不能直接在录分页修改');
+    if (match.matchTime && Date.parse(match.matchTime) > new Date(fresh.now).getTime()) {
+      return refused('比赛时间未到，请核对赛程后再录分');
+    }
     if (match.status === TEAM_MATCH_STATUS.CANCELED) return refused('这场已取消');
     if (match.status === TEAM_MATCH_STATUS.LIVE) return refused('请在实时计分台结束比赛后提交比分');
 
@@ -1941,6 +1959,12 @@ async function recordTeamMatch(payload = {}, ctx) {
  * 工作副本里，球员榜永远是空的。所以发布时把两队的统计副本一并转成已发布
  * 快照；驳回时两者一起退回，不留「比分没了、统计还在」的半截状态。
  */
+function canReopenPublishedScore(event, match) {
+  return match.status === TEAM_MATCH_STATUS.PUBLISHED &&
+    [TEAM_EVENT_STATUS.SCHEDULED, TEAM_EVENT_STATUS.RUNNING].includes(event.status) &&
+    (event.format === EVENT_FORMAT.ROUND_ROBIN || Number(match.round) === Number(event.draw?.roundCount || 1));
+}
+
 async function publishTeamMatch(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
@@ -1957,9 +1981,11 @@ async function publishTeamMatch(payload = {}, ctx) {
 
     const match = await tx.teamMatches.getById(payload.matchId);
     if (!inScope(match, ctx)) return refused('比赛不存在，或不在本协会');
-    if (match.status !== TEAM_MATCH_STATUS.REVIEWING) {
+    const reopening = payload.reopen === true && payload.approve === false;
+    if (!reopening && match.status !== TEAM_MATCH_STATUS.REVIEWING) {
       return refused('只有待审核的比赛可以发布或驳回');
     }
+    if (reopening && !Number.isInteger(payload.expectRevision)) return refused('请刷新比赛后申请更正');
     if (Number.isInteger(payload.expectRevision)
       && payload.expectRevision !== (Number(match.revision) || 0)) {
       return refused('这场比赛刚被改过，请刷新后重试');
@@ -1976,6 +2002,13 @@ async function publishTeamMatch(payload = {}, ctx) {
     if (!inScope(event, ctx) || !supportsMatchData(fresh, event, match)) {
       return refused('赛事运动规则与协会不符，或成绩发布功能尚未开放');
     }
+    if (reopening && !canReopenPublishedScore(event, match)) return refused('该比分已用于后续轮次或赛事已结算，不能退回');
+    if (![TEAM_EVENT_STATUS.SCHEDULED, TEAM_EVENT_STATUS.RUNNING].includes(event.status)) {
+      return refused('赛事当前不能发布或退回比分');
+    }
+    if (payload.approve === true && match.matchTime && Date.parse(match.matchTime) > new Date(now).getTime()) {
+      return refused('比赛时间未到，不能发布比分');
+    }
 
     if (payload.approve !== true) {
       await tx.teamMatches.set(match._id, {
@@ -1988,6 +2021,9 @@ async function publishTeamMatch(payload = {}, ctx) {
         status: TEAM_MATCH_STATUS.SCHEDULED,
         recordedBy: null,
         recordedAt: null,
+        publishedBy: null,
+        publishedAt: null,
+        liveScore: null,
         revision: nextRevision,
         updatedAt: now,
       });
@@ -2004,6 +2040,11 @@ async function publishTeamMatch(payload = {}, ctx) {
       }
       await tx.teamEvents.set(event._id, {
         ...event, revision: Number(event.revision || 1) + 1, updatedAt: now,
+      });
+      if (reopening) await root.audit.append({
+        _id: schoolKey('tmau', match._id, 'reopenScore', String(nextRevision)),
+        action: 'reopenTeamMatchScore', schoolId: fresh.schoolId, association: fresh.association,
+        actorId: fresh.actorId, matchId: match._id, scoreA: match.scoreA, scoreB: match.scoreB, at: now,
       });
       return { ok: true, status: TEAM_MATCH_STATUS.SCHEDULED, message: '' };
     }
@@ -3746,6 +3787,9 @@ async function startTeamLiveScore(payload = {}, ctx) {
     const target = await liveWriteTarget(root, ctx, payload.matchId);
     if (target.error) return refused(target.error);
     const { tx, match, event, fresh } = target;
+    if (match.status === TEAM_MATCH_STATUS.SCHEDULED && match.matchTime && Date.parse(match.matchTime) > new Date(fresh.now).getTime()) {
+      return refused('比赛时间未到，不能打开实时计分台');
+    }
     if (![TEAM_MATCH_STATUS.SCHEDULED, TEAM_MATCH_STATUS.LIVE].includes(match.status)
       && !(match.liveScore && match.liveScore.submittedAt
         && [TEAM_MATCH_STATUS.REVIEWING, TEAM_MATCH_STATUS.PUBLISHED].includes(match.status))) {

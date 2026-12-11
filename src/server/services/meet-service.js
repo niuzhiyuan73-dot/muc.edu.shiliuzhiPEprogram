@@ -40,7 +40,7 @@ const { ADVANCE_MODE, MEET_FORMAT, FORMAT_LABEL } = require('./meet-advance.js')
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const { schoolMemberKey } = require('../../shared/utils/school.js');
 const { countsTowardPersonalQuota } = require('../../shared/services/meet-measure.js');
-const { registrationWindow } = require('./meet-registration-service.js');
+const { registrationWindow, registrationStillOpen } = require('./meet-registration-service.js');
 const { meetReadable, canManageMeet, canPublishMeetResult, canLeadCollegeMeet } = require('./meet-permission.js');
 const { meetCollegeLeadKey } = require('../../shared/utils/meet-scope.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
@@ -156,6 +156,8 @@ function registrationView(meet, now) {
     closeAt: stripTimeZone(reg.closeAt).replace('T', ' '),
     open: Boolean(state.open),
     late: Boolean(state.late),
+    upcoming: meet.status === MEET_STATUS.REGISTRATION && !state.open && parseMeetTime(reg.openAt) > now.getTime(),
+    protected: registrationStillOpen(meet, now),
     lateEndText: lateEnd,
   };
 }
@@ -781,6 +783,7 @@ async function publishMeetRegistration(payload = {}, ctx) {
     const closeAt = timeOf(payload.closeAt === undefined ? (meet.registration || {}).closeAt : payload.closeAt, '报名截止时间');
     if (!closeAt.ok) return refused(closeAt.message);
     if (closeAt.time <= openAt.time) return refused('报名截止时间必须晚于开始时间');
+    if (closeAt.time <= fresh.now.getTime()) return refused('报名截止时间必须在未来');
     // R04：不能创建/发布一个没有项目的空运动会。计数在草稿期维护，事务内点读即可。
     if (Number(meet.eventCount || 0) < 1) return refused('请先至少选择一个项目再发布报名');
 
@@ -851,7 +854,7 @@ async function listSportsMeets(payload = {}, ctx) {
       // 报名窗口已关但届次还挂在「报名中」：列表标签如实改成「报名已截止」，
       // 否则用户会以为还能报（服务端窗口判断在 registrationWindow）。
       return view && !view.open && doc.status === MEET_STATUS.REGISTRATION
-        ? { ...base, statusLabel: '报名已截止', registration: view, registrationOpen: false }
+        ? { ...base, statusLabel: view.upcoming ? '报名尚未开始' : '报名已截止', registration: view, registrationOpen: false }
         : { ...base, registration: view, registrationOpen: view ? view.open : false };
     }),
   });
@@ -1000,6 +1003,9 @@ async function finishSportsMeet(payload = {}, ctx) {
     }
     if (current.status === MEET_STATUS.FINISHED) {
       return ok({ meet: meetSummary(current), finished: false });
+    }
+    if (registrationStillOpen(current, fresh.now) && payload.confirmCloseRegistration !== true) {
+      return refused('报名尚未截止，请确认是否提前结束整届运动会');
     }
     // 【G3 并发收尾】contentRevision 只覆盖正式发布与赛程编辑；报名提交 / 审批 /
     // 撤回走的是低频 entriesRevision（见 meet-consistency.touchEvent 的 bumpEntries）。

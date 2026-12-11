@@ -28,6 +28,7 @@ const { MEET_SCORE_TYPE, getTemplate, HEAT_MODE } = require('../../shared/servic
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const { meetReadable, canManageMeet, isChiefJudge } = require('./meet-permission.js');
 const { loadColleges } = require('./college-directory.js');
+const { registrationStillOpen } = require('./meet-registration-service.js');
 
 const {
   touchEvent, liveMeet, scheduleRevisionOf, unchangedScheduleRevision, isCurrentJudgeAssignment, canOfficiate,
@@ -156,6 +157,9 @@ async function saveMeetSession(payload = {}, ctx) {
     const meet = await tx.sportsMeets.getById(fresh.meetId);
     if (!isAliveMeet(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
 
+    if (meet.status === MEET_STATUS.FINISHED || meet.status === MEET_STATUS.ARCHIVED) {
+      return refused('运动会已结束，不能修改赛程');
+    }
     const eventKey = String(payload.eventKey || '').trim();
     const event = await tx.sportsMeetEvents.getById(eventKey);
     if (!event || event.status === 'deleted' || event.meetId !== fresh.meetId) return refused('项目组别不存在或不属于本届运动会');
@@ -274,6 +278,7 @@ async function publishMeetSchedule(payload = {}, ctx) {
     if (meet.status === MEET_STATUS.DRAFT) return refused('请先发布报名，再发布赛程');
     if (meet.status === MEET_STATUS.FINISHED) return refused('运动会已结束，不能重新发布赛程');
     if (!await unchangedScheduleRevision(tx, fresh.meetId, scheduleRevisionOf(snapshotMeet))) return refused('赛程已变化，请刷新后重试');
+    if (registrationStillOpen(meet, fresh.now, { includeLate: false })) return refused('报名尚未截止，请在截止后发布赛程');
 
     const now = toIso(fresh.now);
     const next = {
@@ -685,6 +690,7 @@ async function startMeetEvent(payload = {}, ctx) {
     const judgeCount = judgeIds ? judgeIds.length : Number(session.judgeCount || 0);
     if (!(judgeCount > 0)) return refused('该场次还没有指派裁判，不能开赛');
     if (fresh.meet.status === MEET_STATUS.DRAFT) return refused('请先发布报名，再开始比赛');
+    if (registrationStillOpen(fresh.meet, fresh.now, { includeLate: false })) return refused('报名尚未截止，不能开赛');
 
     const now = toIso(fresh.now);
     await tx.sportsMeetSessions.set(sessionKey, {
@@ -812,7 +818,7 @@ async function getMeetSchedule(payload = {}, ctx) {
     // 本届总裁判（未任命为 null）：赛程页据此显示「现任：某某」与撤销入口
     chiefJudge: meet.chiefJudge || null,
     items,
-    canManage: isAdmin,
+    canManage: isAdmin && ![MEET_STATUS.FINISHED, MEET_STATUS.ARCHIVED].includes(meet.status),
   });
 }
 

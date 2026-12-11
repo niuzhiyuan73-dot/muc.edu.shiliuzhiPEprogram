@@ -564,6 +564,15 @@ Page(withDetailExperience({
     return this.run('lockTeamEntries', { eventId: this.data.eventId }, '名单已锁定，接下来可以抽签');
   },
 
+  async onReopenEntries() {
+    if (this.data.acting) return;
+    const confirmed = await new Promise(resolve => wx.showModal({
+      title: '恢复球队报名', content: '已通过的球队会保留审核结果，报名与审核重新开放。确定继续？',
+      success: result => resolve(Boolean(result.confirm)), fail: () => resolve(false),
+    }));
+    if (confirmed) return this.run('lockTeamEntries', { eventId: this.data.eventId, reopen: true }, '报名已恢复');
+  },
+
   /* ---------------- 赛程 ---------------- */
 
   onDraw() {
@@ -1281,6 +1290,22 @@ Page(withDetailExperience({
     return this.run('publishTeamMatch', {
       matchId: matchid, approve: true, expectRevision: target && target.revision,
     }, '成绩已发布');
+  },
+
+  async onReopenScore(event) {
+    const { matchid } = event.currentTarget.dataset;
+    const match = this.matchOf(matchid);
+    if (!match?.canReopenScore || this.data.acting) return;
+    const confirmed = await new Promise(resolve => wx.showModal({
+      title: '退回已发布比分',
+      content: '原比分与统计会暂时退出公开战绩，重录并审核后重新发布。确定继续？',
+      success: result => resolve(Boolean(result.confirm)),
+      fail: () => resolve(false),
+    }));
+    if (!confirmed) return;
+    return this.run('publishTeamMatch', {
+      matchId: matchid, approve: false, reopen: true, expectRevision: match.revision,
+    }, '比分已退回，可以重录');
   },
 
   onRejectScore(event) {

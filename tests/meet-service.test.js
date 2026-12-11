@@ -70,7 +70,7 @@ async function createDraft(repo, at = NOW) {
   return result.data.meet.meetId;
 }
 
-const WINDOW = { openAt: '2026-10-01T08:00', closeAt: '2026-10-15T18:00' };
+const WINDOW = { openAt: '2026-10-01T08:00', closeAt: '2026-10-20T18:00' };
 
 test('校管理员可发起草稿，初始状态为筹备中且无项目', async () => {
   const repo = makeRepo();

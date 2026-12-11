@@ -207,6 +207,12 @@ function nameResolverOf(dir) {
   return id => byId.get(id) || id;
 }
 
+const isScheduled = doc => Boolean(doc.eventId || doc.tieId || doc.collegeEventId);
+const isRejectedSchedule = doc => isScheduled(doc) && doc.status === MATCH_STATUS.REVOKED && doc.action === 'reject';
+// 负责人手动提前开赛时，记录实际录分时间。计划时间仍保存在赛事上。
+const matchTimeAtRecording = (doc, now) => doc.eventId && Date.parse(doc.matchTime) > new Date(now).getTime()
+  ? iso(now) : doc.matchTime;
+
 /** 比赛记录 DTO：数据 + 权限旗标，展示交给页面。 */
 function matchSummary(doc, ctx, dir) {
   const options = recordOptions(ctx, dir);
@@ -262,8 +268,8 @@ function matchSummary(doc, ctx, dir) {
     hasReferee: Boolean(String(doc.referee || '').trim()),
     isMine: Boolean(self && isParticipant(doc, self)),
     needsScore: needsScore(doc),
-    canRecord: pending && needsScore(doc) && canRecordScore(doc, self, options),
-    canSubmitScore: pending && canRecordScore(doc, self, options),
+    canRecord: (needsScore(doc) || isRejectedSchedule(doc)) && canRecordScore(doc, self, options),
+    canSubmitScore: (pending || isRejectedSchedule(doc)) && canRecordScore(doc, self, options),
     confirmRelaxed: ctx.isMock === true && canConfirm(doc, self, { isMock: true, role: options.role }) &&
       !canConfirm(doc, self, { isMock: false, role: options.role }),
     canConfirm: canConfirm(doc, self, { isMock: ctx.isMock === true, role: options.role }),
@@ -623,13 +629,15 @@ async function submitScheduledMatch(payload, ctx, dir) {
     if (!canReadAssociationSpace(fresh)) return refused('没有读取协会空间的权限');
     const doc = await tx.matches.getById(payload.matchId);
     if (!isMatchDoc(doc) || !belongsToSchoolScope(doc, fresh)) return refused('找不到这场比赛');
-    const finishedReason = await finishedEventBlocker(tx, doc);
+    const finishedReason = await scheduledEventBlocker(tx, doc);
     if (finishedReason) return refused(finishedReason);
     if (!canRecordScore(doc, fresh.actorId, recordOptions(fresh, dir))) {
       return refused('只有参赛者、本学院负责人或管理员可以录入这场比赛的成绩');
     }
 
-    const filled = fillScheduledMatch(doc, { scoreA: payload.scoreA, scoreB: payload.scoreB }, {
+    const matchTime = matchTimeAtRecording(doc, fresh.now);
+    const draft = { ...doc, matchTime, status: isRejectedSchedule(doc) ? MATCH_STATUS.PENDING : doc.status };
+    const filled = fillScheduledMatch(draft, { scoreA: payload.scoreA, scoreB: payload.scoreB }, {
       // 【为什么不传名单】对阵由抽签钉死，参赛者是既成事实，这里只补比分。
       // 若拿「当前可用会员」去校验，一方事后被平台停用就会把对手永久卡在
       // 「录不了分」上——2026-10-16 用户定的口径：已排定的赛程照常录分，
@@ -644,8 +652,7 @@ async function submitScheduledMatch(payload, ctx, dir) {
     const nowIso = iso(fresh.now);
     const next = {
       ...doc, ...filled.patch,
-      // 赛程时间由签表钉死，补录不改；范围与版本显式盖回。
-      matchTime: doc.matchTime,
+      matchTime,
       schoolId: fresh.schoolId, association: fresh.association,
       status: MATCH_STATUS.PENDING, action: 'submit', actor: fresh.actorId, actedAt: nowIso,
       revision: Number(doc.revision || 1) + 1,
@@ -666,6 +673,7 @@ async function confirmSchoolMatch(payload = {}, ctx) {
     // 确认资格与状态解耦（canConfirmIdentity）：待确认时正常盖章；已结算时
     // 凭同一资格返回既有结算结果（确认响应丢失后的重试，§6 约束 6）。
     allow: (doc, opts) => canConfirmIdentity(doc, ctx.actorId, opts),
+    requirePending: true,
     requireWinner: true,
     settle: true,
     patch: () => ({ status: MATCH_STATUS.ACTIVE }),
@@ -712,12 +720,13 @@ async function advanceCollegeAfterResolved(ctx, result) {
  * @param {Object} doc 比赛记录
  * @returns {Promise<string>} 非空即为拒绝理由
  */
-async function finishedEventBlocker(tx, doc) {
+async function scheduledEventBlocker(tx, doc, { allowBeforeStart = false } = {}) {
   if (typeof doc.eventId === 'string' && doc.eventId) {
     const event = await tx.events.getById(doc.eventId);
     if (event && event.status === EVENT_STATUS.FINISHED) {
       return '赛事已结束，比赛记录不可再改';
     }
+    if (event && event.status === EVENT_STATUS.SIGNUP && !allowBeforeStart) return '赛事尚未开赛';
   }
   let collegeEventId = typeof doc.collegeEventId === 'string' && doc.collegeEventId
     ? doc.collegeEventId : '';
@@ -745,7 +754,9 @@ async function rejectSchoolMatch(payload = {}, ctx) {
     // 比赛走到这里只会得到「只有待确认的比赛可以驳回」，而不是误导性的无权限）。
     allow: (doc, opts) => canConfirmIdentity(doc, ctx.actorId, opts),
     requirePending: true,
-    patch: () => ({ status: MATCH_STATUS.REVOKED, reason }),
+    patch: doc => isScheduled(doc)
+      ? { status: MATCH_STATUS.PENDING, scoreA: [], scoreB: [], winner: null, reason }
+      : { status: MATCH_STATUS.REVOKED, reason },
   });
 }
 
@@ -787,16 +798,23 @@ async function transition(payload, ctx, spec) {
     if (!spec.allow(doc, allowOptions)) return refused(spec.message);
     // 已有最终结算：有权限的重试返回既有结果（资格已在上一步核过），不加分
     if (spec.settle && doc.settlement && doc.settlement.id) {
+      if (payload.expectedRevision !== undefined && payload.expectedRevision !== Number(doc.revision || 1) - 1) {
+        return refused('该场已经按另一版比分结算，请刷新查看');
+      }
       return { ok: true, match: matchSummary(doc, fresh, dir), message: '' };
     }
     if (spec.requirePending && doc.status !== MATCH_STATUS.PENDING) {
-      return refused('只有待确认的比赛可以驳回');
+      return refused(spec.action === 'confirm' ? '只有待确认的比赛可以确认' : '只有待确认的比赛可以驳回');
     }
+    if (payload.expectedRevision !== undefined && payload.expectedRevision !== Number(doc.revision || 1)) {
+      return refused('比分已变化，请刷新并重新核对');
+    }
+    if (spec.action === 'reject' && !doc.winner) return refused('这场比赛还没有待驳回的比分');
     if (spec.requireWinner && !doc.winner) {
       return refused('这场比赛还没有比分，请先录入成绩');
     }
     // 先答复「你有没有资格」，再谈「赛事还让不让改」（与下面 precondition 同序）。
-    const terminal = await finishedEventBlocker(tx, doc);
+    const terminal = await scheduledEventBlocker(tx, doc, { allowBeforeStart: spec.action === 'reject' });
     if (terminal) return refused(terminal);
 
     const nowIso = iso(ctx.now);
@@ -807,13 +825,14 @@ async function transition(payload, ctx, spec) {
       const event = doc.eventId ? await tx.events.getById(doc.eventId) : null;
       settlement = (await settleMatchInTransaction(tx, fresh, doc, { event })).settlement;
     }
-    const patch = { ...spec.patch(), action: spec.action, actor: ctx.actorId, actedAt: nowIso };
+    const patch = { ...spec.patch(doc), action: spec.action, actor: ctx.actorId, actedAt: nowIso };
     const next = { ...doc, ...patch, revision: doc.revision + 1 };
     if (settlement) next.settlement = settlement;
     await tx.matches.set(doc._id, next);
     await tx.audit.append({ _id: matchAuditKey(doc._id, spec.auditAction, next.revision),
       action: spec.auditAction, schoolId: ctx.schoolId, association: ctx.association,
-      actorId: ctx.actorId, matchId: doc._id, at: nowIso });
+      actorId: ctx.actorId, matchId: doc._id, at: nowIso,
+      ...(spec.action === 'reject' ? { scoreA: doc.scoreA, scoreB: doc.scoreB, reason: next.reason } : {}) });
     // 作废即把「自行录入」的交手名额还回去（与提交时的占用对称）。
     // 已作废的场次本就不计入用量（见 rating-cap.countedMatches）。
     if (next.status === MATCH_STATUS.REVOKED && doc.status !== MATCH_STATUS.REVOKED) {
@@ -841,8 +860,8 @@ async function forfeitSchoolMatch(payload = {}, ctx) {
     if (!canForfeit(doc, forfeitBy, fresh.actorId, { role: recordOptions(fresh, dir).role })) {
       return refused('你无权记录这次弃权');
     }
-    // 弃权会改胜负与等级分，同样受「赛事已结束即只读」约束（见 finishedEventBlocker）
-    const terminal = await finishedEventBlocker(tx, doc);
+    // 弃权同样会改变签表和等级分，必须在赛事进行中。
+    const terminal = await scheduledEventBlocker(tx, doc);
     if (terminal) return refused(terminal);
 
     const nowIso = iso(ctx.now);
@@ -935,7 +954,7 @@ const fingerprintOf = record => JSON.stringify([
 
 module.exports = {
   MATCH_LIST_LIMIT, legacyRoleOf, isMatchDoc, matchSummary,
-  buildDirectory, recordOptions,
+  buildDirectory, recordOptions, scheduledEventBlocker, matchTimeAtRecording,
   listSchoolMatches, getSchoolMatch, getSchoolMatchEntryContext, submitSchoolMatch,
   // 撤销（revokeSchoolMatch）已随 Elo 逐场结算改造取消：确认即最终结算
   confirmSchoolMatch, rejectSchoolMatch,

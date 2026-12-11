@@ -3,7 +3,7 @@ const { fingerprintOf } = require('../../utils/fingerprint.js');
 const exchange = require('../services/exchange.js');
 const constants = require('../../shared/utils/constants.js');
 const STATE = { signup: '报名中', ready: '名单已锁定', drawn: '已抽签', finished: '名次已确认', canceled: '已取消' };
-const INVITATION = { pending: '待确认', accepted: '已接受', declined: '已婉拒', withdrawn: '已撤回' };
+const INVITATION = { pending: '待确认', accepted: '已接受', declined: '已婉拒', withdrawn: '已撤回', expired: '已过期' };
 const MATCH_STATUS = { pending: '待比赛', active: '已确认' };
 
 /** 可选赛制：与普通赛事同一份枚举，次序从最常用（单败）到复合赛制 */
@@ -114,7 +114,7 @@ Page({
         actors, actorIndex, actorName: (actors[actorIndex] && actors[actorIndex].label) || '',
         isMock: identity.isMockNow(),
         canCreate: session.canManageAssociation, detail, scoreDraft: {},
-        events: (result.events || []).map(event => ({ ...event, statusText: STATE[event.status],
+        events: (result.events || []).map(event => ({ ...event, statusText: event.registrationClosed ? '报名已截止' : STATE[event.status],
           invitationText: INVITATION[event.invitations[target.schoolId]] })),
         notice: result.ok ? '' : result.message,
       });
@@ -125,8 +125,8 @@ Page({
   describeDetail(response, schoolId) {
     const event = response.event;
     const canceled = response.canceled === true || event.status === 'canceled';
-    return { ...response, statusText: STATE[event.status], canceled,
-      canLock: !canceled && response.canManage && event.status === 'signup',
+    return { ...response, statusText: event.registrationClosed ? '报名已截止' : STATE[event.status], canceled,
+      canLock: response.canLock === true,
       schools: event.participantSchoolIds.map(id => ({ id, name: event.schoolNames[id],
         status: INVITATION[event.invitations[id]], count: event.schoolCounts[id], quota: event.schoolQuotas[id],
         // 撤回邀请：报名阶段、不是主办校自己、该校还没人报名时才能撤
@@ -139,7 +139,8 @@ Page({
       participants: (response.participants || []).map(row => ({ ...row,
         checkInText: row.checkInTime ? '已签到' : '未签到' })),
       matches: (response.matches || []).map(match => ({ ...match, statusText: MATCH_STATUS[match.status],
-        scoreText: match.status === 'active' ? `${match.scoreA}:${match.scoreB}` : '未开始' })),
+        scoreText: match.forfeitSide ? `${match.forfeitSide === 'A' ? match.nameA : match.nameB} 弃权`
+          : (match.status === 'active' ? `${match.scoreA}:${match.scoreB}` : '未开始') })),
     };
   },
 
@@ -359,6 +360,10 @@ Page({
     if (this.data.busy || !this.data.detail) return;
     const matchId = event.currentTarget.dataset.matchid;
     const row = this.data.scoreDraft[matchId] || {};
+    if (row.a == null || row.b == null || String(row.a).trim() === '' || String(row.b).trim() === '') {
+      this.update({ error: '请填写双方比分' });
+      return;
+    }
     const scoreA = Number(row.a);
     const scoreB = Number(row.b);
     if (!Number.isInteger(scoreA) || !Number.isInteger(scoreB) || scoreA < 0 || scoreB < 0) {
@@ -366,8 +371,20 @@ Page({
       return;
     }
     const eventId = this.data.detail.event._id;
-    return this.write(api => api.submitExchangeScore({ eventId, matchId, scoreA, scoreB }));
+    const match = this.data.detail.matches.find(item => item._id === matchId);
+    return this.write(api => api.submitExchangeScore({ eventId, matchId, scoreA, scoreB, expectedRevision: match?.revision }));
   },
+  async onDeclareForfeit(event) {
+    if (this.data.busy || !this.data.detail) return;
+    const { matchid: matchId, side: forfeitSide } = event.currentTarget.dataset;
+    const match = this.data.detail.matches.find(item => item._id === matchId);
+    if (!match || !['A', 'B'].includes(forfeitSide) || !match[`canForfeit${forfeitSide}`]) return;
+    const name = forfeitSide === 'A' ? match.nameA : match.nameB;
+    if (!await this.confirmAction(`确认 ${name} 弃权后，对手获胜。此结果无法撤销。`, '确认弃权')) return;
+    const eventId = this.data.detail.event._id;
+    return this.write(api => api.submitExchangeScore({ eventId, matchId, forfeitSide, expectedRevision: match.revision }));
+  },
+
   onConfirmRanking() {
     if (!this.data.detail || !this.data.detail.canConfirmRanking) return;
     const eventId = this.data.detail.event._id;

@@ -371,7 +371,8 @@ async function getTraining(payload = {}, ctx) {
     (attendance === ATTENDANCE_STATUS.NOT_SUBMITTED || attendance === ATTENDANCE_STATUS.REJECTED);
   let checkInNote = '';
   if (registered) {
-    if (attendance === ATTENDANCE_STATUS.CONFIRMED) checkInNote = '签到已确认';
+    if (training.status === TRAINING_STATUS.CANCELED) checkInNote = '训练已取消，签到不计积分';
+    else if (attendance === ATTENDANCE_STATUS.CONFIRMED) checkInNote = '签到已确认';
     else if (attendance === ATTENDANCE_STATUS.PENDING) checkInNote = '已提交，等待负责人确认';
     else if (training.status !== TRAINING_STATUS.PUBLISHED) checkInNote = '训练已取消或已结束';
     else if (!parts) checkInNote = '已失去本协会会员身份，无法签到';
@@ -606,15 +607,15 @@ async function updateTraining(payload = {}, ctx) {
     if (!canManageAssociationSpace(fresh)) return refused('只有协会负责人及以上可以编辑训练');
     const doc = await tx.associationTrainings.getById(payload.trainingId);
     if (!isTrainingDoc(doc) || !belongsToSchoolScope(doc, fresh)) return refused('训练不存在');
-    if (doc.status === TRAINING_STATUS.CANCELED) return refused('已取消的训练不能再编辑');
+    if (doc.status !== TRAINING_STATUS.PUBLISHED) return refused('已取消或已结束的训练不能再编辑');
     if (doc.revision !== payload.expectedRevision) return refused('训练已修改，请刷新后重试');
 
     const f = built.fields;
-    const locked = Boolean(doc.audienceLockedAt) || Number(doc.signupCount || 0) > 0;
+    const locked = Boolean(doc.audienceLockedAt) || Number(doc.signupCount || 0) > 0 || Date.parse(doc.startAt) <= fresh.now.getTime();
     const audienceUnchanged = f.audienceMode === doc.audienceMode &&
       JSON.stringify(f.audienceGroupIds) === JSON.stringify(Array.isArray(doc.audienceGroupIds) ? doc.audienceGroupIds : []);
     if (locked && (f.startMs !== Date.parse(doc.startAt) || f.endMs !== Date.parse(doc.endAt) || !audienceUnchanged)) {
-      return refused('已有报名，开始时间、结束时间与小组范围不能再改');
+      return refused('已有人报名或训练已开始，不能再改时间和报名范围');
     }
     if (!locked && f.startMs !== Date.parse(doc.startAt) && f.startMs <= fresh.now.getTime()) {
       return refused('开始时间必须在未来');
@@ -748,7 +749,7 @@ async function registerTraining(payload = {}, ctx) {
       attendanceStatus: ATTENDANCE_STATUS.NOT_SUBMITTED,
       requestedAt: null, confirmedAt: null, confirmedBy: '',
       rejectedAt: null, rejectedBy: '', rejectionReason: '',
-      pointEffectiveAt: null, revision: 1,
+      pointEffectiveAt: null, revision: Number(existing && existing.revision || 0) + 1,
     };
     await tx.trainingRegistrations.set(key, registration);
     await bumpHitGroups(tx, hitGroupIds(training, hits), nowIso);
@@ -756,7 +757,7 @@ async function registerTraining(payload = {}, ctx) {
       audienceLockedAt: training.audienceLockedAt || nowIso,
       revision: training.revision + 1, updatedAt: nowIso };
     await tx.associationTrainings.set(next._id, next);
-    await tx.audit.append({ _id: signupAuditKey(key, 'registerTraining', 1),
+    await tx.audit.append({ _id: signupAuditKey(key, 'registerTraining', registration.revision),
       action: 'registerTraining', schoolId: fresh.schoolId, association: fresh.association,
       actorId: userId, trainingId: training._id, targetUserId: userId, at: nowIso });
     return { ok: true, registration: myRegistrationDTO(registration),

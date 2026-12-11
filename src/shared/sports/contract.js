@@ -167,7 +167,7 @@ function createSportAdapter(spec) {
     canSetLineup: ({ active, manage, captain } = {}) =>
       Boolean(active && (manage || captain)),
     canEditSchedule: ({ manage, eventActive, match } = {}) =>
-      Boolean(manage && eventActive && match && match.status !== 'canceled'),
+      Boolean(manage && eventActive && match && !['canceled', 'published'].includes(match.status)),
     ...(spec.permissions || {}),
   });
   const matchLifecycle = Object.freeze({

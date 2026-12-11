@@ -95,19 +95,27 @@ test('报名 —— 只有队长能报，人数不足 5 人被拒', async () => 
   assert.match(tooFew.message, /至少需要 5 人/);
 });
 
-test('报名 → 审核 → 锁定：名单成为快照，锁后不可改', async () => {
-  const repo = fixture();
+test('报名 → 审核 → 锁定：至少两队，名单成为快照，锁后不可改', async () => {
+  const repo = fixtureFor(2, 5);
   const event = await call(repo, 'createTeamEvent', { name: '秋季联赛', requestId: 'req_e1' });
-  const teamId = await teamWithPlayers(repo, 5);
+  const teamId = await createTeamWithRoster(repo, 0, 5);
+  const other = await createTeamWithRoster(repo, 1, 5);
 
-  const submitted = await call(repo, 'submitTeamEntry', { eventId: event.eventId, teamId }, 'u_cap');
+  const submitted = await call(repo, 'submitTeamEntry', { eventId: event.eventId, teamId }, 'u_t0c');
   assert.equal(submitted.ok, true, submitted.message);
   assert.equal(submitted.status, TEAM_ENTRY_STATUS.SUBMITTED);
 
   await call(repo, 'reviewTeamEntry', { eventId: event.eventId, teamId, approve: true });
+  const refused = await call(repo, 'lockTeamEntries', { eventId: event.eventId });
+  assert.equal(refused.ok, false);
+  assert.match(refused.message, /两支/);
+  assert.equal((await repo.teamEvents.getById(event.eventId)).status, TEAM_EVENT_STATUS.REGISTRATION);
+
+  assert.equal((await call(repo, 'submitTeamEntry', { eventId: event.eventId, teamId: other }, 'u_t1c')).ok, true);
+  assert.equal((await call(repo, 'reviewTeamEntry', { eventId: event.eventId, teamId: other, approve: true })).ok, true);
   const locked = await call(repo, 'lockTeamEntries', { eventId: event.eventId });
   assert.equal(locked.ok, true);
-  assert.equal(locked.locked, 1);
+  assert.equal(locked.locked, 2);
 
   const updated = await repo.teamEvents.getById(event.eventId);
   assert.equal(updated.status, TEAM_EVENT_STATUS.LOCKED, '锁定名单只到「名单已锁定」，赛程要抽签之后才有');
@@ -119,10 +127,14 @@ test('报名 → 审核 → 锁定：名单成为快照，锁后不可改', asyn
   assert.equal(entry.roster.length, 5);
   assert.ok(entry.roster.every(row => row.name), '快照里要有当时的姓名');
 
-  const again = await call(repo, 'submitTeamEntry', { eventId: event.eventId, teamId }, 'u_cap');
+  const again = await call(repo, 'submitTeamEntry', { eventId: event.eventId, teamId }, 'u_t0c');
   assert.equal(again.ok, false);
-  // 锁定后赛事已转「赛程已发布」，报名口先被状态挡住
   assert.match(again.message, /不开放报名|已锁定/);
+
+  const reopened = await call(repo, 'lockTeamEntries', { eventId: event.eventId, reopen: true });
+  assert.equal(reopened.ok, true, reopened.message);
+  assert.equal((await repo.teamEvents.getById(event.eventId)).status, TEAM_EVENT_STATUS.REGISTRATION);
+  assert.equal((await repo.teamEventEntries.getById(entry._id)).status, TEAM_ENTRY_STATUS.APPROVED);
 });
 
 test('详情 —— 非管理者看不到被退回的报名', async () => {
@@ -171,6 +183,20 @@ function fixtureFor(teamCount, roster) {
   return createSchoolMemoryRepo(seed);
 }
 
+async function createTeamWithRoster(repo, index, roster) {
+  const captain = `u_t${index}c`;
+  const { teamId } = await callTeam(repo, 'createTeamApplication', {
+    name: `球队${index + 1}`, requestId: `req_t${index}`,
+  }, captain);
+  await callTeam(repo, 'reviewTeamApplication', { teamId, approve: true });
+  for (let p = 0; p < roster - 1; p += 1) {
+    const userId = `u_t${index}p${p}`;
+    await callTeam(repo, 'applyToJoinTeam', { teamId }, userId);
+    await callTeam(repo, 'reviewTeamMember', { teamId, userId, approve: true }, captain);
+  }
+  return teamId;
+}
+
 /** 建 N 支队、各自报名、审核、锁定，返回赛事与球队编号 */
 async function lockedEvent(repo, { teamCount = 4, roster = 5, format, placementMode } = {}) {
   const event = await call(repo, 'createTeamEvent', {
@@ -179,28 +205,42 @@ async function lockedEvent(repo, { teamCount = 4, roster = 5, format, placementM
   });
   const teamIds = [];
   for (let t = 0; t < teamCount; t += 1) {
-    const captain = `u_t${t}c`;
-    const created = await callTeam(repo, 'createTeamApplication', {
-      name: `球队${t + 1}`, requestId: `req_t${t}`,
-    }, captain);
-    await callTeam(repo, 'reviewTeamApplication', { teamId: created.teamId, approve: true });
-    for (let p = 0; p < roster - 1; p += 1) {
-      const memberId = `u_t${t}p${p}`;
-      await callTeam(repo, 'applyToJoinTeam', { teamId: created.teamId }, memberId);
-      await callTeam(repo, 'reviewTeamMember', {
-        teamId: created.teamId, userId: memberId, approve: true,
-      }, captain);
-    }
-    await call(repo, 'submitTeamEntry', { eventId: event.eventId, teamId: created.teamId }, captain);
-    await call(repo, 'reviewTeamEntry', {
-      eventId: event.eventId, teamId: created.teamId, approve: true,
-    });
-    teamIds.push(created.teamId);
+    const teamId = await createTeamWithRoster(repo, t, roster);
+    await call(repo, 'submitTeamEntry', { eventId: event.eventId, teamId }, `u_t${t}c`);
+    await call(repo, 'reviewTeamEntry', { eventId: event.eventId, teamId, approve: true });
+    teamIds.push(teamId);
   }
   const locked = await call(repo, 'lockTeamEntries', { eventId: event.eventId });
   assert.equal(locked.ok, true, locked.message);
   return { eventId: event.eventId, teamIds };
 }
+
+test('篮球已发布比分可在未晋级前退回，已用于下一轮时拒绝', async () => {
+  const repo = fixtureFor(4, 5);
+  const { eventId } = await lockedEvent(repo);
+  assert.equal((await call(repo, 'drawTeamEvent', { eventId })).ok, true);
+  const { matches } = await call(repo, 'listTeamMatches', { eventId });
+  const first = matches[0];
+  const finalize = async (matchId) => {
+    assert.equal((await call(repo, 'recordTeamMatch', { matchId, scoreA: 80, scoreB: 70 })).ok, true);
+    assert.equal((await call(repo, 'publishTeamMatch', { matchId, approve: true })).ok, true);
+    return repo.teamMatches.getById(matchId);
+  };
+  const published = await finalize(first.matchId);
+  const corrected = await call(repo, 'publishTeamMatch', {
+    matchId: first.matchId, approve: false, reopen: true, expectRevision: published.revision,
+  });
+  assert.equal(corrected.ok, true, corrected.message);
+  assert.equal((await repo.teamMatches.getById(first.matchId)).scoreA, null);
+  const newScore = await finalize(first.matchId);
+  await finalize(matches[1].matchId);
+  assert.equal((await call(repo, 'advanceTeamRound', { eventId })).ok, true);
+  const blocked = await call(repo, 'publishTeamMatch', {
+    matchId: first.matchId, approve: false, reopen: true, expectRevision: newScore.revision,
+  });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.message, /后续轮次/);
+});
 
 test('抽签 —— 四支队出两场半决赛，赛事转「赛程已发布」', async () => {
   const repo = fixtureFor(4, 5);

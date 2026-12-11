@@ -100,6 +100,8 @@ const query = {
   exec: (callback) => callback([{ node: canvas, ...CANVAS_SIZE }]),
 };
 
+const futureDate = (days = 1) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+
 global.wx = {
   createSelectorQuery: () => query,
   getWindowInfo: () => ({ pixelRatio: PIXEL_RATIO }),
@@ -2265,7 +2267,7 @@ test('发布赛事 —— 等级与三四名赛没选就提交，逐字段报错
     await page.onLoad();
 
     page.onInputTitle({ detail: { value: '秋季单打赛' } });
-    page.onPickDate({ detail: { value: '2026-06-10' } });
+    page.onPickDate({ detail: { value: futureDate() } });
     page.onPickTime({ detail: { value: '09:00' } });
 
     const before = calls.backCount;
@@ -2291,7 +2293,7 @@ test('发布赛事 —— 填全后提交落库，并退回上一页', async () 
     page.onPickLevel({ detail: { value: '1' } }); // 下拉第 2 项 = 二级赛事
     page.onPickBronzeMode({ detail: { value: '1' } }); // 下拉第 2 项 = 打三四名
     page.onPickSeedMode({ detail: { value: '1' } }); // 下拉第 2 项 = 按等级分
-    page.onPickDate({ detail: { value: '2026-06-10' } });
+    page.onPickDate({ detail: { value: futureDate() } });
     page.onPickTime({ detail: { value: '09:00' } });
     page.onInputQuota({ detail: { value: '8' } });
     page.onInputCourtCount({ detail: { value: '4' } });
@@ -2332,7 +2334,7 @@ test('发布赛事 —— 勾选小组后发布，落库带报名资格限制（
     page.onPickLevel({ detail: { value: '0' } });
     page.onPickBronzeMode({ detail: { value: '0' } });
     page.onPickSeedMode({ detail: { value: '0' } });
-    page.onPickDate({ detail: { value: '2026-06-10' } });
+    page.onPickDate({ detail: { value: futureDate() } });
     page.onPickTime({ detail: { value: '09:00' } });
     page.onInputCourtCount({ detail: { value: '2' } });
 
@@ -2356,7 +2358,7 @@ test('发布赛事 —— 勾选小组后发布，落库带报名资格限制（
     page2.onPickLevel({ detail: { value: '0' } });
     page2.onPickBronzeMode({ detail: { value: '0' } });
     page2.onPickSeedMode({ detail: { value: '0' } });
-    page2.onPickDate({ detail: { value: '2026-06-11' } });
+    page2.onPickDate({ detail: { value: futureDate(2) } });
     page2.onPickTime({ detail: { value: '09:00' } });
     page2.onInputCourtCount({ detail: { value: '2' } });
     page2.onPickAudience({ detail: { value: '1' } });
@@ -2379,7 +2381,7 @@ test('发布赛事 —— 选循环赛落库带上赛制，组数与出线人数
     page.onPickLevel({ detail: { value: '1' } });
     page.onPickBronzeMode({ detail: { value: '1' } });
     page.onPickSeedMode({ detail: { value: '1' } });
-    page.onPickDate({ detail: { value: '2026-06-10' } });
+    page.onPickDate({ detail: { value: futureDate() } });
     page.onPickTime({ detail: { value: '09:00' } });
     page.onInputQuota({ detail: { value: '8' } });
     page.onInputCourtCount({ detail: { value: '4' } });
@@ -2416,7 +2418,7 @@ test('发布赛事 —— 小组赛可选出线人数，组数与出线人数一
     page.onPickLevel({ detail: { value: '1' } });
     page.onPickBronzeMode({ detail: { value: '1' } });
     page.onPickSeedMode({ detail: { value: '1' } });
-    page.onPickDate({ detail: { value: '2026-06-10' } });
+    page.onPickDate({ detail: { value: futureDate() } });
     page.onPickTime({ detail: { value: '09:00' } });
     page.onInputQuota({ detail: { value: '8' } });
     page.onInputCourtCount({ detail: { value: '4' } });
@@ -2475,7 +2477,7 @@ test('发布赛事 —— 选双败淘汰：可关掉总决赛重赛，组数与
     page.onToggleGfReset({ detail: { value: false } });
     page.onPickLevel({ detail: { value: '1' } });
     page.onPickSeedMode({ detail: { value: '1' } });
-    page.onPickDate({ detail: { value: '2026-06-10' } });
+    page.onPickDate({ detail: { value: futureDate() } });
     page.onPickTime({ detail: { value: '09:00' } });
     page.onInputQuota({ detail: { value: '8' } });
     page.onInputCourtCount({ detail: { value: '4' } });
@@ -2509,7 +2511,7 @@ test('发布赛事 —— 小组赛+双败：出线人数不足 4 人时挡下�
     page.onPickAdvance({ detail: { value: '0' } }); // 每组出线 1 人 → 共 2 人
     page.onPickLevel({ detail: { value: '1' } });
     page.onPickSeedMode({ detail: { value: '1' } });
-    page.onPickDate({ detail: { value: '2026-06-10' } });
+    page.onPickDate({ detail: { value: futureDate() } });
     page.onPickTime({ detail: { value: '09:00' } });
 
     await page.onSubmit();
@@ -2536,7 +2538,7 @@ test('发布赛事 —— 小组赛+双败：2 组出线 2 人（共 4 人）正
     page.onPickAdvance({ detail: { value: '1' } }); // 每组出线 2 人
     page.onPickLevel({ detail: { value: '1' } });
     page.onPickSeedMode({ detail: { value: '1' } });
-    page.onPickDate({ detail: { value: '2026-06-10' } });
+    page.onPickDate({ detail: { value: futureDate() } });
     page.onPickTime({ detail: { value: '09:00' } });
     page.onInputCourtCount({ detail: { value: '4' } });
 
@@ -2603,7 +2605,7 @@ function schoolEventFixture(associationId = 'pkb') {
         requestId: `req_${Math.random().toString(36).slice(2, 10)}`,
         title: '名次页测试赛', description: '', matchType: MATCH_TYPE.SINGLES, level: EVENT_LEVEL.THIRD,
         format: EVENT_FORMAT.SINGLE_ELIM, bronzeMode: 'tied', seedMode: SEED_MODE.ELO, seedCount: 4,
-        startTime: '2026-06-10T09:00:00', courtCount: 2, ...overrides,
+        startTime: futureDate() + 'T09:00:00+08:00', courtCount: 2, ...overrides,
       });
       assert.strictEqual(res.ok, true, `发布失败：${res.message}`);
       return res.event.eventId;
@@ -4800,7 +4802,7 @@ collegeTest('发布学院赛 —— 填齐配置可发布，落库即报名中',
 
   page.onInputTitle({ detail: { value: '学院团体赛' } });
   page.onInputDescription({ detail: { value: '各院限报一队' } });
-  page.onPickDate({ detail: { value: '2026-10-01' } });
+  page.onPickDate({ detail: { value: futureDate() } });
   page.onPickTime({ detail: { value: '09:00' } });
   page.onInputLocation({ detail: { value: '体育馆' } });
   page.onInputCourtCount({ detail: { value: '4' } });
@@ -4842,7 +4844,7 @@ collegeTest('发布学院赛 —— 至少留一个小项：最后一个删不�
   await page.onLoad();
 
   page.onInputTitle({ detail: { value: '学院团体赛' } });
-  page.onPickDate({ detail: { value: '2026-10-01' } });
+  page.onPickDate({ detail: { value: futureDate() } });
   page.onPickTime({ detail: { value: '09:00' } });
 
   // 默认就一项，删不动
@@ -4870,7 +4872,7 @@ collegeTest('发布学院赛 —— 先到 N 场胜时不校验净胜口径', as
   await page.onLoad();
 
   page.onInputTitle({ detail: { value: '学院团体赛' } });
-  page.onPickDate({ detail: { value: '2026-10-01' } });
+  page.onPickDate({ detail: { value: futureDate() } });
   page.onPickTime({ detail: { value: '09:00' } });
   page.onPickTieAlgo({ detail: { value: '1' } });
   page.onInputCourtCount({ detail: { value: '4' } });
@@ -4910,7 +4912,7 @@ async function publishTestCollegeEvent(overrides = {}) {
     {
       title: '学院团体赛',
       legPlan: ['MS', 'WS'],
-      startTime: '2026-10-01T09:00:00',
+      startTime: futureDate() + 'T09:00:00+08:00',
       rosterMin: 1,
       rosterMax: 20,
       courtCount: 4,
@@ -5762,7 +5764,7 @@ collegeTest('学院赛 S2 闭环 —— 页面发布、列表、名单审核、�
   const publish = instantiate(collegeEventEditConfig);
   await publish.onLoad();
   publish.onInputTitle({ detail: { value: '学院赛闭环验收' } });
-  publish.onPickDate({ detail: { value: '2026-11-01' } });
+  publish.onPickDate({ detail: { value: futureDate() } });
   publish.onPickTime({ detail: { value: '09:00' } });
   publish.onInputCourtCount({ detail: { value: '4' } });
   publish.setData({ form: { ...publish.data.form, legPlan: ['MS', 'WS'], rosterMin: 1, rosterMax: 20 } });
@@ -6047,7 +6049,7 @@ async function scheduledSinglesMatch() {
       bronzeMode: EVENT_BRONZE_MODE.PLAYOFF,
       seedMode: SEED_MODE.ELO,
       seedCount: 4,
-      startTime: '2026-05-20T09:00:00',
+      startTime: futureDate() + 'T09:00:00+08:00',
       location: '学校体育馆',
       quota: 4,
       courtCount: 4,

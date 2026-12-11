@@ -86,7 +86,7 @@
 
           <!-- 队长/管理者：审待审申请；队长可把队长转给在队队员 -->
           <view class="member-actions">
-            <block wx:if="{{item.status === 'pending' && team.canManage}}">
+            <block wx:if="{{item.status === 'pending' && team.canManage && team.status === 'active'}}">
               <view class="mini mini-primary" data-userid="{{item.userId}}" bindtap="onApprove">通过</view>
               <view class="mini" data-userid="{{item.userId}}" bindtap="onReject">拒绝</view>
             </block>

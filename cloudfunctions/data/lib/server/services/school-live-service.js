@@ -25,7 +25,7 @@ const {
   LIVE_STATUS, SIDE, RALLY_KEEP, createLive, applyRally,
   undoRally: undoLiveRally, hasRally, isFinalized, liveScoreOf, toOfficialScores, foldedCount,
 } = require('../../shared/services/live-score.js');
-const { recordOptions, isMatchDoc, matchSummary } = require('./school-match-service.js');
+const { recordOptions, isMatchDoc, matchSummary, scheduledEventBlocker, matchTimeAtRecording } = require('./school-match-service.js');
 
 const ok = data => ({ ok: true, data });
 const refused = (message, extra = {}) => ({ ok: false, message, ...extra });
@@ -67,6 +67,9 @@ async function guard(payload, ctx) {
   if (match.status !== MATCH_STATUS.PENDING) {
     return { error: '这场比赛已生效或已作废，不能再计分' };
   }
+
+  const blocked = await scheduledEventBlocker(ctx.repo, match);
+  if (blocked) return { error: blocked };
 
   // 学院关系只对**学院负责人**这一档有意义：管理员与参赛者本人在 canRecordScore
   // 里更早就返回了，为他们读学院映射是纯浪费。
@@ -194,13 +197,14 @@ async function finishSchoolLiveScore(payload = {}, ctx) {
     if (match.status !== MATCH_STATUS.PENDING) return failed('只有待确认的比赛可以录分');
     if (!mayRecord(match, ready.ctx, ready.dir)) return failed('你无权为这场比赛计分');
 
-    const filled = fillScheduledMatch(match, scores, {
+    const matchTime = matchTimeAtRecording(match, ctx.now);
+    const filled = fillScheduledMatch({ ...match, matchTime }, scores, {
       members: [...match.teamA, ...match.teamB], now: ctx.now, recorder: ctx.actorId,
     });
     if (!filled.ok) return failed(filled.firstError || '提交失败');
     // 补录后仍是「待确认」：确认权照旧落在裁判 / 管理员手里。
     const patch = {
-      ...filled.patch, status: MATCH_STATUS.PENDING, action: 'score',
+      ...filled.patch, matchTime, status: MATCH_STATUS.PENDING, action: 'score',
       actor: ctx.actorId, actedAt: iso(ctx.now), revision: (match.revision || 1) + 1,
     };
     const nextMatch = { ...match, ...patch };

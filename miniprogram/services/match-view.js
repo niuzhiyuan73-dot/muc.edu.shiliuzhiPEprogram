@@ -177,6 +177,7 @@ function buildRecordRow(record, ctx = {}) {
 
   return {
     matchId: record._id,
+    revision: Number(record.revision || 1),
     typeLabel: MATCH_TYPE_LABEL[record.matchType] || '',
     // P3 要求的赛制落地：老数据没有这两个字段时返回空串，模板用 wx:if 挡掉
     formatText: formatMatchFormat(formatOfRecord(record)),

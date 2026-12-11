@@ -98,6 +98,7 @@ test('重抽与确认并发：事务前刚结算的比赛及等级分必须完�
   let ratings;
   repo.transaction = async work => {
     repo.transaction = transaction;
+    assert.equal((await call(repo, 'startSchoolEvent', { eventId: event.eventId })).ok, true);
     const confirmation = await callMatch(repo, 'confirmSchoolMatch', { matchId: draw.matchIds[0] });
     assert.equal(confirmation.ok, true, confirmation.message);
     settled = await repo.matches.getById(draw.matchIds[0]);
@@ -188,12 +189,16 @@ test('重抽：覆盖同一批签位编号；已有比赛生效后被禁', async
 
   // 首轮确认生效：分数已发出去，不能再重抽。
   await scoreMatch(repo, first.matchIds[0], 'A');
+  const preStart = await callMatch(repo, 'confirmSchoolMatch', { matchId: first.matchIds[0] });
+  assert.equal(preStart.ok, false);
+  assert.match(preStart.message, /尚未开赛/);
+  assert.equal((await call(repo, 'startSchoolEvent', { eventId: event.eventId })).ok, true);
   const confirmed = await callMatch(repo, 'confirmSchoolMatch', { matchId: first.matchIds[0] });
   assert.equal(confirmed.ok, true, confirmed.message);
 
   const blocked = await call(repo, 'drawSchoolEvent', { eventId: event.eventId, seedValue: 9 });
   assert.equal(blocked.ok, false);
-  assert.match(blocked.message, /生效/);
+  assert.match(blocked.message, /报名阶段/);
 });
 
 test('代签：进行中才可签；非管理端被拒；签到落到报名记录', async () => {
@@ -230,13 +235,13 @@ test('结束：名次须落在报名者身上；合法名次把赛事置为已�
   await call(repo, 'startSchoolEvent', { eventId: event.eventId });
 
   const stranger = await call(repo, 'finishSchoolEvent', {
-    eventId: event.eventId, results: [{ userId: 'demo_muc_member_3', placement: 1 }],
+    allowUnfinished: true, eventId: event.eventId, results: [{ userId: 'demo_muc_member_3', placement: 1 }],
   });
   assert.equal(stranger.ok, false);
   assert.match(stranger.message, /没有报名/);
 
   const finished = await call(repo, 'finishSchoolEvent', {
-    eventId: event.eventId,
+    allowUnfinished: true, eventId: event.eventId,
     results: [{ userId: 'demo_muc_member', placement: 1 }, { userId: 'demo_muc_member_2', placement: 2 }],
   });
   assert.equal(finished.ok, true, finished.message);
@@ -332,7 +337,7 @@ test('详情与名单读端：抽签后带签表、开赛后名单可代签、�
 
   // 结束：详情下发名次，只投影 { userId, placement } 两个字段。
   await call(repo, 'finishSchoolEvent', {
-    eventId: event.eventId,
+    allowUnfinished: true, eventId: event.eventId,
     results: [{ userId: 'demo_muc_member', placement: 1 }, { userId: 'demo_muc_member_2', placement: 2 }],
   });
   const finished = await call(repo, 'getSchoolEvent', { eventId: event.eventId });

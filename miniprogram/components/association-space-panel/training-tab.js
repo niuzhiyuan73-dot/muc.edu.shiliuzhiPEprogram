@@ -1,11 +1,16 @@
 const { formatDateTime } = require('../../shared/utils/format.js');
 const TRAINING_PAGE = 20;
-const pad2 = (value) => String(value).padStart(2, '0');
-const ymd = (date) => `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
-const hm = (date) => `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
+const beijingParts = (value) => {
+  const ms = value ? new Date(value).getTime() : NaN;
+  if (!Number.isFinite(ms)) return { date: '', time: '' };
+  const iso = new Date(ms + BEIJING_OFFSET_MS).toISOString();
+  return { date: iso.slice(0, 10), time: iso.slice(11, 16) };
+};
 const localMoment = (date, time) => {
   if (!date || !time) return '';
-  const at = new Date(`${date}T${time}`);
+  const at = new Date(`${date}T${time}:00+08:00`);
   return Number.isFinite(at.getTime()) ? at.toISOString() : '';
 };
 
@@ -98,23 +103,14 @@ module.exports = {
       };
     },
 
-    /** 默认训练时间：明天 10:00–12:00（本地时区），保证开始时间落在未来 */
+    /** 默认训练时间：明天北京时间 10:00–12:00。 */
     defaultTrainingForm() {
-      const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
-      start.setHours(10, 0, 0, 0);
-      const end = new Date(start.getTime() + 2 * 60 * 60 * 1000);
+      const { date } = beijingParts(Date.now() + DAY_MS);
       return {
         title: '', description: '', location: '',
-        date: ymd(start), time: hm(start), endDate: ymd(end), endTime: hm(end),
+        date, time: '10:00', endDate: date, endTime: '12:00',
         capacity: '', audienceMode: 'all',
       };
-    },
-
-    /** ISO 时刻转成本地日期 / 时间两段，回填编辑表单 */
-    isoToLocal(value) {
-      const date = value ? new Date(value) : null;
-      if (!date || Number.isNaN(date.getTime())) return { date: '', time: '' };
-      return { date: ymd(date), time: hm(date) };
     },
 
     /** 限组候选：只列未归档小组，选中态预先算好（WXML 不能 indexOf） */
@@ -213,6 +209,10 @@ module.exports = {
       if (this.data.groupBusy || !this.api) return undefined;
       const payload = this.buildTrainingPayload();
       if (!payload) return undefined;
+      if (Date.parse(payload.startAt) <= Date.now()) {
+        this.setData({ error: '开始时间必须在未来' });
+        return undefined;
+      }
       this.trainingRequestId = this.trainingRequestId || `at_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       return this.writeSub(() => this.api.publishTraining({ requestId: this.trainingRequestId, ...payload }),
         '训练已发布', () => this.loadTrainings()).then(saved => {
@@ -227,8 +227,8 @@ module.exports = {
       if (this.data.editingTrainingId === trainingId) return this.setData({ editingTrainingId: '' });
       const row = this.data.trainings.find((item) => item.trainingId === trainingId);
       if (!row) return undefined;
-      const start = this.isoToLocal(row.startAt);
-      const end = this.isoToLocal(row.endAt);
+      const start = beijingParts(row.startAt);
+      const end = beijingParts(row.endAt);
       const selected = (row.audienceMode === 'groups' ? row.audienceGroupIds : []) || [];
       return this.setData({
         editingTrainingId: trainingId,
@@ -260,11 +260,23 @@ module.exports = {
       });
     },
 
-    onCancelTraining(event) {
+    async onCancelTraining(event) {
       const trainingId = event.currentTarget.dataset.trainingid;
-      if (!trainingId || this.data.groupBusy) return undefined;
-      return this.writeSub(() => this.api.cancelTraining({ trainingId }), '训练已取消',
-        () => this.loadTrainings());
+      if (!trainingId || this.data.groupBusy || this.confirmingTrainingCancel) return;
+      this.confirmingTrainingCancel = true;
+      try {
+        const confirmed = await new Promise(resolve => wx.showModal({
+          title: '取消整场训练',
+          content: '取消后将关闭报名和签到，并撤回本场已确认的积分。确定取消？',
+          success: result => resolve(result.confirm === true),
+          fail: () => resolve(false),
+        }));
+        if (!confirmed || this.destroyed) return;
+        return this.writeSub(() => this.api.cancelTraining({ trainingId }), '训练已取消',
+          () => this.loadTrainings());
+      } finally {
+        this.confirmingTrainingCancel = false;
+      }
     },
 
     onFinishTraining(event) {
@@ -290,7 +302,8 @@ module.exports = {
       const stale = () => this.destroyed || seq !== this.trainingDetailSeq || this.data.openTrainingId !== trainingId;
       this.setData({
         openTrainingId: trainingId, trainingDetail: null, trainingDetailError: '',
-        trainingRoster: [], trainingDetailLoading: true,
+        trainingRoster: [], trainingRosterCursor: '', trainingRosterLoading: false, trainingRosterError: '',
+        trainingDetailLoading: true,
         approvalAction: null, approvalReason: '',
       });
       return Promise.all([
@@ -303,11 +316,38 @@ module.exports = {
           trainingDetail: detail && detail.ok ? detail : null,
           trainingDetailError: detail && detail.ok ? '' : ((detail && detail.message) || '训练详情读取失败'),
           trainingRoster: this.describeRoster(roster),
+          trainingRosterCursor: roster?.hasMore ? roster.nextCursor : '',
+          trainingRosterError: roster?.ok ? '' : (roster?.message || '报名名单加载失败'),
         });
       }).catch((err) => {
         if (stale()) return;
         this.setData({ trainingDetailLoading: false, trainingDetailError: err.message || '训练详情读取失败' });
       });
+    },
+
+    async onLoadMoreTrainingRoster() {
+      const { openTrainingId: trainingId, trainingRosterCursor: cursor } = this.data;
+      if (!trainingId || this.destroyed || this.data.trainingRosterLoading) return;
+      if (!cursor && this.data.trainingRosterError) return this.loadTrainingDetail(trainingId);
+      if (!cursor) return;
+      const seq = this.trainingDetailSeq;
+      const stale = () => this.destroyed || seq !== this.trainingDetailSeq || this.data.openTrainingId !== trainingId;
+      this.setData({ trainingRosterLoading: true, trainingRosterError: '' });
+      try {
+        const roster = await this.api.listTrainingRegistrations({ trainingId, cursor });
+        if (stale()) return;
+        if (!roster.ok) throw new Error(roster.message || '报名名单加载失败');
+        const existing = new Map(this.data.trainingRoster.map(row => [row.userId, row]));
+        for (const row of this.describeRoster(roster)) existing.set(row.userId, row);
+        this.setData({
+          trainingRoster: [...existing.values()],
+          trainingRosterCursor: roster.hasMore ? roster.nextCursor : '',
+        });
+      } catch (error) {
+        if (!stale()) this.setData({ trainingRosterError: error.message || '报名名单加载失败' });
+      } finally {
+        if (!stale()) this.setData({ trainingRosterLoading: false });
+      }
     },
 
     describeRoster(result) {

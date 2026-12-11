@@ -638,6 +638,7 @@ function buildBracketRows(records, event, memberMap, ctx = {}) {
 
       return {
         matchId: record._id,
+        revision: Number(record.revision || 1),
         // 数字轮次与阶段供「晋级之路」按列分组；文案仍由 roundText 提供，
         // 模板不重复实现轮次命名规则。
         round: Number(record.round) || 1,

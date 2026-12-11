@@ -325,7 +325,7 @@ describe('4. finishSchoolEvent 增量积分更新', () => {
     }
 
     const res = (await finishSchoolEvent({
-      eventId: 'ev_inc',
+      allowUnfinished: true, eventId: 'ev_inc',
       results: [{ userId: 'p1', placement: 1 }, { userId: 'p2', placement: 2 }],
     }, ctx)).data;
 

@@ -28,6 +28,7 @@ Page(withDetailExperience({
     isRegistration: false,
     /** 报名窗口已关（届次还在报名期，但时间过了）：显示「报名已截止」而不是报名按钮 */
     registrationClosed: false,
+    registrationUpcoming: false,
     /** 能不能进学院报名工作台：学院部长或管理员 */
     canLeadCollege: false,
     /** 补报窗口面板（D27）：管理员在报名截止后临时开一段时间 */
@@ -104,7 +105,8 @@ Page(withDetailExperience({
       const inWindow = windowState ? Boolean(windowState.open) : false;
       const isLate = Boolean(windowState && windowState.late);
       const isRegistration = (result.meet.status === 'registration' || isLate) && inWindow;
-      const registrationClosed = result.meet.status === 'registration' && !inWindow;
+      const registrationUpcoming = Boolean(windowState?.upcoming);
+      const registrationClosed = result.meet.status === 'registration' && !inWindow && !registrationUpcoming;
       this.update({
         loading: false,
         meet: result.meet,
@@ -112,15 +114,13 @@ Page(withDetailExperience({
         canManage,
         isDraft: result.meet.status === 'draft',
         isRegistration,
-        registrationClosed,
+        registrationClosed, registrationUpcoming,
         canLeadCollege: Boolean(result.permissions && result.permissions.canLeadCollege),
       });
-      if (isRegistration) {
+      if (result.meet.status !== 'draft') {
         await this.loadParticipation();
-      } else if (canManage && result.meet.status !== 'draft' && result.meet.status !== 'finished') {
-        await this.loadPendingEntries();
+        await this.loadResultIndex();
       }
-      if (result.meet.status !== 'draft') await this.loadResultIndex();
     } catch (err) {
       this.update({ loading: false, error: (err && err.message) || '加载失败' });
     }
@@ -245,7 +245,12 @@ Page(withDetailExperience({
     if (this.data.busy) return;
     this.update({ busy: true });
     try {
-      await this.client().finishSportsMeet({});
+      const registrationProtected = Boolean(this.data.meet?.registration?.protected);
+      const confirmed = await this.confirmRemoval('结束运动会', registrationProtected
+        ? '报名尚未截止。继续将立即关闭报名并结束整届运动会，确定继续？'
+        : '结束后将关闭报名与排期，确定结束整届运动会？');
+      if (!confirmed) return;
+      await this.client().finishSportsMeet({ confirmCloseRegistration: registrationProtected });
       await this.reload();
       this.update({ notice: '运动会已结束' });
     } catch (err) {
@@ -259,18 +264,25 @@ Page(withDetailExperience({
       const mine = await this.client().getMyMeetParticipation({});
       // 把「我在这个项目上的状态」贴到项目行上：WXML 不能查表，只能读字段
       const byEvent = new Map(mine.interests.map((row) => [row.eventKey, row.status]));
+      const entryByEvent = new Map();
+      for (const entry of mine.entries) {
+        const previous = entryByEvent.get(entry.eventKey);
+        if (!previous || entry.status === 'approved' || (previous === 'rejected' && entry.status === 'pending_review')) {
+          entryByEvent.set(entry.eventKey, entry.status);
+        }
+      }
       this.update({
         interests: mine.interests,
         myEntries: mine.entries,
         events: this.data.events.map((row) => ({
-          ...row, myInterestStatus: byEvent.get(row.eventKey) || '',
+          ...row, myInterestStatus: byEvent.get(row.eventKey) || '', myEntryStatus: entryByEvent.get(row.eventKey) || '',
         })),
       });
     } catch (err) {
       // 未提交过意向也会走到这里（服务端返回空列表），失败不影响主信息
       this.update({ interests: [], myEntries: [] });
     }
-    if (!this.data.canManage) return;
+    if (!this.data.canManage || this.data.meet?.status === 'finished') return;
     await this.loadPendingEntries();
   },
 

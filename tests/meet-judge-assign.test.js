@@ -356,7 +356,7 @@ async function publishReadySchedule(world) {
     }, world.admin);
     assert.equal(saved.ok, true, saved.message);
   }
-  const published = await schedule.publishMeetSchedule({}, world.admin);
+  const published = await schedule.publishMeetSchedule({}, { ...world.admin, now: new Date('2026-10-26T00:00:00+08:00') });
   assert.equal(published.ok, true, published.message);
   assert.equal(published.data.meet.status, 'scheduled');
 }

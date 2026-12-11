@@ -243,8 +243,9 @@ describe('3. 百人成绩发布（100 学院报名）+ 20 路并发录分无全�
     assert.equal(ses.ok, true, ses.message);
     const sessionKey = ses.data.session.sessionKey;
     assert.equal((await scheduleService.assignMeetJudge({ sessionKey, judgeId: 'u_j1' }, adminCtx)).ok, true);
-    assert.equal((await scheduleService.publishMeetSchedule({}, adminCtx)).ok, true);
-    assert.equal((await scheduleService.startMeetEvent({ sessionKey }, adminCtx)).ok, true);
+    const afterClose = { ...adminCtx, now: new Date('2026-10-26T00:00:00+08:00') };
+    assert.equal((await scheduleService.publishMeetSchedule({}, afterClose)).ok, true);
+    assert.equal((await scheduleService.startMeetEvent({ sessionKey }, afterClose)).ok, true);
 
     const judgeCtx = await ctxOf('u_j1', meetId);
     for (let i = 0; i < entryKeys.length; i += 1) {
@@ -330,9 +331,10 @@ describe('3. 百人成绩发布（100 学院报名）+ 20 路并发录分无全�
       await scheduleService.assignMeetJudge({ sessionKey: sk, judgeId: `u_j_${i}` }, adminCtx);
       sessions.push({ sessionKey: sk, entryKey: ek, judgeId: `u_j_${i}` });
     }
-    assert.equal((await scheduleService.publishMeetSchedule({}, adminCtx)).ok, true);
+    const afterClose = { ...adminCtx, now: new Date('2026-10-26T00:00:00+08:00') };
+    assert.equal((await scheduleService.publishMeetSchedule({}, afterClose)).ok, true);
     for (const s of sessions) {
-      assert.equal((await scheduleService.startMeetEvent({ sessionKey: s.sessionKey }, adminCtx)).ok, true);
+      assert.equal((await scheduleService.startMeetEvent({ sessionKey: s.sessionKey }, afterClose)).ok, true);
     }
 
     const meetBefore = await repo.sportsMeets.getById(meetId);

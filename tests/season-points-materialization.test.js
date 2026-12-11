@@ -383,7 +383,7 @@ test('赛事结算走真实写路径：会员行立刻有分，旧赛季锚点�
   }
 
   const finished = await call(repo, 'finishSchoolEvent', {
-    eventId,
+    allowUnfinished: true, eventId,
     results: [{ userId: 'demo_muc_member', placement: 1 }, { userId: 'demo_muc_member_2', placement: 2 }],
   });
   assert.equal(finished.ok, true, finished.message);

@@ -4,7 +4,7 @@ const { buildPickerRows, pickerEmptyText } = require('../../services/match-entry
 const ACTION_TEXT = {
   reject: {
     title: '驳回这场比分',
-    hint: '驳回后这场成绩作废，不会计入等级分。请说明哪里不对。',
+    hint: '驳回的比分不会计入等级分。赛程场次可以更正后重新提交，请说明哪里不对。',
     placeholder: '例如：第二局比分录反了',
   },
 };
@@ -12,7 +12,7 @@ const ACTION_TEXT = {
 module.exports = {
     async onConfirm(event) {
       if (this.data.acting) return undefined;
-      const matchId = event.currentTarget.dataset.matchId;
+      const { matchId, revision } = event.currentTarget.dataset;
       const user = this.currentUser();
       if (!matchId) return undefined;
       if (!user) {
@@ -34,7 +34,7 @@ module.exports = {
         });
         if (!confirmed) return undefined;
 
-        const result = await this.write('confirmSchoolMatch', { matchId });
+        const result = await this.write('confirmSchoolMatch', { matchId, expectedRevision: revision });
         if (!result.ok) {
           this.showToast(result.message || '确认失败');
           return undefined;
@@ -92,12 +92,12 @@ module.exports = {
 
     /** 打开驳回面板 */
     onOpenAction(event) {
-      const { matchId, kind } = event.currentTarget.dataset;
+      const { matchId, kind, revision } = event.currentTarget.dataset;
       const text = ACTION_TEXT[kind];
       if (!matchId || !text) return;
 
       this.setData({
-        action: { open: true, matchId, kind, ...text },
+        action: { open: true, matchId, kind, revision, ...text },
         reason: '',
         actionError: '',
       });
@@ -121,7 +121,7 @@ module.exports = {
     async onSubmitAction() {
       if (this.data.acting) return undefined;
 
-      const { matchId } = this.data.action;
+      const { matchId, revision } = this.data.action;
       const reason = String(this.data.reason || '').trim();
       const user = this.currentUser();
 
@@ -135,7 +135,7 @@ module.exports = {
       }
 
       this.setData({ acting: true, actionError: '' });
-      const result = await this.write('rejectSchoolMatch', { matchId, reason });
+      const result = await this.write('rejectSchoolMatch', { matchId, reason, expectedRevision: revision });
       this.setData({ acting: false });
 
       if (!result.ok) {

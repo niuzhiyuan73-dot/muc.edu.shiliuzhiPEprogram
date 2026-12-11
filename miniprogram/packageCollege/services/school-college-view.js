@@ -763,6 +763,7 @@ async function loadCollegeMatchView(matchId, options = {}) {
     blockReason: '',
     // 真实编号回传页面：录分 / 确认 / 撤销都要用它（见 resolveCollegeEventId 的注释）
     matchId: record.matchId || resolvedMatchId,
+    revision: Number(record.revision || 1),
     tieId: record.tieId || '',
     legNo: Number(record.legNo) || 0,
     eventId,
