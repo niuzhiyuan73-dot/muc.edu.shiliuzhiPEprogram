@@ -319,24 +319,28 @@ async function readRatingByUser(db, command, scope, options = {}) {
   if (!row) return null;
   // 【物化排序键下推】（2026-11-29 C 路线）：ratingBase 的 project 已产出五段现算键
   // （sortElo/sortWinRate/sortWins/sortLast/userId），与评级文档上物化的同名字段同口径。
-  // before 用 keysetQuery + count 下推、total 用一次 count，均为数据库计数阶段，
-  // 不再把全池文档逐条做 $cond 累加（原 $group 两路聚合）。
+  // 【名次与总数合并成一趟】（2026-12-13 复核）原来拆成两趟 count：一趟按
+  // keysetBefore 数「之前多少人」，一趟数全池。两趟都是同一份 ratingBase 管道，
+  // 都要过两次 lookup 后整池累加——合并成一次 `$group` 的两个累加器，语义等价
+  // （before 的条件变成逐行 `$cond`，与榜单分页的 ratingRankGroup 同一写法），
+  // 而个人档案页每打开一次就少一趟全池聚合。`skipTotal` 仍只影响返回值：
+  // 累加器照算，调用方拿 0。
   // 资格复查（账号 active/本校 + 会籍 active）仍在 ratingBase 的两次 lookup 里保留。
   const countQuery = { ...options, keyword: '' };
   delete countQuery.onlyUserId;
-  const key = ratingKey(row);
-  const [beforeRes, totalRes] = await Promise.all([
-    ratingBase(db, command, scope, { ...countQuery, keysetBefore: key }).count('total').end(),
-    options.skipTotal === true
-      ? Promise.resolve(null)
-      : ratingBase(db, command, scope, countQuery).count('total').end(),
-  ]);
-  const before = rowsOf(beforeRes);
-  const totals = totalRes ? rowsOf(totalRes) : [];
+  const $ = command.aggregate;
+  const counts = rowsOf(await ratingBase(db, command, scope, countQuery).group({
+    _id: null,
+    total: $.sum(1),
+    before: $.sum($.cond({
+      if: compileKeysetExpression($, ratingKey(row), RATING_FIELDS, true), then: 1, else: 0,
+    })),
+  }).end());
+  const count = counts[0] || {};
   return {
     ...row,
-    rank: num(before.length ? before[0].total : 0) + 1,
-    total: options.skipTotal === true ? 0 : num(totals.length ? totals[0].total : 0),
+    rank: num(count.before) + 1,
+    total: options.skipTotal === true ? 0 : num(count.total),
   };
 }
 
@@ -382,16 +386,15 @@ async function readRatingPage(db, command, scope, options = {}) {
     const counted = rowsOf(await emptyTotalQuery.count('total').end());
     return { rows: [], total: num(counted.length ? counted[0].total : 0), hasMore: false, nextCursor: '' };
   }
-  // 首屏没有关键词与游标时，这一页就是从榜首开始的前 N 名：名次即页内序号，
-  // 总数用一次 count。避免为了名次再跑一遍 51 路条件聚合（真云上最贵的一段）。
+  // 首屏没有关键词与游标时，这一页就是从榜首开始的前 N 名：名次即页内序号。
+  // 多取的那一条已回答「有没有下一页」：没取满就说明这一页含全部命中行，total 即页长，
+  // 不必再跑一趟计数聚合；取满（hasMore）时才需要 count。
+  // 另：不为名次再跑一遍 51 路条件聚合（真云上最贵的一段）。
   if (!query.keyword && !cursor) {
+    const rows = page.map((row, index) => ({ ...row, rank: index + 1 }));
+    if (!hasMore) return { rows, total: page.length, hasMore, nextCursor };
     const counted = rowsOf(await ratingBase(db, command, scope, query).count('total').end());
-    return {
-      rows: page.map((row, index) => ({ ...row, rank: index + 1 })),
-      total: num(counted.length ? counted[0].total : 0),
-      hasMore,
-      nextCursor,
-    };
+    return { rows, total: num(counted.length ? counted[0].total : 0), hasMore, nextCursor };
   }
   // 仅游标翻页（无关键词）时只需 2 路条件聚合：首条之前人数 + 总数，页内名次依次递增。
   if (!query.keyword && cursor) {
@@ -643,15 +646,13 @@ async function readPointsPage(db, command, scope, options = {}) {
     const counted = rowsOf(await emptyTotalQuery.count('total').end());
     return { rows: [], total: num(counted.length ? counted[0].total : 0), hasMore: false, nextCursor: '' };
   }
-  // 与等级榜同一取舍：首屏无名次歧义，序号即名次，总数用 count 代替条件聚合。
+  // 与等级榜同一取舍：首屏无名次歧义，序号即名次；没取满时总数即页长，
+  // 只有取满（hasMore）才多跑一趟 count。
   if (!query.keyword && !cursor) {
+    const rows = page.map((row, index) => ({ ...row, rank: index + 1 }));
+    if (!hasMore) return { rows, total: page.length, hasMore, nextCursor };
     const counted = rowsOf(await pointsBase(db, command, scope, query, materialized).count('total').end());
-    return {
-      rows: page.map((row, index) => ({ ...row, rank: index + 1 })),
-      total: num(counted.length ? counted[0].total : 0),
-      hasMore,
-      nextCursor,
-    };
+    return { rows, total: num(counted.length ? counted[0].total : 0), hasMore, nextCursor };
   }
   if (!query.keyword && cursor) {
     const $ = command.aggregate;

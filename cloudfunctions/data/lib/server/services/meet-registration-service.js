@@ -211,6 +211,12 @@ async function touchCollegeScope(tx, { schoolId, meetId, collegeId, now }) {
 /** 声明和兼项计数的所有增减都随 entriesRevision 提交，先读版本，再批读事实。 */
 async function registrationSnapshot(ctx, event, userIds) {
   const scoped = ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId });
+  // 【为什么这里要点读一次，而不是复用 ctx.meet】（2026-12-13 复核）
+  // 这份快照的用途是「事务外读到的 entriesRevision」，事务内要拿它判有没有人
+  // 在窗口里改过报名。ctx.meet 是**请求开头**读的那一份：只要同一个 ctx 服务
+  // 了不止一次写（并发用例 g3 就用一个 ctx 连做 20 次报名），它就会比实际旧，
+  // 事务内比对恒定失配，用户拿到的是「报名或意向已变化，请刷新后重试」这种
+  // 假冲突。这一读买的就是「快照时刻 = 本次调用时刻」，不能省。
   const meet = await ctx.repo.sportsMeets.getById(ctx.meetId);
   const personal = countsTowardPersonalQuota(event.entryForm);
   const cancelled = personal ? (meet?.cancelledPersonalEvents || []) : [];

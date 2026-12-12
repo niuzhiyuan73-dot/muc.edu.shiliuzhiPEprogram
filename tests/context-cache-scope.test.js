@@ -90,16 +90,24 @@ test('成员审批这类身份写：必须全清（撤权要立刻生效）', as
   assert.deepEqual(calls.scope, []);
 });
 
-test('删组/赛程调度与运动会补报/开赛均会失效对应范围缓存；事务内 buildMeetContext 不读缓存', async () => {
+test('删组/赛程调度不写身份文档：不清任何上下文；运动会补报/开赛失效本届缓存；事务内 buildMeetContext 不读缓存', async () => {
   const { buildMeetContext } = require('../cloudfunctions/data/lib/server/services/meet-context.js');
-  const calls = { scope: [], meet: [] };
+  const calls = { all: 0, scope: [], meet: [] };
+  const origAll = contextCache.invalidateAll;
   const origScope = contextCache.invalidateScope;
   const origMeet = contextCache.invalidateMeet;
+  contextCache.invalidateAll = () => { calls.all += 1; };
   contextCache.invalidateScope = (s, a) => { calls.scope.push([s, a]); };
   contextCache.invalidateMeet = (s, m) => { calls.meet.push([s, m]); };
   try {
+    // 这三个动作只写组与赛程，缓存里的 6 份身份文档一份都不变：
+    // 清缓存不会让任何人看到新数据，只会让同协会并发用户各自重付 5~6 次 getById。
     await send('deleteAssociationGroup', {});
     await send('updateTeamMatchSchedule', {});
+    await send('updateTeamRoundSchedule', {});
+    assert.deepEqual(calls.scope, [], '删组与赛程调度不改变任何身份缓存，不该清范围缓存');
+    assert.equal(calls.all, 0, '更不该清全场');
+
     await handleSchoolRequest(
       { protocolVersion: 2, schoolId: 'muc', meetId: 'm1', action: 'openMeetLateWindow', payload: {} },
       { repo: repo(), openId: 'mock_openid_muc_admin', now: NOW },
@@ -109,10 +117,10 @@ test('删组/赛程调度与运动会补报/开赛均会失效对应范围缓存
       { repo: repo(), openId: 'mock_openid_muc_admin', now: NOW },
     );
   } finally {
+    contextCache.invalidateAll = origAll;
     contextCache.invalidateScope = origScope;
     contextCache.invalidateMeet = origMeet;
   }
-  assert.deepEqual(calls.scope, [['muc', 'pkb'], ['muc', 'pkb']]);
   assert.deepEqual(calls.meet, [['muc', 'm1'], ['muc', 'm1']]);
 
   contextCache.__setTtlForTest(5000);

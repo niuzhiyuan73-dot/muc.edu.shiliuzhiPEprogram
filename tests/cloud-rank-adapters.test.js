@@ -4,7 +4,7 @@
  * 这些适配器只在云端执行，内存仓储测试覆盖不到；这里用严格校验算子签名、
  * 拒绝裸 MongoDB `$` 操作符的假聚合器钉住最容易在真云静默出错的事：
  *   1. 聚合 sort 只能下推 1/-1（云开发不接受 'asc'/'desc'）；
- *   2. 首屏无名次歧义时不再跑条件聚合，总数用 count；
+ *   2. 首屏无名次歧义时不再跑条件聚合；没取满时总数即页长、不再 count，取满才 count；
  *   3. 获奖人数只统计正式发布快照（published 且 official !== false），且显式带 limit(1000)；
  *   4. `strLenCP`/`toLower`/`size` 等单目算子绝不能错传数组；
  *   5. 全阶段禁止裸 `$gt`/`$or`/`$expr`/`$sum` 等原生 MongoDB 操作符键混入 SDK 管道。
@@ -130,22 +130,30 @@ function recordingDb() {
   return { calls, command, db: { command, collection: () => ({ aggregate: () => makeChain() }) } };
 }
 
-test('等级榜首屏：sort 只下推 1/-1，非空页用 count 算总数且不再跑条件聚合', async () => {
+test('等级榜首屏：sort 只下推 1/-1；未取满时总数即页长，取满才多跑一趟 count，且不跑条件聚合', async () => {
   const row = { userId: 'u1', elo: 1800, wins: 2, losses: 1, sortLast: '2026-01-01T00:00:00.000Z' };
-  const { db, calls } = queuedDb([[row], [{ total: 1 }]]);
-  const result = await readRatingPage(db, strictCommand(), scope, { pool: 'singles', limit: 20 });
+  const short = queuedDb([[row]]);
+  const result = await readRatingPage(short.db, strictCommand(), scope, { pool: 'singles', limit: 20 });
 
-  const sortCall = calls.find(call => call[0] === 'sort');
+  const sortCall = short.calls.find(call => call[0] === 'sort');
   assert.ok(sortCall, '必须下推排序');
   assert.deepEqual(sortCall[1], { sortElo: -1, sortWinRate: -1, sortWins: -1, sortLast: 1, userId: 1 });
   for (const direction of Object.values(sortCall[1])) {
     assert.ok(direction === 1 || direction === -1, `排序方向必须是 1/-1，实际 ${direction}`);
   }
-  assert.ok(!calls.some(call => call[0] === 'group'), '首屏名次即页内序号，不应再跑条件聚合');
-  assert.ok(calls.some(call => call[0] === 'count'), '首屏总数用 count');
-  assertNoRawMongoOperators(calls);
+  assert.ok(!short.calls.some(call => call[0] === 'group'), '首屏名次即页内序号，不应再跑条件聚合');
+  assert.ok(!short.calls.some(call => call[0] === 'count'), '没取满时这一页就是全部命中行，不必再 count');
+  assertNoRawMongoOperators(short.calls);
   assert.equal(result.total, 1);
   assert.equal(result.rows[0].rank, 1);
+  assert.equal(result.hasMore, false);
+
+  // 取满一页（多取的那条存在）时页长已不等于总数，必须仍然 count。
+  const full = queuedDb([[row, { ...row, userId: 'u2' }], [{ total: 9 }]]);
+  const paged = await readRatingPage(full.db, strictCommand(), scope, { pool: 'singles', limit: 1 });
+  assert.ok(full.calls.some(call => call[0] === 'count'), '取满时总数仍需 count');
+  assert.equal(paged.total, 9);
+  assert.equal(paged.hasMore, true);
 });
 
 test('等级榜关键词搜索：关键词下推 _.expr，非空页保留原名次计数（无裸 $ 操作符）', async () => {
@@ -449,32 +457,33 @@ test('运动会参赛与获奖聚合排除 null 与空学院编号', async () =>
   assertNoRawMongoOperators(awardee.calls);
 });
 
-test('个人名次：分母取全池，统计管道不把 onlyUserId 带进 total', async () => {
+test('个人名次：分母取全池，名次与总数由同一趟聚合给出（不再分两趟 count）', async () => {
   const row = { userId: 'u1', elo: 1800, wins: 2, losses: 1, sortLast: '2026-01-01T00:00:00.000Z' };
-  // 三条管道：取本人一行、before 的 keyset count、total 的 count。
-  const { db, calls } = queuedDb([[row], [{ total: 7 }], [{ total: 60 }]]);
+  // 两条管道：取本人一行，然后一趟 $group 同时给出 before 与 total。
+  const { db, calls } = queuedDb([[row], [{ total: 60, before: 7 }]]);
   const result = await readRatingByUser(db, strictCommand(), scope, { pool: 'singles', userId: 'u1' });
 
   assert.equal(result.rank, 8);
   assert.equal(result.total, 60, 'total 必须是全池，而不是只有本人');
-  assert.ok(calls.some(call => call[0] === 'count'), 'before 与 total 应走数据库 count 阶段');
-  assert.ok(!calls.some(call => call[0] === 'group'), '不再用全池 $group 逐条累加');
+  const groupCall = calls.find(call => call[0] === 'group');
+  assert.ok(groupCall, '名次与总数合并成一趟聚合');
+  assert.deepEqual(Object.keys(groupCall[1]).sort(), ['_id', 'before', 'total']);
+  assert.ok(!calls.some(call => call[0] === 'count'), '不再额外跑 count 管道');
   const userLookups = calls.map((call, index) => [call, index])
     .filter(([call]) => call[0] === 'lookup' && call[1] && call[1].from === 'users');
-  assert.equal(userLookups.length, 3, '取本人一行 + before count + total count 各一条管道');
-  const keysetBeforeMatch = calls[userLookups[1][1] - 1];
-  assert.equal(keysetBeforeMatch[0], 'match');
-  assert.equal(keysetBeforeMatch[1] && keysetBeforeMatch[1].cmd, 'or', 'before 的 keyset 条件应前置在 users lookup 之前');
-  assert.equal('userId' in keysetBeforeMatch[1], false, '统计管道的基础 match 不得再带 userId');
+  assert.equal(userLookups.length, 2, '取本人一行 + 一趟统计管道');
+  const statsPreLookup = calls[userLookups[1][1] - 1];
+  assert.equal(statsPreLookup[0], 'match');
+  assert.equal(statsPreLookup[1] && statsPreLookup[1].userId, undefined, '统计管道的基础 match 不得再带 userId');
   assertNoRawMongoOperators(calls);
 
-  const skipTotalDb = queuedDb([[row], [{ total: 4 }]]);
+  const skipTotalDb = queuedDb([[row], [{ total: 4, before: 4 }]]);
   const skipped = await readRatingByUser(skipTotalDb.db, strictCommand(), scope,
     { pool: 'singles', userId: 'u1', skipTotal: true });
   assert.equal(skipped.rank, 5);
   assert.equal(skipped.total, 0);
   const skipLookups = skipTotalDb.calls.filter(call => call[0] === 'lookup' && call[1] && call[1].from === 'users');
-  assert.equal(skipLookups.length, 2, 'skipTotal=true 时应跳过全池 count 管道');
+  assert.equal(skipLookups.length, 2, 'skipTotal=true 仍是一趟统计管道，只是不返回 total');
 });
 
 test('等级榜游标翻页前置下推：keysetAfter 落在 $lookup 之前', async () => {

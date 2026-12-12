@@ -200,6 +200,8 @@ function queryPlan(source, auth, query = {}) {
     'hubMeet.name', 'hubMeet.location', 'hubPublication.official', 'hubPublication.roundLabel', 'hubPublication.schoolName', 'hubEntry.reason', 'hubEntry.eventId'];
   const projectSpec = Object.fromEntries(fields.map(field => [field, 1]));
   // 先裁剪字段再排序去重，避免把大嵌套文档（roster/published 等）拖进 $group 内存缓冲区。
+  // 两段 sort 各有职责：前一段保证 $first 取到该 __hubId 的最新一行，后一段恢复
+  // group 之后的输出顺序——都不是冗余。
   stages.push(
     ['project', projectSpec],
     ['sort', { __hubTime: direction, __hubId: direction, _id: 1 }],
@@ -208,6 +210,10 @@ function queryPlan(source, auth, query = {}) {
   );
   const limit = Number.isInteger(query.limit) ? Math.max(1, Math.min(query.limit, PAGE_MAX)) : 20;
   stages.push(['sort', { __hubTime: direction, __hubId: direction }], ['limit', limit + 1]);
+  // 末尾这次 project 在 replaceRoot 之后确实没有新字段可裁，但它是
+  // 「字段投影在数据库执行」这条契约的锚点（tests/personal-sports.test.js:287
+  // 断言末段必须是 project 且不含 roster/published），一次 $project 的代价远小于
+  // 改契约的风险，保留。
   stages.push(['project', projectSpec]);
   return { source, section, key, stages, limit, subject };
 }

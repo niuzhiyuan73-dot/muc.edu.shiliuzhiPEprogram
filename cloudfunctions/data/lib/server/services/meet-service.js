@@ -749,15 +749,16 @@ async function configureMeetEvent(payload = {}, ctx) {
     // 项目数按「事件条数」累加：同一项目组别重复配置是覆盖，不重复计数；
     // 软删除后复配要补回一项，否则 eventCount 会永久少一。
     const count = Number(meet.eventCount || 0) + (existing && !resurrect ? 0 : 1);
-    const cancelledNow = Array.isArray(meet.cancelledPersonalEvents) ? meet.cancelledPersonalEvents : [];
-    // 复活项目时清掉取消标记，否则报名侧会一直按「该项目曾取消」抵扣个人名额。
-    const uncancelled = resurrect && cancelledNow.includes(key)
-      ? cancelledNow.filter(item => item !== key) : null;
+    // 【这里没有「清取消标记」的代码，是刻意的】取消标记只在运动会非草稿时写
+    // （cancelMeetEvent 的 trackCancelled 条件），而本函数只允许草稿态进入
+    // （见上方 status !== DRAFT 的拒绝），草稿也不会退回草稿。所以走到这里
+    // cancelledPersonalEvents 必然是空数组，原来的「复活时过滤掉本项」是死分支。
+    // 触发条件：将来若新增「撤回发布 / 退回草稿」，必须在这里补回清理，
+    // 否则报名侧会一直按「该项目曾取消」抵扣个人名额。
     await tx.sportsMeets.set(fresh.meetId, {
       ...meet, eventCount: count, updatedAt: now, version: (meet.version || 1) + 1,
       // 新增/改性项目组别会改变赛程需求，递增届次赛程版本
       scheduleRevision: scheduleRevisionOf(meet) + 1,
-      ...(uncancelled ? { cancelledPersonalEvents: uncancelled } : {}),
     });
     // 摘要必须带上主键：调用方（页面「继续配置」回填、演示种子）都靠它指回
     // 这条项目组别。doc 是本地对象、没有 _id，直接喂给 eventSummary 会得到

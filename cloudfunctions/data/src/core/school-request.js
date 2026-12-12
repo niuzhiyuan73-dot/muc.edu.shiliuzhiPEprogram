@@ -54,11 +54,17 @@ const ANON_ACTIONS = new Set(['getSchoolDirectory', 'getSchoolIdentitySession'])
  * 不改学校/协会状态。撤权、审批、任免、变更学籍一律进
  * `IDENTITY_INVALIDATION_ACTIONS`（全清）；两边都不命中的纯业务写不失效上下文。
  * 拿不准就别加——多清一次只多付几次读，漏清是一段撤权不生效的窗口。
+ *
+ * 【判据要按「缓存里到底存了什么」核，不是按「写没写库」】（2026-12-13 复核）
+ * 上下文缓存只有 6 份文档：学校 / 协会配置 / 账号 / 学籍 / 校级角色 / 协会身份
+ * （见 school-context.js）。组、赛程、场次不在这 6 份里，改它们不会让任何一份
+ * 缓存变旧，因此 `deleteAssociationGroup` / `updateTeamMatchSchedule` /
+ * `updateTeamRoundSchedule` 不进本表——它们原本就属于「两边都不命中，不失效」。
+ * 反向也要守：写这 6 份文档之一的动作必须进 `IDENTITY_INVALIDATION_ACTIONS`。
  */
 const SCOPE_ONLY_INVALIDATION = new Set([
   'startSchoolLiveScore', 'recordSchoolRally', 'undoSchoolRally', 'finishSchoolLiveScore',
   'startTeamLiveScore', 'updateTeamLiveScore',
-  'deleteAssociationGroup', 'updateTeamMatchSchedule', 'updateTeamRoundSchedule',
 ]);
 
 /** 运动会纯录分及会务状态变更动作：失效本届运动会缓存（meet:<schoolId>:<meetId>），不再全容器清空。 */
