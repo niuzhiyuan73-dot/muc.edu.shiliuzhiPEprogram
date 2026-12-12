@@ -7,6 +7,7 @@ const { buildSchoolContext } = require('../src/server/services/school-context');
 const service = require('../cloudfunctions/data/lib/server/services/school-event-service');
 const { schoolMemberKey, schoolEventSignupKey } = require('../src/shared/utils/school');
 const { EVENT_FORMAT, MATCH_TYPE } = require('../src/shared/utils/constants');
+const { VALID_FORMATS } = require('../src/shared/services/event');
 const scope = { schoolId: 'muc', association: 'pkb' };
 const now = new Date('2026-10-28T08:00:00Z');
 
@@ -24,7 +25,7 @@ async function setup(matchType = MATCH_TYPE.SINGLES, count = 88) {
   return { repo, db, ctx, call, matchType };
 }
 
-for (const matchType of [MATCH_TYPE.SINGLES, MATCH_TYPE.DOUBLES]) for (const format of Object.values(EVENT_FORMAT)) {
+for (const matchType of [MATCH_TYPE.SINGLES, MATCH_TYPE.DOUBLES]) for (const format of VALID_FORMATS) {
   test(`抽签容量：${matchType}/${format} 满容量及重抽均不超过 100 次云事务操作`, async () => {
     const count = matchType === MATCH_TYPE.SINGLES ? 88 : 176;
     const f = await setup(matchType, count);

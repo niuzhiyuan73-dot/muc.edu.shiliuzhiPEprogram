@@ -22,7 +22,7 @@
 
 const { loadCollegePlacementView } = require('../services/school-college-view.js');
 const { isMockNow } = require('../../services/runtime-mode.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const schoolSession = require('../../services/school-session.js');
 const associationScope = require('../../services/association-scope.js');
 const space = require('../../services/association-space.js');
@@ -39,6 +39,7 @@ Page({
     error: '',
     /** 当前协会的主题类，挂在页面根节点上 */
     themeClass: '',
+    themeStyle: '',
     /** 视图模型，形状见 services/college-view.js */
     view: {},
     /** 开发期标注模拟数据 */
@@ -108,10 +109,10 @@ Page({
       // 原样透传的（未解码），继续拿路由原值提交名次会被服务端答「学院赛不存在」
       // （见 utils/route-query.js）。解析只做一次，之后读写都用它。
       if (view.eventId) this.eventId = view.eventId;
-      this.setData({ loading: false, error: '', view, errorText: '', themeClass: currentThemeClass() });
+      this.setData({ loading: false, error: '', view, errorText: '', themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     } catch (err) {
       console.error('[college-placement] 名次页加载失败', err);
-      this.setData({ loading: false, error: '名次录入页加载失败，请下拉重试', themeClass: currentThemeClass() });
+      this.setData({ loading: false, error: '名次录入页加载失败，请下拉重试', themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     }
   },
 
@@ -129,8 +130,17 @@ Page({
     this.setData({ view: { ...this.data.view, rows }, errorText: '' });
   },
 
+  onInputScoreText(event) {
+    const index = Number(event.currentTarget.dataset.index);
+    const rows = (this.data.view.rows || []).slice();
+    if (!rows[index]) return;
+
+    rows[index] = { ...rows[index], scoreText: event.detail.value };
+    this.setData({ view: { ...this.data.view, rows }, errorText: '' });
+  },
+
   /**
-   * 把已填的名次收成 [{ college, placement }]。
+   * 把已填的名次收成 [{ college, placement, scoreText? }]。
    * 空着的学院不录入——它可能没到场，不该被硬塞一个名次。
    * @returns {{error:string, results:Array<Object>}}
    */
@@ -147,7 +157,8 @@ Page({
       if (!Number.isInteger(placement) || placement < 1) {
         return { error: '名次必须是不小于 1 的整数', results: [] };
       }
-      results.push({ college: row.college, placement });
+      const scoreText = typeof row.scoreText === 'string' ? row.scoreText.trim() : '';
+      results.push(scoreText ? { college: row.college, placement, scoreText } : { college: row.college, placement });
     }
 
     if (results.length === 0) {

@@ -2,7 +2,7 @@ const space = require('../../services/association-space');
 const { fingerprintOf } = require('../../utils/fingerprint.js');
 const associationScope = require('../../services/association-scope');
 const schoolSession = require('../../services/school-session');
-const { currentThemeClass } = require('../../services/branding');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school');
 const { resolveRouteId } = require('../../utils/route-query');
 const { createReportForm, reportPayload, coverageLabels } = require('../utils/football-report-form.js');
@@ -10,7 +10,7 @@ const { normalizeFootballReport, normalizeSide, scoreText } = require('../../sha
 const { reportDifferences } = require('../../utils/interface-view');
 const requestId = () => `fb_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 Page({
-  data: { loading: true, error: '', notice: '', busy: false, form: null, info: null, themeClass: '',
+  data: { loading: true, error: '', notice: '', busy: false, form: null, info: null, themeClass: '', themeStyle: '',
     kindLabels: ['正常完赛', '弃权判定', '中断待裁定'], coverageLabels,
     subLabels: ['未记录', '部分记录（依据赛后报告）', '完整摘要（依据赛后报告）'],
     sideIndex: 0, side: null, showExtra: false, showShootout: false, goalEditor: null, reportFolds: {}, reportDiff: {},
@@ -19,7 +19,7 @@ Page({
     this.unloaded = false;
     this.scope = { schoolId: schoolSession.getSchoolId() || LEGACY_SCHOOL_ID, association: associationScope.getAssociation() };
     this.matchId = options.matchId || ''; this.lineupOnly = options.lineup === '1';
-    this.setData({ themeClass: currentThemeClass() }); return this.refresh();
+    this.setData({ themeClass: currentThemeClass(), themeStyle: currentThemeStyle() }); return this.refresh();
   },
   async refresh() {
     const version = this.loadVersion = (this.loadVersion || 0) + 1;

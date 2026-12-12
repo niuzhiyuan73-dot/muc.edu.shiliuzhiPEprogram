@@ -18,6 +18,8 @@
  * ============================================================
  */
 
+const { clearDynamicAssociations } = require('../shared/utils/associations.js');
+
 /** 当前浏览的学校 id；空串表示尚未选择，由页面回落到「我的学校」或默认校 */
 let current = '';
 
@@ -38,7 +40,9 @@ function getSchoolId() {
  * @returns {string} 设定后的 id
  */
 function setSchoolId(id) {
-  current = typeof id === 'string' ? id : '';
+  const next = typeof id === 'string' ? id : '';
+  if (next !== current) clearDynamicAssociations();
+  current = next;
   return current;
 }
 
@@ -71,6 +75,7 @@ function isReadOnly() {
 function reset() {
   current = '';
   home = '';
+  clearDynamicAssociations();
 }
 
 module.exports = { getSchoolId, setSchoolId, getHomeSchoolId, setHomeSchoolId, isReadOnly, reset };

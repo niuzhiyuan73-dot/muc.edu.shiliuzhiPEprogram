@@ -1,6 +1,7 @@
 /** 本人赛程、待办与运动护照。只读聚合；客户端不能指定目标用户。 */
-const { allAssociations, getAssociation } = require('../../shared/utils/associations');
-const { schoolAssociationKey, schoolMembershipKey } = require('../../shared/utils/school');
+const { isValidAssociationId } = require('../../shared/associations/registry');
+const { loadSchoolAssociations } = require('./school-association-service');
+const { schoolMembershipKey } = require('../../shared/utils/school');
 const { isLocalActiveMember } = require('./school-permission');
 const { PLATFORM_STATUS } = require('../../shared/utils/school');
 const { canManageAssociationSpace } = require('./association-space-permission');
@@ -9,7 +10,11 @@ const { legacyRoleOf } = require('./school-actor');
 const { canConfirm, needsScore } = require('../../shared/services/match-record');
 const { formatDateTime } = require('../../shared/utils/format');
 const { maskPublicNickName } = require('../../shared/utils/privacy-mask');
-const { meetPublicationKey, meetResultRowKey, meetCollegeKey } = require('../../shared/utils/meet-scope');
+const { ASSOCIATION_KIND } = require('../../shared/associations/custom');
+const {
+  meetPublicationKey, meetResultRowKey, meetCollegeKey, meetCollegeLeadKey,
+  COLLEGE_LEAD_SCOPE, hasCollegeLeadScope,
+} = require('../../shared/utils/meet-scope');
 const { SOURCES, DIRECTIONS, PAGE_MAX } = require('./personal-sports-query');
 const ok = data => ({ ok: true, data });
 const refuse = message => ok({ ok: false, message, resetRequired: true });
@@ -17,24 +22,40 @@ const position = row => ({ time: String(row.__hubTime || ''), id: String(row.__h
 const comparePosition = (a, b) => a.time === b.time ? a.id === b.id ? 0 : a.id < b.id ? -1 : 1 : a.time < b.time ? -1 : 1;
 
 async function authority(ctx) {
-  const scopes = await Promise.all(allAssociations().map(async assoc => {
+  const { docsById, configs } = await loadSchoolAssociations(ctx.repo, ctx.schoolId);
+  const activeConfigs = configs.filter(cfg => cfg.status === 'active');
+  const leadCollegeId = (ctx.schoolMember && ctx.schoolMember.status === 'active'
+    && ctx.schoolMember.schoolId === ctx.schoolId && ctx.schoolMember.collegeId)
+    ? ctx.schoolMember.collegeId
+    : '';
+  const leadDoc = leadCollegeId && ctx.repo && ctx.repo.sportsMeetCollegeLeads
+    ? await ctx.repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(ctx.schoolId, leadCollegeId))
+    : null;
+  const activeCupLead = Boolean(
+    leadDoc && leadDoc.schoolId === ctx.schoolId && leadDoc.collegeId === leadCollegeId
+    && leadDoc.status === 'active' && leadDoc.userId === ctx.actorId
+    && hasCollegeLeadScope(leadDoc, COLLEGE_LEAD_SCOPE.CUP),
+  );
+  const scopes = await mapWithConcurrency(activeConfigs, 6, async assoc => {
     const target = { schoolId: ctx.schoolId, association: assoc.id };
-    const [schoolAssociation, membership] = await Promise.all([
-      ctx.repo.schoolAssociations.getById(schoolAssociationKey(target)),
-      ctx.repo.memberships.get(schoolMembershipKey(ctx.actorId, target)),
-    ]);
-    if (!schoolAssociation || schoolAssociation.schoolId !== ctx.schoolId || schoolAssociation.association !== assoc.id || schoolAssociation.status !== 'active') return null;
+    const schoolAssociation = docsById.get(assoc.id) || {
+      schoolId: ctx.schoolId, association: assoc.id, status: 'active',
+    };
+    const membership = await ctx.repo.memberships.get(schoolMembershipKey(ctx.actorId, target));
     const owned = membership && membership.schoolId === ctx.schoolId && membership.association === assoc.id && membership.userId === ctx.actorId ? membership : null;
-    const scoped = { ...ctx, ...target, schoolAssociation, membership: owned };
-    return { association: assoc.id, managed: canManageAssociationSpace(scoped), role: legacyRoleOf(scoped),
-      collegeId: owned && owned.status === 'active' && owned.role === 'staff' ? owned.collegeId || '' : '' };
-  }));
-  const enabled = scopes.filter(Boolean);
+    const cupCollegeLead = assoc.kind === ASSOCIATION_KIND.CUP_ONLY && activeCupLead ? leadDoc : null;
+    const scoped = { ...ctx, ...target, schoolAssociation, associationConfig: assoc, membership: owned, cupCollegeLead };
+    const collegeId = (owned && owned.status === 'active' && owned.role === 'staff' ? owned.collegeId || '' : '')
+      || (cupCollegeLead ? leadCollegeId : '');
+    return { association: assoc.id, sportName: assoc.sportName, managed: canManageAssociationSpace(scoped), role: legacyRoleOf(scoped),
+      collegeId };
+  });
   return { schoolId: ctx.schoolId, userId: ctx.actorId, schoolIdentityVersion: Number(ctx.actor.schoolIdentityVersion || 0),
-    associations: enabled.map(row => row.association),
-    managedAssociations: enabled.filter(row => row.managed).map(row => row.association),
-    collegeScopes: enabled.filter(row => row.collegeId).map(row => ({ association: row.association, collegeId: row.collegeId })),
-    roles: Object.fromEntries(enabled.map(row => [row.association, row.role])), canReviewMembers: canManageMeet(ctx) };
+    associations: scopes.map(row => row.association),
+    associationNames: Object.fromEntries(scopes.map(row => [row.association, row.sportName])),
+    managedAssociations: scopes.filter(row => row.managed).map(row => row.association),
+    collegeScopes: scopes.filter(row => row.collegeId).map(row => ({ association: row.association, collegeId: row.collegeId })),
+    roles: Object.fromEntries(scopes.map(row => [row.association, row.role])), canReviewMembers: canManageMeet(ctx) };
 }
 function sourcesFor(section, auth, project) {
   return SOURCES[section].filter(source => {
@@ -186,7 +207,11 @@ async function hydrate(items, ctx, auth) {
       result.opponents = `${item.playersA.map(nameOf).join(' / ')} 对 ${item.playersB.map(nameOf).join(' / ')}`;
     }
     if (item.teamA) result.opponents = [item.teamA, item.teamB].map(id => teamNames.get(id)?.association === item.association ? teamNames.get(id).name : '球队').join(' 对 ');
-    result.projectName = item.association === 'meet' ? '运动会' : item.association ? getAssociation(item.association).sportName : '学校事务';
+    result.projectName = item.association === 'meet'
+      ? '运动会'
+      : item.association
+        ? ((auth.associationNames && auth.associationNames[item.association]) || item.association)
+        : '学校事务';
     result.waiting = item.time === '9999-12-31T23:59:59.999Z';
     result.timeText = result.waiting ? '时间待定' : !item.time && item.state === '进行中' ? '正在进行' : item.time && Number.isFinite(Date.parse(item.time)) ? formatDateTime(item.time) : '时间未记录';
     result.rolesText = item.roles.join(' · ');
@@ -215,7 +240,7 @@ async function mapWithConcurrency(items, concurrency, fn) {
 
 async function pageFor(section, payload, auth, ctx, concurrency = SOURCE_CONCURRENCY) {
   const project = typeof payload.project === 'string' ? payload.project : '';
-  if (project && project !== 'meet' && !allAssociations().some(row => row.id === project)) throw new Error('项目筛选无效');
+  if (project && project !== 'meet' && !isValidAssociationId(project)) throw new Error('项目筛选无效');
   const scoped = project && project !== 'meet' ? { ...auth, associations: auth.associations.filter(id => id === project),
     managedAssociations: auth.managedAssociations.filter(id => id === project), collegeScopes: auth.collegeScopes.filter(row => row.association === project) } : auth;
   const sources = sourcesFor(section, scoped, project);

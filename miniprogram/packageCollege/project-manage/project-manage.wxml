@@ -1,0 +1,163 @@
+<view class="page-container {{themeClass}}" style="{{themeStyle}}">
+  <view wx:if="{{notice}}" class="pm-notice">{{notice}}</view>
+  <view wx:if="{{error}}" class="pm-error">{{error}}</view>
+
+  <view wx:if="{{canManage}}" class="pm-tabs">
+    <view class="pm-tab {{activeTab === 'projects' ? 'is-active' : ''}}" data-tab="projects" bindtap="onSwitchTab">协会与杯赛项目</view>
+    <view class="pm-tab {{activeTab === 'leads' ? 'is-active' : ''}}" data-tab="leads" bindtap="onSwitchTab">学院总领队</view>
+  </view>
+
+  <view wx:if="{{loading}}" class="loading">正在加载…</view>
+
+  <block wx:elif="{{canManage && activeTab === 'projects'}}">
+    <view class="pm-actions-bar">
+      <button class="btn btn-primary" disabled="{{busy}}" bindtap="onOpenCreate">新建自定义项目</button>
+    </view>
+
+    <view wx:if="{{formOpen}}" class="card pm-form">
+      <view class="pm-form-title">{{form.editingId ? '编辑项目配置' : '新建自定义项目'}}</view>
+      <view wx:if="{{!form.editingId}}" class="pm-field">
+        <text class="pm-label">项目标识（可选英文，如 volleyball）</text>
+        <input class="pm-input" value="{{form.slug}}" data-field="slug" bindinput="onInputField" placeholder="留空则自动生成" />
+      </view>
+      <view wx:if="{{!form.editingBuiltin}}" class="pm-field">
+        <text class="pm-label">项目全称（如 排球石榴籽杯）</text>
+        <input class="pm-input" value="{{form.name}}" data-field="name" bindinput="onInputField" placeholder="2-30 字" />
+      </view>
+      <view wx:if="{{!form.editingBuiltin}}" class="pm-field">
+        <text class="pm-label">简称（如 排球）</text>
+        <input class="pm-input" value="{{form.shortName}}" data-field="shortName" bindinput="onInputField" placeholder="2-12 字" />
+      </view>
+      <view wx:if="{{!form.editingBuiltin}}" class="pm-field">
+        <text class="pm-label">运动名称（如 排球）</text>
+        <input class="pm-input" value="{{form.sportName}}" data-field="sportName" bindinput="onInputField" placeholder="1-12 字" />
+      </view>
+      <view wx:if="{{!form.editingBuiltin}}" class="pm-field">
+        <text class="pm-label">徽标单字</text>
+        <input class="pm-input" value="{{form.logoGlyph}}" data-field="logoGlyph" bindinput="onInputField" placeholder="1-2 字" />
+      </view>
+      <view class="pm-field">
+        <text class="pm-label">项目形态</text>
+        <picker mode="selector" range="{{kindOptions}}" range-key="label" value="{{form.kindIndex}}" bindchange="onPickKind">
+          <view class="pm-picker">{{kindOptions[form.kindIndex].label}}</view>
+        </picker>
+      </view>
+      <view wx:if="{{!form.editingId}}" class="pm-field">
+        <text class="pm-label">赛制引擎</text>
+        <picker mode="selector" range="{{engineOptions}}" range-key="label" value="{{form.engineIndex}}" bindchange="onPickEngine">
+          <view class="pm-picker">{{engineOptions[form.engineIndex].label}}</view>
+        </picker>
+      </view>
+      <view wx:if="{{!form.editingBuiltin}}" class="pm-field">
+        <text class="pm-label">主题色板</text>
+        <view class="pm-themes">
+          <view
+            wx:for="{{themePresets}}"
+            wx:key="key"
+            class="pm-theme-chip {{index === form.themeIndex ? 'is-active' : ''}}"
+            data-index="{{index}}"
+            bindtap="onPickTheme"
+          >{{item.label}}</view>
+        </view>
+      </view>
+      <view wx:if="{{kindOptions[form.kindIndex].value !== 'cup_only'}}" class="pm-field pm-switch-row">
+        <text class="pm-label">参与石榴籽杯</text>
+        <switch checked="{{form.enableCup}}" bindchange="onToggleEnableCup" />
+      </view>
+
+      <block wx:if="{{form.isGenericTeam && !form.editingBuiltin}}">
+        <view class="pm-field">
+          <text class="pm-label">默认计分模式</text>
+          <picker mode="selector" range="{{scoringOptions}}" range-key="label" value="{{form.scoringIndex}}" bindchange="onPickScoringMode">
+            <view class="pm-picker">{{scoringOptions[form.scoringIndex].label}}</view>
+          </picker>
+        </view>
+        <view wx:if="{{scoringOptions[form.scoringIndex].value === 'sets'}}" class="pm-field">
+          <text class="pm-label">默认局制</text>
+          <picker mode="selector" range="{{bestOfOptions}}" range-key="label" value="{{form.bestOfIndex}}" bindchange="onPickBestOf">
+            <view class="pm-picker">{{bestOfOptions[form.bestOfIndex].label}}</view>
+          </picker>
+        </view>
+        <view wx:if="{{scoringOptions[form.scoringIndex].value === 'score'}}" class="pm-field pm-switch-row">
+          <text class="pm-label">循环赛允许平局</text>
+          <switch checked="{{form.allowDraw}}" bindchange="onToggleAllowDraw" />
+        </view>
+        <view class="pm-row-inline">
+          <input class="pm-input" type="number" value="{{form.entryMin}}" data-field="entryMin" bindinput="onInputField" placeholder="最小人数" />
+          <text class="pm-sep">-</text>
+          <input class="pm-input" type="number" value="{{form.entryMax}}" data-field="entryMax" bindinput="onInputField" placeholder="最大人数" />
+        </view>
+      </block>
+
+      <view class="pm-form-actions">
+        <button class="btn btn-outline" disabled="{{busy}}" bindtap="onCloseForm">取消</button>
+        <button class="btn btn-primary" disabled="{{busy}}" bindtap="onSubmitProject">保存</button>
+      </view>
+    </view>
+
+    <view wx:for="{{projects}}" wx:key="id" class="card pm-item">
+      <view class="pm-item-head">
+        <view class="pm-item-main">
+          <view class="pm-item-title">{{item.name}}（{{item.sportName}}）</view>
+          <view class="pm-item-meta">{{item.kindLabel}} · {{item.statusLabel}} · {{item.enableCup ? '已开启石榴籽杯' : '未开启杯赛'}}</view>
+        </view>
+      </view>
+      <view class="pm-item-actions">
+        <view class="pm-btn" data-id="{{item.id}}" bindtap="onEditProject">编辑</view>
+        <view class="pm-btn" data-id="{{item.id}}" bindtap="onToggleStatus">{{item.status === 'active' ? '停用' : '启用'}}</view>
+        <view wx:if="{{item.origin === 'custom'}}" class="pm-btn" data-id="{{item.id}}" bindtap="onToggleArchived">{{item.archived ? '恢复' : '归档'}}</view>
+      </view>
+    </view>
+  </block>
+
+  <block wx:elif="{{canManage}}">
+    <view wx:if="{{leadsError}}" class="card pm-form">
+      <view class="pm-error">{{leadsError}}</view>
+      <button class="btn btn-outline" disabled="{{leadsLoading}}" bindtap="onRetryLeads">重新加载</button>
+    </view>
+
+    <view wx:if="{{!leadsError}}" class="card pm-form">
+      <view class="pm-form-title">选择学院</view>
+      <view class="pm-college-list">
+        <view
+          wx:for="{{colleges}}"
+          wx:key="collegeId"
+          class="pm-college-item {{item.collegeId === selectedCollegeId ? 'is-active' : ''}}"
+          data-college-id="{{item.collegeId}}"
+          bindtap="onPickLeadCollege"
+        >
+          <view class="pm-college-name">{{item.name}}</view>
+          <view class="pm-college-meta">{{item.leadSummary}}</view>
+        </view>
+      </view>
+    </view>
+
+    <view wx:if="{{selectedCollegeId}}" class="card pm-form">
+      <view class="pm-form-title">{{selectedCollegeName || selectedCollegeId}} · 授权范围与人选</view>
+      <view class="pm-item-meta">当前任命：{{currentLead ? (currentLead.name + '（' + currentLead.scopesText + '）') : '暂未任命'}}</view>
+      <view class="pm-themes">
+        <view class="pm-theme-chip {{leadScopeMeet ? 'is-active' : ''}}" data-scope="meet" bindtap="onToggleLeadScope">{{leadScopeMeet ? '✓ ' : ''}}运动会</view>
+        <view class="pm-theme-chip {{leadScopeCup ? 'is-active' : ''}}" data-scope="cup" bindtap="onToggleLeadScope">{{leadScopeCup ? '✓ ' : ''}}石榴籽杯</view>
+      </view>
+      <view wx:if="{{currentLead}}" class="pm-form-actions">
+        <button class="btn btn-outline" disabled="{{busy}}" bindtap="onSaveLeadScopes">更新授权范围</button>
+        <button class="btn btn-outline" disabled="{{busy}}" bindtap="onRevokeLead">撤销授权</button>
+      </view>
+      <input class="pm-input" value="{{leadKeyword}}" bindinput="onLeadKeyword" placeholder="搜索本院成员姓名或学号" />
+      <view
+        wx:for="{{memberCandidates}}"
+        wx:key="userId"
+        class="pm-candidate"
+        data-user-id="{{item.userId}}"
+        bindtap="onPickLeadCandidate"
+      >
+        <text>{{item.name}}</text>
+        <text class="pm-candidate-act">设为总领队</text>
+      </view>
+      <view wx:if="{{candidateError}}" class="pm-error">{{candidateError}}</view>
+      <view wx:elif="{{candidatesLoading}}" class="pm-item-meta">正在查找成员…</view>
+      <view wx:elif="{{!memberCandidates.length && !memberHasMore}}" class="pm-item-meta">本学院没有匹配的成员</view>
+      <button wx:if="{{memberHasMore}}" disabled="{{candidatesLoading}}" class="btn btn-outline" bindtap="onMoreLeadCandidates">加载更多成员</button>
+    </view>
+  </block>
+</view>

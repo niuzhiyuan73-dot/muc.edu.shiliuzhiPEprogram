@@ -76,9 +76,18 @@ const IDENTITY_INVALIDATION_ACTIONS = new Set([
   'registerSchoolAccount', 'applySchoolMembership', 'reviewSchoolMembership',
   'grantSchoolPermission', 'updateSchoolProfile', 'deactivateMySchoolAccount',
   'applySchoolTransfer', 'reviewSchoolTransfer', 'cancelSchoolTransfer',
+  'createSchoolAssociation', 'updateSchoolAssociation', 'setSchoolAssociationStatus',
   'createSportsMeet', 'updateMeetDraft', 'publishMeetRegistration',
   'deleteSportsMeet', 'finishSportsMeet', 'appointMeetChiefJudge',
   'revokeMeetChiefJudge', 'grantMeetCollegeLead', 'revokeMeetCollegeLead',
+]);
+
+const SCHOOL_LEVEL_IDENTITY_ACTIONS = new Set([
+  'getSchoolHomeSummary',
+  'listSchoolAssociations',
+  'createSchoolAssociation',
+  'updateSchoolAssociation',
+  'setSchoolAssociationStatus',
 ]);
 
 /**
@@ -154,8 +163,8 @@ async function handleSchoolRequest(event, { repo, openId, clientIp = '', now = n
       const personalCtx = await buildMeetContext({ repo, openId, now, scope: { schoolId: event.schoolId } });
       return acceptResult(await handlers[event.action](event.payload || {}, personalCtx));
     }
-    if (event.action === 'getSchoolHomeSummary') {
-      if (!event.schoolId) return fail('首页接口必须指定学校');
+    if (SCHOOL_LEVEL_IDENTITY_ACTIONS.has(event.action)) {
+      if (!event.schoolId) return fail(event.action === 'getSchoolHomeSummary' ? '首页接口必须指定学校' : '学校接口必须指定学校');
       const homeCtx = await buildMeetContext({
         repo, openId, now, action: event.action, scope: { schoolId: event.schoolId },
       });

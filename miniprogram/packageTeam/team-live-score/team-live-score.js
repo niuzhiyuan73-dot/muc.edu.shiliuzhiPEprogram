@@ -4,7 +4,7 @@ const scopeService = require('../../services/association-scope.js');
 const schoolSession = require('../../services/school-session.js');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 const { resolveRouteId } = require('../../utils/route-query.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const { getDataSource } = require('../../services/runtime-mode.js');
 const { applyBasketballOperation } = require('../../shared/utils/basketball-live.js');
 const STAT_FIELDS = [
@@ -25,7 +25,7 @@ const isRecording = operation => ['score', 'stat'].includes(operation.type);
 const PENDING_MAX = 200;
 
 Page({
-  data: { loading: true, error: '', notice: '', themeClass: '', teamAName: 'A 队', teamBName: 'B 队',
+  data: { loading: true, error: '', notice: '', themeClass: '', themeStyle: '', teamAName: 'A 队', teamBName: 'B 队',
     live: null, pendingCount: 0, controlsPending: false, saving: false, failed: false, submitted: false, storageError: false, allowDraw: false,
     activeSide: 'A', playerChoices: [], selectedUserId: '', selectedPlayerName: '', onlyPlayerPoints: false,
     view: 'main', totalsKind: 'players', totalsPage: 0, totalsPages: 1, periodPage: 0, periodPages: 1, shownPeriods: [],
@@ -39,7 +39,7 @@ Page({
     this.pending = [];
     this.sequence = 0;
     this.destroyed = false;
-    this.setData({ themeClass: currentThemeClass() });
+    this.setData({ themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     return this.load();
   },
 

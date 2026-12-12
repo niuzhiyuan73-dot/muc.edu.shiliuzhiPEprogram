@@ -22,7 +22,7 @@
  */
 
 const { loadCollegeLineupView } = require('../services/school-college-view.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const schoolSession = require('../../services/school-session.js');
 const associationScope = require('../../services/association-scope.js');
 const space = require('../../services/association-space.js');
@@ -40,6 +40,7 @@ Page({
     error: '',
     /** 当前协会的主题类，挂在页面根节点上 */
     themeClass: '',
+    themeStyle: '',
     /** 提交中，防止连点重复提交 */
     submitting: false,
     /** 视图模型，形状见 services/college-view.js */
@@ -116,13 +117,13 @@ Page({
       if (view.tieId) this.tieId = view.tieId;
       if (view.eventId) this.eventId = view.eventId;
       this.loaded = true;
-      this.setData({ loading: false, error: '', view, themeClass: currentThemeClass() });
+      this.setData({ loading: false, error: '', view, themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     } catch (err) {
       if (this.unloaded || epoch !== this.loadEpoch) return undefined;
       console.error('[college-lineup] 加载失败', err);
       this.loaded = true;
       this.setData({ loading: false, error: '排阵页加载失败，请返回重试',
-        view: {}, themeClass: currentThemeClass() });
+        view: {}, themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     }
   },
 

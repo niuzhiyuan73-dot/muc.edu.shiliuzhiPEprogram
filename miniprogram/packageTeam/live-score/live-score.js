@@ -41,7 +41,7 @@ const { applyRally, liveScoreOf, LIVE_STATUS } = require('../../shared/services/
 const { describeLive } = require('../../services/live-view.js');
 const { formatMatchFormat, formatOfRecord } = require('../../shared/utils/match-format.js');
 const { MATCH_COMPETITION, MATCH_STATUS } = require('../../shared/utils/constants.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const schoolSession = require('../../services/school-session.js');
 const associationScope = require('../../services/association-scope.js');
 const space = require('../../services/association-space.js');
@@ -58,6 +58,7 @@ Page({
     error: '',
     /** 当前协会的主题类，挂在页面根节点上 */
     themeClass: '',
+    themeStyle: '',
     /** 不能计分的原因，非空就顶掉整个计分台 */
     blockReason: '',
     /** 操作过程中的提示（判球失败、撤销失败等），成功一次新的判球就清掉 */
@@ -119,7 +120,7 @@ Page({
 
   /** 进页与回到前台时刷新根节点主题类。本页没有 refresh，就在这里写一次 */
   onShow() {
-    this.setData({ themeClass: currentThemeClass() });
+    this.setData({ themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
   },
 
   /**
@@ -187,6 +188,7 @@ Page({
    * @returns {Promise<void>}
    */
   async init() {
+    this.setData({ themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     this.scope = this.currentScope();
     const actorId = await this.currentActorId();
     if (!actorId) {

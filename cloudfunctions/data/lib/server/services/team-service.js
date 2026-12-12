@@ -36,6 +36,8 @@ const {
   TEAM_MEMBER_STATUS, TEAM_MEMBER_STATUS_LABEL,
 } = require('../../shared/utils/constants.js');
 const { sportTypeOf, sportKeyOf, allAssociations, SPORT_TYPE } = require('../../shared/utils/associations.js');
+const { ASSOCIATION_KIND, CANDIDATE_SOURCE } = require('../../shared/associations/custom.js');
+const { loadSchoolAssociations } = require('./school-association-service.js');
 const { teamSportStrategyFor } = require('../../shared/utils/team-sport-rules.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
 
@@ -65,7 +67,18 @@ const REQUEST_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 
 /** 是否为团队项目协会。个人赛协会不该被这套接口服务。 */
 function assertTeamSport(ctx) {
-  return sportTypeOf(ctx.association) === 'team';
+  const type = ctx && ctx.associationConfig ? ctx.associationConfig.sportType : sportTypeOf(ctx && ctx.association);
+  return type === 'team';
+}
+
+function sportKeyOfCtx(ctx) {
+  return (ctx && ctx.associationConfig && ctx.associationConfig.sportKey)
+    || sportKeyOf(ctx && ctx.association)
+    || 'basketball';
+}
+
+function isCupOnlyCtx(ctx) {
+  return Boolean(ctx && ctx.associationConfig && ctx.associationConfig.kind === ASSOCIATION_KIND.CUP_ONLY);
 }
 
 /** 文本字段裁剪：去空白 + 长度检查 */
@@ -144,7 +157,7 @@ function virtualCollegeTeam(ctx, dir, collegeId, memberCount = 0) {
     _id: collegeTeamKey(collegeId, ctx),
     schoolId: ctx.schoolId,
     association: ctx.association,
-    sport: sportKeyOf(ctx.association) || 'basketball',
+    sport: sportKeyOfCtx(ctx),
     name,
     college: dir.collegeNameById(collegeId),
     collegeId,
@@ -191,7 +204,7 @@ function teamView(team, { dir, actorId, manage, membership, memberCount }) {
     name: team.name,
     // 队名首字做占位「队徽」：在服务端算好，模板不写下标取值
     initial: String(team.name || '?').slice(0, 1),
-    sport: team.sport || sportKeyOf(team.association) || 'basketball',
+    sport: team.sport || sportKeyOfCtx({ association: team.association, associationConfig: dir.associationConfig }) || 'basketball',
     college: team.college || '',
     collegeId: team.collegeId || '',
     type: collegeTeam ? TEAM_TYPE.COLLEGE : TEAM_TYPE.FREE,
@@ -393,6 +406,7 @@ async function createTeamApplication(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
+  if (isCupOnlyCtx(ctx)) return ok(refused('校级石榴籽杯项目仅支持学院代表队参赛'));
   if (!canParticipateInAssociation(ctx)) return ok(refused('只有本协会在册会员可以申请建队'));
 
   const name = textOf(payload.name, NAME_MAX);
@@ -431,7 +445,7 @@ async function createTeamApplication(payload = {}, ctx) {
     const now = fresh.now;
     await tx.teams.set(teamId, {
       _id: teamId, schoolId: fresh.schoolId, association: fresh.association,
-      sport: sportKeyOf(fresh.association) || 'basketball',
+      sport: sportKeyOfCtx(fresh),
       name: name.value, college,
       captainId: fresh.actorId, status: TEAM_STATUS.PENDING,
       memberCount: 1, revision: 1, requestId: token,
@@ -486,6 +500,7 @@ async function applyToJoinTeam(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
+  if (isCupOnlyCtx(ctx)) return ok(refused('校级石榴籽杯项目仅支持学院代表队参赛'));
   if (!canParticipateInAssociation(ctx)) return ok(refused('只有本协会在册会员可以加入球队'));
 
   const result = await ctx.repo.transaction(async tx => {
@@ -541,6 +556,14 @@ async function reviewTeamMember(payload = {}, ctx) {
     const row = await tx.teamMembers.getById(key);
     if (!row || row.teamId !== team._id) return refused('找不到这条入队申请');
     if (row.status !== TEAM_MEMBER_STATUS.PENDING) return refused('这条申请已经处理过了');
+
+    const teamMax = fresh.associationConfig && fresh.associationConfig.teamConfig
+      && Number.isInteger(fresh.associationConfig.teamConfig.teamMax)
+      ? fresh.associationConfig.teamConfig.teamMax
+      : null;
+    if (approve && teamMax && !isCollegeTeam(team) && (Number(team.memberCount) || 0) >= teamMax) {
+      return refused(`球队人数已达上限（${teamMax} 人）`);
+    }
 
     const now = fresh.now;
     await tx.teamMembers.set(key, {
@@ -675,18 +698,140 @@ async function archiveTeam(payload = {}, ctx) {
  * 全都沿用现有那一套，不需要为院队再写一遍。
  */
 
-/** 本协会里属于该学院的在册会员（院队候选池：负责人从这里挑人） */
-async function collegeCandidates(ctx, collegeId, dir) {
+/**
+ * 院队候选池（负责人从这里挑人）：
+ * - candidateSource === 'school'（无协会石榴籽杯默认）：直接取本学院在校在册同学，无需先入会；
+ * - 其余：取本协会里属于该学院的在册会员。
+ */
+async function collegeCandidatesPage(ctx, collegeId, dir, options = {}) {
+  const useSchoolPool = Boolean(ctx.associationConfig
+    && ctx.associationConfig.candidateSource === CANDIDATE_SOURCE.SCHOOL);
+  const rawKeyword = typeof options.keyword === 'string' ? options.keyword.trim() : '';
+  const keyword = rawKeyword.toLowerCase();
+  const limit = Math.max(1, Math.min(Number(options.limit) || 50, 200));
+  const cursor = typeof options.cursor === 'string' ? options.cursor : '';
+
+  if (useSchoolPool) {
+    const scoped = ctx.repo.forScope(ctx);
+    const studentIdByUser = new Map();
+    let candidateIds = [];
+    const seenIds = new Set();
+    let hasMore = false;
+    let nextCursor = '';
+
+    if (Array.isArray(options.userIds) && options.userIds.length > 0) {
+      candidateIds = [...new Set(options.userIds.filter(id => typeof id === 'string' && id))];
+      const memberDocs = await scoped.schoolMembers.listByIds(
+        candidateIds.map(id => schoolMemberKey(id, ctx.schoolId)),
+      );
+      const validSet = new Set();
+      for (const m of memberDocs || []) {
+        if (m && m.schoolId === ctx.schoolId && m.status === 'active' && m.collegeId === collegeId) {
+          validSet.add(m.userId);
+          studentIdByUser.set(m.userId, String(m.studentId || ''));
+        }
+      }
+      candidateIds = candidateIds.filter(id => validSet.has(id));
+      if (candidateIds.length === 0) {
+        return { items: [], hasMore: false, nextCursor: '', candidateSource: 'school' };
+      }
+      dir = await buildDirectory(ctx, candidateIds);
+      const platformActive = new Set(dir.activeMemberIds || []);
+      const items = (dir.members || [])
+        .filter(user => platformActive.has(user._id) && dir.collegeIdOf(user._id) === collegeId)
+        .map(user => ({ userId: user._id, name: user.realName || user.nickName || user._id }))
+        .sort((a, b) => String(a.name).localeCompare(String(b.name), 'zh-Hans-CN'));
+      return { items, hasMore: false, nextCursor: '', candidateSource: 'school' };
+    }
+
+    // 搜索关键词时先走学号精确索引直查：超大规模学院按完整学号 1 次查出，绝不因分页顺序被截断。
+    if (rawKeyword && !cursor && typeof scoped.schoolMembers.listByStudentId === 'function') {
+      const exactRows = await scoped.schoolMembers.listByStudentId(rawKeyword);
+      for (const m of exactRows || []) {
+        if (m && m.schoolId === ctx.schoolId && m.status === 'active'
+          && m.collegeId === collegeId && m.userId && !seenIds.has(m.userId)) {
+          seenIds.add(m.userId);
+          candidateIds.push(m.userId);
+          studentIdByUser.set(m.userId, String(m.studentId || ''));
+        }
+      }
+    }
+
+    const items = [];
+    const appendMatchedBatch = async (batchIds) => {
+      if (batchIds.length === 0) return;
+      const batchDir = await buildDirectory(ctx, batchIds);
+      const activeSet = new Set(batchDir.activeMemberIds || []);
+      for (const user of batchDir.members || []) {
+        if (!activeSet.has(user._id) || batchDir.collegeIdOf(user._id) !== collegeId) continue;
+        if (keyword) {
+          const fields = [user.nickName, user.realName, studentIdByUser.get(user._id)];
+          if (!fields.some(val => String(val || '').toLowerCase().includes(keyword))) continue;
+        }
+        items.push({ userId: user._id, name: user.realName || user.nickName || user._id });
+      }
+    };
+
+    if (candidateIds.length > 0) {
+      await appendMatchedBatch(candidateIds);
+    }
+
+    let afterId = cursor;
+    const maxPages = keyword ? 5 : 1;
+    const pageSize = keyword ? 100 : limit;
+    for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+      const page = await scoped.schoolMembers.listByStatus('active', {
+        collegeId,
+        limit: pageSize,
+        afterId,
+      });
+      const rows = (page && page.rows) || [];
+      const batchIds = [];
+      for (const m of rows) {
+        if (m && m.schoolId === ctx.schoolId && m.status === 'active'
+          && m.collegeId === collegeId && m.userId && !seenIds.has(m.userId)) {
+          seenIds.add(m.userId);
+          batchIds.push(m.userId);
+          studentIdByUser.set(m.userId, String(m.studentId || ''));
+        }
+      }
+      await appendMatchedBatch(batchIds);
+      if (rows.length > 0) afterId = rows[rows.length - 1]._id;
+      const moreAvailable = Boolean(page && page.hasMore && rows.length > 0);
+      if (!moreAvailable) {
+        hasMore = false;
+        nextCursor = '';
+        break;
+      }
+      hasMore = true;
+      nextCursor = afterId;
+      if (!keyword || items.length >= limit) break;
+    }
+
+    items.sort((a, b) => String(a.name).localeCompare(String(b.name), 'zh-Hans-CN'));
+    return { items, hasMore, nextCursor, candidateSource: 'school' };
+  }
+
   const memberships = await ctx.repo.forScope(ctx).memberships.listCollegeMembers(collegeId);
   const inCollege = new Set(memberships
     .filter(row => row.status === 'active' && row.collegeId === collegeId)
     .map(row => row.userId));
   dir = await buildDirectory(ctx, [...inCollege]);
   const platformActive = new Set(dir.activeMemberIds || []);
-  return (dir.members || [])
+  const items = (dir.members || [])
     .filter(user => inCollege.has(user._id) && platformActive.has(user._id))
+    .filter((user) => {
+      if (!keyword) return true;
+      return [user.nickName, user.realName].some(val => String(val || '').toLowerCase().includes(keyword));
+    })
     .map(user => ({ userId: user._id, name: user.nickName || user.realName || user._id }))
     .sort((a, b) => String(a.name).localeCompare(String(b.name), 'zh-Hans-CN'));
+  return { items, hasMore: false, nextCursor: '', candidateSource: 'membership' };
+}
+
+async function collegeCandidates(ctx, collegeId, dir, options = {}) {
+  const page = await collegeCandidatesPage(ctx, collegeId, dir, options);
+  return page.items;
 }
 
 /**
@@ -710,7 +855,7 @@ async function ensureCollegeTeam(ctx, collegeId, dir) {
     const now = fresh.now;
     const doc = {
       _id: teamId, schoolId: fresh.schoolId, association: fresh.association,
-      sport: sportKeyOf(fresh.association) || 'basketball',
+      sport: sportKeyOfCtx(fresh),
       name,
       college: dir.collegeNameById(collegeId),
       collegeId,
@@ -859,11 +1004,11 @@ async function addCollegeTeamMembers(payload = {}, ctx) {
   return ok(result);
 }
 
-/** 「本学院在该协会的在册会员」——院队挑人、学院赛报名的共用候选池 */
-async function collegeMemberCandidates(ctx, collegeId) {
+/** 院队挑人、学院赛报名的共用候选池（支持按学院或全院在册成员拉取） */
+async function collegeMemberCandidates(ctx, collegeId, options = {}) {
   if (!collegeId) return [];
   const dir = await buildDirectory(ctx);
-  return collegeCandidates(ctx, collegeId, dir);
+  return collegeCandidates(ctx, collegeId, dir, options);
 }
 
 /** 负责人把队员移出学院队（与「本人退队」是两条路，权限不同） */
@@ -895,11 +1040,26 @@ async function removeCollegeTeamMember(payload = {}, ctx) {
 
 /* ---------------- 会员离开学校时的球队清理 ---------------- */
 
-/** 有球队的协会 id。足球、排球接进来时这里不用改——按 sportType 取的 */
-function teamAssociationIds() {
-  return allAssociations()
-    .filter(item => item.sportType === SPORT_TYPE.TEAM)
-    .map(item => item.id);
+/** 有球队的协会 id（内置 + 本校所有自定义团队项目，确保停用/归档项目也清理到位）。 */
+async function teamAssociationIdsForSchool(repo, schoolId) {
+  const ids = new Set(
+    allAssociations()
+      .filter(item => item.sportType === SPORT_TYPE.TEAM)
+      .map(item => item.id),
+  );
+  if (repo && schoolId) {
+    try {
+      const { configs } = await loadSchoolAssociations(repo, schoolId);
+      for (const cfg of configs || []) {
+        if (cfg && cfg.id && cfg.sportType === SPORT_TYPE.TEAM) {
+          ids.add(cfg.id);
+        }
+      }
+    } catch (_err) {
+      // 最小测试桩缺少 schoolAssociations 时保留内置团队协会清单
+    }
+  }
+  return [...ids];
 }
 
 /**
@@ -930,7 +1090,8 @@ function teamAssociationIds() {
 async function detachUserFromTeams(repo, { schoolId, userId, now, actorId } = {}) {
   const summary = { detached: 0, captainMoved: 0, archived: 0 };
   if (!repo || !schoolId || !userId) return summary;
-  for (const association of teamAssociationIds()) {
+  const associationIds = await teamAssociationIdsForSchool(repo, schoolId);
+  for (const association of associationIds) {
     const scoped = repo.forScope({ schoolId, association });
     const mine = (await scoped.teamMembers.listByUser(userId)).filter(row => row.status === TEAM_MEMBER_STATUS.ACTIVE);
     for (const row of mine) {
@@ -1037,6 +1198,9 @@ module.exports = {
   addCollegeTeamMembers,
   removeCollegeTeamMember,
   collegeMemberCandidates,
+  collegeMemberCandidatesPage(ctx, collegeId, options) {
+    return collegeCandidatesPage(ctx, collegeId, null, options);
+  },
   // 给「报名」用：按编号取院队，缺失时就地补建（见 resolveCollegeTeam）
   resolveCollegeTeam,
 };

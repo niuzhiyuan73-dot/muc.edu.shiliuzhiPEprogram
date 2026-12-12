@@ -7,11 +7,21 @@ const { TEAM_PLUGIN_ACTION_ALLOWLIST } = require('./action-allowlist.js');
 const basketballPlugin = require('./basketball-plugin.js');
 const footballPlugin = require('./football-plugin.js');
 
+const { GENERIC_TEAM_FORMAT } = require('../../shared/utils/generic-team-rules.js');
+
+const genericTeamPlugin = Object.freeze({
+  sportFormat: GENERIC_TEAM_FORMAT,
+  actions: Object.freeze({}),
+});
+
 const PLUGINS = new Map([
   [basketballPlugin.sportFormat, basketballPlugin],
   [footballPlugin.sportFormat, footballPlugin],
 ]);
-const BUILTIN_FORMATS = new Set(PLUGINS.keys());
+const TEMPLATE_PLUGINS = new Map([
+  [genericTeamPlugin.sportFormat, genericTeamPlugin],
+]);
+const BUILTIN_FORMATS = new Set([...PLUGINS.keys(), ...TEMPLATE_PLUGINS.keys()]);
 const ALLOWED_ACTIONS = new Set(TEAM_PLUGIN_ACTION_ALLOWLIST);
 
 /** 动作映射必须只在白名单内且为函数；动态注册与内置插件共用这一道校验。 */
@@ -35,11 +45,11 @@ for (const plugin of PLUGINS.values()) assertAllowedActions(plugin);
 
 function getServerSportPlugin(sportFormat) {
   if (typeof sportFormat !== 'string' || !sportFormat) return null;
-  return PLUGINS.get(sportFormat) || null;
+  return PLUGINS.get(sportFormat) || TEMPLATE_PLUGINS.get(sportFormat) || null;
 }
 
-function getServerSportPluginFor(associationId, event = null) {
-  const adapter = getSportAdapterFor(associationId, event);
+function getServerSportPluginFor(associationOrCtx, event = null) {
+  const adapter = getSportAdapterFor(associationOrCtx, event);
   if (!adapter) return null;
   return getServerSportPlugin(adapter.meta.sportFormat);
 }

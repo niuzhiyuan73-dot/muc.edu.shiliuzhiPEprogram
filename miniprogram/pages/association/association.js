@@ -19,8 +19,10 @@
  * ============================================================
  */
 
-const { activeAssociations, getAssociation } = require('../../shared/utils/associations.js');
-const { resetBranding, themeClassOf } = require('../../services/branding.js');
+const {
+  listAssociationsForView, getAssociation, syncSchoolAssociationCatalog, defaultAssociationId,
+} = require('../../shared/utils/associations.js');
+const { resetBranding, themeClassOf, themeStyleOf } = require('../../services/branding.js');
 const associationScope = require('../../services/association-scope.js');
 const runtime = require('../../services/runtime-mode.js');
 
@@ -99,7 +101,20 @@ Page({
       const demo = runtime.isMockNow()
         ? require('../../services/school-demo.js').schoolAssociations(schoolId)
         : null;
-      const base = demo || activeAssociations().map((assoc) => ({
+      if (!demo) {
+        try {
+          const identity = require('../../services/school-identity.js');
+          const scopeId = currentId || defaultAssociationId() || 'pkb';
+          const catalog = await identity.forSchoolIdentity({ schoolId, association: scopeId })
+            .listSchoolAssociations({ includeArchived: true });
+          if (catalog && catalog.ok && Array.isArray(catalog.associations)) {
+            syncSchoolAssociationCatalog(catalog.associations, { schoolId });
+          }
+        } catch (_err) {
+          // 离线或最小测试桩没有 listSchoolAssociations 时保留当前注册表
+        }
+      }
+      const base = demo || listAssociationsForView({ kind: 'association' }).map((assoc) => ({
         id: assoc.id,
         name: assoc.shortName,
         glyph: assoc.logoGlyph,
@@ -123,6 +138,7 @@ Page({
           // 每张卡片自带自己的主题类：图标底色、当前态描边、「当前」角标
           // 都靠它覆盖 --color-primary 等变量。不挂的话全部继承页面的中性红。
           themeClass: themeClassOf(assoc.id),
+          themeStyle: themeStyleOf(assoc.id),
           active: assoc.id === currentId,
         })),
       });

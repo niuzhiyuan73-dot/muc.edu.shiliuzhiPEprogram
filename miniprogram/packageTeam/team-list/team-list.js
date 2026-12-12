@@ -14,7 +14,7 @@
 const space = require('../../services/association-space.js');
 const associationScope = require('../../services/association-scope.js');
 const schoolSession = require('../../services/school-session.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 
 /** 生成一次提交的请求编号：时间戳 + 随机后缀，满足服务端字符集要求 */
@@ -27,6 +27,7 @@ Page({
     loading: true,
     error: '',
     themeClass: '',
+    themeStyle: '',
     /** 球队行：[{ teamId, name, captainName, memberCount, statusLabel, isMine, isCaptain }] */
     teams: [],
     /** 是否只看我的球队 */
@@ -56,7 +57,7 @@ Page({
     const schoolId = schoolSession.getSchoolId() || LEGACY_SCHOOL_ID;
     const association = associationScope.getAssociation();
     this.scope = { schoolId, association };
-    this.setData({ themeClass: currentThemeClass(), association });
+    this.setData({ themeClass: currentThemeClass(), themeStyle: currentThemeStyle(), association });
     return this.refresh();
   },
 

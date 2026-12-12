@@ -3,7 +3,7 @@
   数据形状见 services/college-view.js 的 loadCollegeLineupView。
   每个小项一个 checkbox-group，超限由页面拦、缺人由数据层拦。
 -->
-<view class="page-container {{themeClass}}">
+<view class="page-container {{themeClass}}" style="{{themeStyle}}">
 
   <view wx:if="{{loading}}" class="loading">正在加载…</view>
 

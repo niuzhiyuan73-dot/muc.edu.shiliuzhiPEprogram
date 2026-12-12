@@ -93,7 +93,8 @@
         "college-event-detail/college-event-detail",
         "college-lineup/college-lineup",
         "college-match/college-match",
-        "college-placement/college-placement"
+        "college-placement/college-placement",
+        "project-manage/project-manage"
       ]
     },
     {

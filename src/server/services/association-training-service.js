@@ -102,13 +102,15 @@ const contextFor = (tx, ctx, actorId) => buildSchoolContext({
   scope: { schoolId: ctx.schoolId, association: ctx.association }, now: ctx.now,
 });
 
-/** 本人签到窗口：checkInOpenAt <= now <= checkInCloseAt（§6.2）。 */
-const inCheckInWindow = (training, nowMs) => {
+/** 历史训练缺失签到字段时，从仍然有效的开始、结束时间推导。 */
+function checkInWindowOf(training) {
   const open = Date.parse(training.checkInOpenAt);
   const close = Date.parse(training.checkInCloseAt);
-  if (!Number.isFinite(open) || !Number.isFinite(close)) return false;
-  return nowMs >= open && nowMs <= close;
-};
+  return {
+    open: Number.isFinite(open) ? open : Date.parse(training.startAt) - CHECKIN_LEAD_MS,
+    close: Number.isFinite(close) ? close : Date.parse(training.endAt),
+  };
+}
 
 const trainingAuditKey = (trainingId, action, revision) =>
   schoolKey('atau', trainingId, action, String(revision));
@@ -170,6 +172,7 @@ function trainingState(doc, nowMs) {
 /** 训练摘要 DTO（列表与详情共用）。timeText 留给页面按本地时区渲染，这里只给原始 ISO。 */
 function trainingSummary(doc, nowMs) {
   const state = trainingState(doc, nowMs);
+  const { open, close } = checkInWindowOf(doc);
   return {
     trainingId: doc._id,
     title: doc.title || '',
@@ -186,8 +189,8 @@ function trainingSummary(doc, nowMs) {
     stateLabel: TRAINING_STATE_LABEL[state] || '',
     statusLabel: TRAINING_STATUS_LABEL[doc.status] || '',
     signupCloseAt: doc.signupCloseAt || null,
-    checkInOpenAt: doc.checkInOpenAt || null,
-    checkInCloseAt: doc.checkInCloseAt || null,
+    checkInOpenAt: Number.isFinite(open) ? iso(open) : null,
+    checkInCloseAt: Number.isFinite(close) ? iso(close) : null,
     revision: Number(doc.revision || 1),
   };
 }
@@ -363,27 +366,36 @@ async function getTraining(payload = {}, ctx) {
   const canCancel = registered && state === TRAINING_STATE.OPEN &&
     attendance !== ATTENDANCE_STATUS.PENDING && attendance !== ATTENDANCE_STATUS.CONFIRMED;
 
-  // 本人签到：报名有效 + 会员资格仍在 + 训练未取消 + 处于签到窗口，
-  // 且当前不是「待确认 / 已确认」（这两种状态只需等待或已成功）。
-  const windowOpen = inCheckInWindow(training, nowMs);
-  const canCheckIn = parts && registered && training.status === TRAINING_STATUS.PUBLISHED &&
-    windowOpen &&
+  const { open, close } = checkInWindowOf(training);
+  const start = Date.parse(training.startAt);
+  const published = training.status === TRAINING_STATUS.PUBLISHED;
+  const canReviewCheckIns = canManage && training.status !== TRAINING_STATUS.CANCELED;
+  const canConfirmCheckIns = canReviewCheckIns && nowMs >= start;
+  const canCheckIn = parts && registered && published && nowMs >= open && nowMs <= close &&
     (attendance === ATTENDANCE_STATUS.NOT_SUBMITTED || attendance === ATTENDANCE_STATUS.REJECTED);
   let checkInNote = '';
-  if (registered) {
-    if (training.status === TRAINING_STATUS.CANCELED) checkInNote = '训练已取消，签到不计积分';
-    else if (attendance === ATTENDANCE_STATUS.CONFIRMED) checkInNote = '签到已确认';
-    else if (attendance === ATTENDANCE_STATUS.PENDING) checkInNote = '已提交，等待负责人确认';
-    else if (training.status !== TRAINING_STATUS.PUBLISHED) checkInNote = '训练已取消或已结束';
-    else if (!parts) checkInNote = '已失去本协会会员身份，无法签到';
-    else if (nowMs < Date.parse(training.checkInOpenAt)) checkInNote = '签到尚未开始';
-    else if (nowMs > Date.parse(training.checkInCloseAt)) checkInNote = '签到已结束';
-  }
+  if (training.status === TRAINING_STATUS.CANCELED) checkInNote = '训练已取消，签到不计积分';
+  else if (registered && attendance === ATTENDANCE_STATUS.CONFIRMED) checkInNote = '签到已确认';
+  else if (registered && attendance === ATTENDANCE_STATUS.PENDING) checkInNote = '已提交，等待负责人确认';
+  else if (!parts) checkInNote = '本协会有效会员可以报名签到';
+  else if (!registered) checkInNote = state === TRAINING_STATE.OPEN
+    ? '请先报名，签到开放后可以提交' : '本场未报名，不能签到';
+  else if (!published || nowMs > close) checkInNote = '签到已结束';
+  else if (nowMs < open) checkInNote = '签到尚未开始';
+  else if (!canCheckIn) checkInNote = '签到时间暂不可用，请联系负责人';
+
+  // 表单权限随服务器时钟切换。只报下一次边界，由打开详情的页面到点重读。
+  const nextBoundary = published
+    ? Math.min(...[open, start, close + 1].filter(time => time > nowMs))
+    : Infinity;
 
   return ok({
     ok: true, canManage, training: summary, canParticipate: parts,
     myRegistration: myRegistrationDTO(registration),
-    canRegister, canCancel, registerNote, canCheckIn, checkInNote, message: '',
+    canRegister, canCancel, registerNote, canCheckIn, checkInNote,
+    canReviewCheckIns, canConfirmCheckIns,
+    refreshAfterMs: Number.isFinite(nextBoundary) ? nextBoundary - nowMs : null,
+    message: '',
   });
 }
 
@@ -886,9 +898,9 @@ async function requestTrainingCheckIn(payload = {}, ctx) {
     if (training.status !== TRAINING_STATUS.PUBLISHED) return refused('训练已结束，不能再签到');
 
     const nowMs = fresh.now.getTime();
-    if (!inCheckInWindow(training, nowMs)) {
-      return refused(nowMs < Date.parse(training.checkInOpenAt) ? '签到尚未开始' : '签到已结束');
-    }
+    const { open, close } = checkInWindowOf(training);
+    if (!Number.isFinite(open) || !Number.isFinite(close)) return refused('签到时间暂不可用，请联系负责人');
+    if (nowMs < open || nowMs > close) return refused(nowMs < open ? '签到尚未开始' : '签到已结束');
     const attendance = reg.attendanceStatus || ATTENDANCE_STATUS.NOT_SUBMITTED;
     if (attendance === ATTENDANCE_STATUS.CONFIRMED) return refused('签到已确认');
     // 重复提交幂等：已是待确认就返回现状，不重复加版本、不重复写审计。

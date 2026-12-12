@@ -113,7 +113,7 @@
           <view class="space-group-actions">
             <button class="btn btn-outline space-mini" data-trainingid="{{training.trainingId}}"
               bindtap="onToggleTrainingDetail">
-              {{openTrainingId === training.trainingId ? '收起详情' : '详情 / 报名'}}
+              {{openTrainingId === training.trainingId ? '收起详情' : '报名与签到'}}
             </button>
             <button wx:if="{{canManage && training.state !== 'finished' && !training.canceled}}" class="btn btn-outline space-mini"
               data-trainingid="{{training.trainingId}}" data-revision="{{training.revision}}"
@@ -200,10 +200,12 @@
             </button>
           </view>
 
-          <!-- 详情 + 报名（签到属于 P5，这里不出现任何签到入口） -->
+          <!-- 同一训练内展示报名、本人签到与负责人确认。 -->
           <view wx:if="{{openTrainingId === training.trainingId}}" class="space-roster">
             <view wx:if="{{trainingDetailLoading}}" class="space-roster-note">详情加载中…</view>
-            <view wx:elif="{{trainingDetailError}}" class="space-roster-note">{{trainingDetailError}}</view>
+            <view wx:elif="{{trainingDetailError}}" class="space-roster-note" bindtap="refreshOpenTrainingDetail">
+              {{trainingDetailError}} · 点击重试
+            </view>
             <block wx:elif="{{trainingDetail}}">
               <view wx:if="{{trainingDetail.training.description}}" class="space-card-body">{{trainingDetail.training.description}}</view>
 
@@ -217,17 +219,24 @@
                 <text wx:elif="{{trainingDetail.registerNote}}" class="space-signup-note">{{trainingDetail.registerNote}}</text>
               </view>
 
-              <!-- 本人签到：只在窗口内、已报名、非待确认 / 已确认时出现；其余情况给一句说明 -->
-              <view wx:if="{{trainingDetail.canCheckIn}}" class="space-signup">
-                <text class="space-signup-note">签到后需负责人确认，确认成功计 1 分</text>
-                <button class="btn btn-primary space-mini" bindtap="onRequestCheckIn"
-                  disabled="{{groupBusy}}">我要签到</button>
-              </view>
-              <view wx:elif="{{trainingDetail.checkInNote}}" class="space-signup">
-                <text class="space-signup-note">{{trainingDetail.checkInNote}}</text>
+              <view class="space-signup">
+                <text class="space-signup-state">本人签到</text>
+                <text wx:if="{{trainingCheckInTime}}" class="space-signup-note">{{trainingCheckInTime}}</text>
+                <button wx:if="{{trainingDetail.canCheckIn}}" class="btn btn-primary space-mini"
+                  bindtap="onRequestCheckIn" disabled="{{groupBusy || trainingDetailRefreshing}}">我要签到</button>
+                <text wx:else class="space-signup-note">{{trainingDetail.checkInNote || '请先报名，签到开放后可以提交'}}</text>
               </view>
 
-              <view class="space-roster-note">报名名单（{{trainingRoster.length}}）</view>
+              <view wx:if="{{trainingDetail.canManage && trainingDetail.training.status !== 'canceled'}}" class="space-signup">
+                <text class="space-signup-state">确认签到</text>
+                <text wx:if="{{trainingDetail.canConfirmCheckIns === false}}" class="space-signup-note">
+                  会员先提交签到，开训后可在名单里确认
+                </text>
+                <text wx:else class="space-signup-note">会员提交签到后，可在名单里确认</text>
+                <button class="btn btn-outline space-mini" bindtap="refreshOpenTrainingDetail"
+                  disabled="{{groupBusy || trainingDetailRefreshing}}">{{trainingDetailRefreshing ? '刷新中…' : '刷新名单'}}</button>
+              </view>
+              <view class="space-roster-note">报名名单（已显示 {{trainingRoster.length}} 人）</view>
               <view wx:if="{{trainingRoster.length === 0 && !trainingRosterError}}" class="space-roster-note">还没有人报名</view>
               <view wx:else>
                 <view wx:for="{{trainingRoster}}" wx:key="userId" wx:for-item="player" class="space-roster-item">
@@ -237,14 +246,14 @@
                       <text wx:elif="{{player.attendanceLabel}}" class="space-roster-meta">{{player.attendanceLabel}}</text></text>
                     <text class="space-roster-meta">{{player.collegeName}}</text>
                     <view class="space-roster-actions">
-                      <button wx:if="{{trainingDetail.canManage && player.canApprove}}" class="btn btn-primary space-mini"
-                        data-userid="{{player.userId}}" data-revision="{{player.revision}}"
-                        bindtap="onConfirmCheckIn" disabled="{{groupBusy}}">确认签到</button>
-                      <button wx:if="{{trainingDetail.canManage && player.canApprove}}" class="btn btn-outline space-mini"
-                        data-userid="{{player.userId}}" data-kind="reject"
+                      <button wx:if="{{trainingDetail.canManage && trainingDetail.canConfirmCheckIns !== false && player.canApprove}}"
+                        class="btn btn-primary space-mini" data-userid="{{player.userId}}" data-revision="{{player.revision}}"
+                        bindtap="onConfirmCheckIn" disabled="{{groupBusy || trainingDetailRefreshing}}">确认签到</button>
+                      <button wx:if="{{trainingDetail.canManage && trainingDetail.canReviewCheckIns !== false && player.canApprove}}" class="btn btn-outline space-mini"
+                        data-userid="{{player.userId}}" data-revision="{{player.revision}}" data-kind="reject"
                         bindtap="onStartApproval" disabled="{{groupBusy}}">退回</button>
-                      <button wx:if="{{trainingDetail.canManage && player.canRevoke}}" class="btn btn-outline space-mini"
-                        data-userid="{{player.userId}}" data-kind="revoke"
+                      <button wx:if="{{trainingDetail.canManage && trainingDetail.canReviewCheckIns !== false && player.canRevoke}}" class="btn btn-outline space-mini"
+                        data-userid="{{player.userId}}" data-revision="{{player.revision}}" data-kind="revoke"
                         bindtap="onStartApproval" disabled="{{groupBusy}}">撤销确认</button>
                       <button wx:if="{{trainingDetail.canManage && !player.canceled}}" class="btn btn-danger space-mini"
                         data-userid="{{player.userId}}" bindtap="onRemoveRegistration" disabled="{{groupBusy}}">移出</button>

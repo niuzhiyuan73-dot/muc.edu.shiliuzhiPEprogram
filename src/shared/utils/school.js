@@ -1,5 +1,5 @@
 /** S0/S1 学校模型。严格范围不兼容缺省学校；历史回填由迁移工具处理。 */
-const { isKnownAssociation } = require('./associations.js');
+const { isValidAssociationId } = require('./associations.js');
 const { sha256 } = require('./sha256.js');
 
 const SCHOOL_STATUS = Object.freeze({ ACTIVE: 'active', DISABLED: 'disabled' });
@@ -25,7 +25,7 @@ function requireSchoolId(id) {
 
 function schoolScope(input = {}) {
   const schoolId = requireSchoolId(input.schoolId);
-  if (!isKnownAssociation(input.association)) throw new Error('必须提供有效的 association');
+  if (!isValidAssociationId(input.association)) throw new Error('必须提供有效的 association');
   return Object.freeze({ schoolId, association: input.association });
 }
 
@@ -225,7 +225,7 @@ function belongsToSchoolScope(doc, scope) {
 
 module.exports = {
   SCHOOL_STATUS, SCHOOL_MEMBER_STATUS, PLATFORM_STATUS, PLATFORM_ROLE, SCHOOL_ROLE,
-  LEGACY_SCHOOL_ID, requireSchoolId, schoolScope, schoolKey, schoolMemberKey,
+  LEGACY_SCHOOL_ID, requireSchoolId, schoolScope, schoolKey, keyDigest, schoolMemberKey,
   schoolRoleKey, schoolAssociationKey, schoolMembershipKey, collegeKey,
   scopeKey, belongsToSchoolScope,
   associationGroupKey, associationGroupMemberKey, associationGroupNameKey,

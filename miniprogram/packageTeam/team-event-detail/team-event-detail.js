@@ -58,7 +58,7 @@ function toInputTime(value) {
 }
 const associationScope = require('../../services/association-scope.js');
 const schoolSession = require('../../services/school-session.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 
 /**
@@ -80,6 +80,7 @@ Page(withDetailExperience({
     loading: true,
     error: '',
     themeClass: '',
+    themeStyle: '',
     eventId: '',
     event: null,
     entries: [],
@@ -93,15 +94,23 @@ Page(withDetailExperience({
     placements: [],
     canManage: false,
     supportsMatchData: true,
+    supportsLiveScore: true,
     isFootball: false,
+    isGenericTeam: false,
+    isSetsScoring: false,
+    bestOfSets: 3,
+    setWinTarget: 2,
+    showOvertimeToggle: true,
     /** 当前要录分的那一场 */
     recording: null,
     scoreA: '',
     scoreB: '',
+    setScoreRows: [],
     overtime: false,
     /** 弃权：0 正常完赛 / 1 A 队弃权 / 2 B 队弃权 */
     forfeitIndex: 0,
     forfeitLabels: ['正常完赛', 'A 队弃权', 'B 队弃权'],
+    forfeitNote: '弃权按 20:0 记（弃权方 0 分、对手胜），比分可以按实际改。',
     busy: false,
     /** 个人统计录入面板：{ matchId, title, mode, periods, revision } */
     statsEditing: null,
@@ -142,7 +151,7 @@ Page(withDetailExperience({
   onLoad(options = {}) {
     const schoolId = schoolSession.getSchoolId() || LEGACY_SCHOOL_ID;
     this.scope = { schoolId, association: associationScope.getAssociation() };
-    this.setData({ themeClass: currentThemeClass(), eventId: options.eventId || '' });
+    this.setData({ themeClass: currentThemeClass(), themeStyle: currentThemeStyle(), eventId: options.eventId || '' });
     return this.refresh();
   },
 
@@ -157,6 +166,7 @@ Page(withDetailExperience({
   },
   onUnload() {
     clearTimeout(this.schedulePeopleTimer); this.schedulePeopleRequest = (this.schedulePeopleRequest || 0) + 1;
+    clearTimeout(this.entrySearchTimer); this.entrySearchSeq = (this.entrySearchSeq || 0) + 1;
     this.destroyed = true;
     // 与刷新序号配合：离开页面后所有在途读取都不得再 setData 或重新订阅比分。
     this.refreshSeq = (this.refreshSeq || 0) + 1;
@@ -267,11 +277,23 @@ Page(withDetailExperience({
       const statFormat = event.sportFormat
         || getSportAdapterFor(this.scope?.association)?.meta.sportFormat;
       const statFields = statFieldsOf(statFormat);
+      const isGenericTeam = event.sportFormat === 'generic_team';
+      const isSetsScoring = Boolean(event.rules && event.rules.scoringMode === 'sets');
+      const bestOfSets = Number(event.rules && event.rules.bestOfSets) === 5 ? 5 : 3;
+      const setWinTarget = Math.ceil(bestOfSets / 2);
       this.setData({
         loading: false,
+        themeClass: currentThemeClass(),
+        themeStyle: currentThemeStyle(),
         event,
         supportsMatchData: event.supportsMatchData !== false,
+        supportsLiveScore: event.supportsLiveScore === true,
         isFootball: Boolean(eventAdapter && eventAdapter.view.eventFormMode === 'football'),
+        isGenericTeam,
+        isSetsScoring,
+        bestOfSets,
+        setWinTarget,
+        showOvertimeToggle: !isGenericTeam,
         statFields,
         playerStatFields: statFieldsOf(statFormat, { leaderboard: true }),
         entries: result.entries || [],
@@ -334,6 +356,29 @@ Page(withDetailExperience({
     return this.run('reviewTeamEntry', { eventId: this.data.eventId, teamId: teamid, approve: false }, '已退回');
   },
 
+  /** 把接口返回的候选人与当前已勾选 Map 合并，避免搜索/翻页丢失已选队员 */
+  mergeEntryMembers(rows = []) {
+    const selectedMap = this.entrySelectedMap || new Map();
+    return (rows || []).map((row) => {
+      const saved = selectedMap.get(row.userId);
+      if (saved) {
+        return {
+          userId: row.userId,
+          name: row.name,
+          noText: saved.noText,
+          checked: true,
+        };
+      }
+      return {
+        userId: row.userId,
+        name: row.name,
+        // 输入框要字符串：null 直接绑到 input 上会显示成「null」
+        noText: Number.isInteger(row.no) ? String(row.no) : '',
+        checked: false,
+      };
+    });
+  },
+
   /** 队长为本队报名：先选人再提交（管理者也能替任何一队补报） */
   async onSubmitEntry(event) {
     const { teamid } = event.currentTarget.dataset;
@@ -351,21 +396,34 @@ Page(withDetailExperience({
         this.setData({ notice: '当前不能修改这份名单（已锁定或赛事已开始）', noticeError: true });
         return undefined;
       }
+      const selectedMap = new Map();
+      const seedSelected = Array.isArray(result.selectedMembers) && result.selectedMembers.length > 0
+        ? result.selectedMembers
+        : (result.members || []).filter(row => row.selected === true);
+      seedSelected.forEach((row) => {
+        selectedMap.set(row.userId, {
+          userId: row.userId,
+          name: row.name || row.userId,
+          noText: Number.isInteger(row.no) ? String(row.no) : '',
+        });
+      });
+      this.entrySelectedMap = selectedMap;
+      const members = this.mergeEntryMembers(result.members || []);
       this.setData({
         entryEditing: {
           teamId: teamid,
-          teamName: result.team.name,
-          min: Number(result.event.entryMin) || 5,
-          max: Number(result.event.entryMax) || 12,
+          teamName: (result.team && result.team.name) || '',
+          isCollegeTeam: Boolean(result.team && result.team.isCollegeTeam),
+          candidateSource: result.candidateSource || '',
+          keyword: '',
+          hasMore: Boolean(result.hasMore),
+          nextCursor: result.nextCursor || '',
+          loadingMore: false,
+          min: Number(result.event && result.event.entryMin) || 5,
+          max: Number(result.event && result.event.entryMax) || 12,
           status: result.status,
-          selectedCount: (result.members || []).filter(row => row.selected === true).length,
-          members: (result.members || []).map(row => ({
-            userId: row.userId,
-            name: row.name,
-            // 输入框要字符串：null 直接绑到 input 上会显示成「null」
-            noText: Number.isInteger(row.no) ? String(row.no) : '',
-            checked: row.selected === true,
-          })),
+          selectedCount: selectedMap.size,
+          members,
         },
       });
       return undefined;
@@ -376,24 +434,99 @@ Page(withDetailExperience({
     }
   },
 
+  async fetchEntryCandidates({ keyword = '', cursor = '', append = false } = {}) {
+    const editing = this.data.entryEditing;
+    if (!editing) return undefined;
+    const seq = this.entrySearchSeq = (this.entrySearchSeq || 0) + 1;
+    this.setData({ 'entryEditing.loadingMore': true });
+    try {
+      const result = await space.forScope(this.scope).getTeamEntryRoster({
+        eventId: this.data.eventId,
+        teamId: editing.teamId,
+        keyword,
+        cursor,
+      });
+      if (this.destroyed || seq !== this.entrySearchSeq || !this.data.entryEditing) return undefined;
+      if (!result || result.ok !== true) {
+        this.setData({ 'entryEditing.loadingMore': false });
+        return result;
+      }
+      const incoming = this.mergeEntryMembers(result.members || []);
+      const existing = append ? (this.data.entryEditing.members || []) : [];
+      const merged = existing.concat(incoming.filter(row => !existing.some(e => e.userId === row.userId)));
+      this.setData({
+        'entryEditing.members': merged,
+        'entryEditing.hasMore': Boolean(result.hasMore),
+        'entryEditing.nextCursor': result.nextCursor || '',
+        'entryEditing.loadingMore': false,
+      });
+      return result;
+    } catch (_err) {
+      if (!this.destroyed && this.data.entryEditing) {
+        this.setData({ 'entryEditing.loadingMore': false });
+      }
+      return undefined;
+    }
+  },
+
+  onSearchEntryMembers(event) {
+    if (!this.data.entryEditing) return undefined;
+    const keyword = event && event.detail ? String(event.detail.value || '') : '';
+    this.setData({ 'entryEditing.keyword': keyword });
+    if (this.entrySearchTimer) clearTimeout(this.entrySearchTimer);
+    this.entrySearchTimer = setTimeout(() => {
+      this.entrySearchTimer = null;
+      this.fetchEntryCandidates({ keyword, cursor: '', append: false });
+    }, 250);
+    return undefined;
+  },
+
+  onMoreEntryMembers() {
+    const editing = this.data.entryEditing;
+    if (!editing || editing.loadingMore || !editing.hasMore || !editing.nextCursor) return undefined;
+    return this.fetchEntryCandidates({
+      keyword: editing.keyword || '',
+      cursor: editing.nextCursor,
+      append: true,
+    });
+  },
+
   onCloseEntry() {
+    clearTimeout(this.entrySearchTimer);
+    this.entrySearchSeq = (this.entrySearchSeq || 0) + 1;
+    this.entrySelectedMap = new Map();
     this.setData({ entryEditing: null, busy: false });
   },
 
   onToggleEntryMember(event) {
     const { userid } = event.currentTarget.dataset;
+    const selectedMap = this.entrySelectedMap || (this.entrySelectedMap = new Map());
+    const target = (this.data.entryEditing.members || []).find(row => row.userId === userid);
+    if (selectedMap.has(userid)) {
+      selectedMap.delete(userid);
+    } else {
+      selectedMap.set(userid, {
+        userId: userid,
+        name: target ? target.name : userid,
+        noText: target ? target.noText : '',
+      });
+    }
     const members = (this.data.entryEditing.members || []).map(row => (
-      row.userId === userid ? { ...row, checked: !row.checked } : row
+      row.userId === userid ? { ...row, checked: selectedMap.has(userid) } : row
     ));
     this.setData({
       'entryEditing.members': members,
-      'entryEditing.selectedCount': members.filter(row => row.checked).length,
+      'entryEditing.selectedCount': selectedMap.size,
     });
   },
 
   onInputJersey(event) {
     const { userid } = event.currentTarget.dataset;
     const value = event.detail.value;
+    if (this.entrySelectedMap && this.entrySelectedMap.has(userid)) {
+      const prev = this.entrySelectedMap.get(userid);
+      this.entrySelectedMap.set(userid, { ...prev, noText: value });
+    }
     const members = (this.data.entryEditing.members || []).map(row => (
       row.userId === userid ? { ...row, noText: value } : row
     ));
@@ -403,7 +536,9 @@ Page(withDetailExperience({
   async onSaveEntry() {
     const editing = this.data.entryEditing;
     if (!editing || this.data.busy) return undefined;
-    const chosen = editing.members.filter(row => row.checked);
+    const chosen = this.entrySelectedMap && this.entrySelectedMap.size > 0
+      ? [...this.entrySelectedMap.values()]
+      : editing.members.filter(row => row.checked);
     if (chosen.length < editing.min) {
       this.setData({
         notice: `报名至少需要 ${editing.min} 人，当前选了 ${chosen.length} 人`,
@@ -419,6 +554,7 @@ Page(withDetailExperience({
     if (!result || result.ok !== true) return result;
     // 关面板 + 提示合并成一次 setData。分支里只覆盖「有话说」的情形，
     // 没有命中时不碰 notice，保持原来「不主动清空旧提示」的行为
+    this.entrySelectedMap = new Map();
     const patch = { entryEditing: null };
     if (result.resubmitted === true) {
       patch.notice = '名单已更新，需要协会负责人重新审核';
@@ -1209,14 +1345,28 @@ Page(withDetailExperience({
       if (found) target = found;
     });
     if (!target) return undefined;
+    const isSets = this.data.isSetsScoring === true;
+    const winTarget = Number(this.data.setWinTarget) || 2;
+    const setScoreRows = isSets
+      ? (Array.isArray(target.setScores) && target.setScores.length > 0
+        ? target.setScores.map(pair => ({ a: String(pair[0]), b: String(pair[1]) }))
+        : Array.from({ length: winTarget }, () => ({ a: '', b: '' })))
+      : [];
+    const forfeitNote = isSets
+      ? `弃权按 0:${winTarget} / ${winTarget}:0 记（弃权方 0 局、对手胜）。`
+      : (this.data.isGenericTeam
+        ? '弃权按 0:1 / 1:0 记（弃权方 0 分、对手胜），比分可以按实际改。'
+        : '弃权按 20:0 记（弃权方 0 分、对手胜），比分可以按实际改。');
     this.setData({
       recording: target,
       scoreA: target.scoreA === null ? '' : String(target.scoreA),
       scoreB: target.scoreB === null ? '' : String(target.scoreB),
+      setScoreRows,
       overtime: target.overtime === true,
       forfeitIndex: target.forfeit === 'A' ? 1 : (target.forfeit === 'B' ? 2 : 0),
       // 页面上用队名而不是「A 队 / B 队」，裁判看的是队名
       forfeitLabels: ['正常完赛', `${target.teamAName} 弃权`, `${target.teamBName} 弃权`],
+      forfeitNote,
       notice: '',
       noticeError: false,
     });
@@ -1224,7 +1374,7 @@ Page(withDetailExperience({
   },
 
   onCloseRecord() {
-    this.setData({ recording: null, scoreA: '', scoreB: '', overtime: false, forfeitIndex: 0 });
+    this.setData({ recording: null, scoreA: '', scoreB: '', setScoreRows: [], overtime: false, forfeitIndex: 0 });
   },
 
   onInputScore(event) {
@@ -1233,20 +1383,71 @@ Page(withDetailExperience({
     this.setData(side === 'A' ? { scoreA: value } : { scoreB: value });
   },
 
+  recountSets(rows) {
+    let winsA = 0;
+    let winsB = 0;
+    let anyFilled = false;
+    (rows || []).forEach((row) => {
+      const sa = String(row.a === undefined ? '' : row.a).trim();
+      const sb = String(row.b === undefined ? '' : row.b).trim();
+      if (!sa && !sb) return;
+      anyFilled = true;
+      if (/^\d+$/.test(sa) && /^\d+$/.test(sb)) {
+        const na = Number(sa);
+        const nb = Number(sb);
+        if (na > nb) winsA += 1;
+        else if (nb > na) winsB += 1;
+      }
+    });
+    return anyFilled ? { scoreA: String(winsA), scoreB: String(winsB) } : {};
+  },
+
+  onInputSetScore(event) {
+    const { index, side } = event.currentTarget.dataset;
+    const idx = Number(index);
+    const key = side === 'B' ? 'b' : 'a';
+    const nextRows = (this.data.setScoreRows || []).map((row, i) => (
+      i === idx ? { ...row, [key]: event.detail.value } : row
+    ));
+    this.setData({
+      setScoreRows: nextRows,
+      ...this.recountSets(nextRows),
+    });
+  },
+
+  onAddSetRow() {
+    const maxSets = Number(this.data.bestOfSets) || 3;
+    const rows = this.data.setScoreRows || [];
+    if (rows.length >= maxSets) return;
+    this.setData({ setScoreRows: rows.concat([{ a: '', b: '' }]) });
+  },
+
+  onRemoveSetRow() {
+    const rows = this.data.setScoreRows || [];
+    if (rows.length <= 1) return;
+    const nextRows = rows.slice(0, -1);
+    this.setData({
+      setScoreRows: nextRows,
+      ...this.recountSets(nextRows),
+    });
+  },
+
   onToggleOvertime(event) {
     this.setData({ overtime: event.detail.value === true });
   },
 
   /**
-   * 选弃权方：自动把比分填成 20:0（FIBA 口径：弃权方 0 分、对手 20 分胜）。
-   * 填进去而不是锁死——有的赛事按实际比分记，改一下就行。
+   * 选弃权方：按赛制填默认比分（篮球 20:0，局分制 2:0/3:0，通用比分制 1:0）。
    */
   onPickForfeit(event) {
     const index = Number(event.detail.value) || 0;
+    const winScore = this.data.isSetsScoring
+      ? String(Number(this.data.setWinTarget) || 2)
+      : (this.data.isGenericTeam ? '1' : '20');
     if (index === 1) {
-      this.setData({ forfeitIndex: 1, scoreA: '0', scoreB: '20', overtime: false });
+      this.setData({ forfeitIndex: 1, scoreA: '0', scoreB: winScore, overtime: false });
     } else if (index === 2) {
-      this.setData({ forfeitIndex: 2, scoreA: '20', scoreB: '0', overtime: false });
+      this.setData({ forfeitIndex: 2, scoreA: winScore, scoreB: '0', overtime: false });
     } else {
       this.setData({ forfeitIndex: 0 });
     }
@@ -1255,17 +1456,30 @@ Page(withDetailExperience({
   async onSubmitScore() {
     if (!this.data.recording || this.data.busy) return undefined;
     const forfeit = this.data.forfeitIndex === 1 ? 'A' : (this.data.forfeitIndex === 2 ? 'B' : null);
-    const result = await this.run('recordTeamMatch', {
+    const payload = {
       matchId: this.data.recording.matchId,
       scoreA: this.data.scoreA,
       scoreB: this.data.scoreB,
-      overtime: this.data.overtime,
+      overtime: this.data.showOvertimeToggle ? this.data.overtime : false,
       forfeit,
       // 版本号来自打开浮层时的赛程快照：期间若有人先提交，服务端会拒绝而不是覆盖
       expectRevision: this.data.recording.revision,
-    }, '已提交，等协会负责人发布');
+    };
+    if (this.data.isSetsScoring && !forfeit) {
+      const filled = (this.data.setScoreRows || []).filter(
+        row => String(row.a || '').trim() !== '' || String(row.b || '').trim() !== '',
+      );
+      if (filled.length > 0) {
+        if (filled.some(row => !/^\d+$/.test(String(row.a).trim()) || !/^\d+$/.test(String(row.b).trim()))) {
+          this.setData({ notice: '请完整填写每一局双方比分', noticeError: true });
+          return undefined;
+        }
+        payload.setScores = filled.map(row => [Number(row.a), Number(row.b)]);
+      }
+    }
+    const result = await this.run('recordTeamMatch', payload, '已提交，等协会负责人发布');
     if (!result || result.ok !== true) return result;
-    this.setData({ recording: null, scoreA: '', scoreB: '', overtime: false });
+    this.setData({ recording: null, scoreA: '', scoreB: '', setScoreRows: [], overtime: false });
     // 服务端可能带回「个人合计与球队得分不符」这类提醒，别吞掉
     const warnings = result.warnings || [];
     if (warnings.length > 0) {

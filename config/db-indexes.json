@@ -29,6 +29,7 @@
     { "collection": "eventSignups", "name": "by_event", "fields": [{ "field": "eventId", "order": 1 }], "unique": false, "purpose": "顶层 listByEvent" },
     { "collection": "eventSignups", "name": "by_scope_user_status", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "userId", "order": 1 }, { "field": "status", "order": 1 }], "unique": false, "purpose": "个人待抽签有效报名" },
 
+    { "collection": "collegeEvents", "name": "by_scope_publish", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "publishTime", "order": -1 }, { "field": "_id", "order": -1 }], "unique": false, "purpose": "石榴籽杯跨页复用最近发布的学院赛" },
     { "collection": "collegeEvents", "name": "by_scope_page", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "status", "order": 1 }, { "field": "pinned", "order": -1 }, { "field": "startTime", "order": 1 }], "unique": false, "purpose": "学院赛列表主路径" },
     { "collection": "collegeEntries", "name": "by_scope_event", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "association", "order": 1 }, { "field": "eventId", "order": 1 }], "unique": false, "purpose": "学院赛名单（listByEvent）" },
     { "collection": "collegeEntries", "name": "by_event", "fields": [{ "field": "eventId", "order": 1 }], "unique": false, "purpose": "顶层 listByEvent" },

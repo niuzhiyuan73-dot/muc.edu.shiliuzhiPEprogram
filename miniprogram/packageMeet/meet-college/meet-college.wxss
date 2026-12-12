@@ -35,3 +35,7 @@
 .meet-btn { padding: 14rpx 24rpx; text-align: center; border-radius: 10rpx; background: #f2f3f5; font-size: var(--font-caption); color: #444; }
 .meet-btn.is-primary { background: var(--color-primary); color: #fff; }
 .meet-college-lead { display: flex; align-items: center; justify-content: space-between; }
+.meet-scopes { display: flex; align-items: center; flex-wrap: wrap; gap: 12rpx; margin-top: 12rpx; padding-top: 12rpx; border-top: 1rpx solid var(--color-divider); }
+.meet-scope-label { font-size: var(--font-xs); color: var(--color-text-muted); }
+.meet-scope-chip { padding: 6rpx 16rpx; border-radius: 999rpx; border: 1rpx solid var(--color-border); font-size: var(--font-xs); color: var(--color-text-body); background: var(--color-card); }
+.meet-scope-chip.is-on { border-color: var(--color-primary); background: var(--color-primary-light); color: var(--color-primary); font-weight: 500; }

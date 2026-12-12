@@ -74,6 +74,7 @@ module.exports = {
     onTrainingFilter(event) {
       const key = event.currentTarget.dataset.key || '';
       if (key === this.data.trainingFilter) return undefined;
+      this.clearTrainingDetailTimer();
       this.setData({ trainingFilter: key, openTrainingId: '', trainingDetail: null, trainingRoster: [] });
       return this.loadTrainings();
     },
@@ -215,9 +216,16 @@ module.exports = {
       }
       this.trainingRequestId = this.trainingRequestId || `at_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       return this.writeSub(() => this.api.publishTraining({ requestId: this.trainingRequestId, ...payload }),
-        '训练已发布', () => this.loadTrainings()).then(saved => {
-        if (saved) this.setData({ showTrainingCreate: false });
-      });
+        '训练已发布，可展开「报名与签到」查看', async result => {
+          this.clearTrainingDetailTimer();
+          this.setData({ trainingFilter: 'open', showTrainingCreate: false, openTrainingId: '' });
+          const loaded = await this.loadTrainings();
+          const trainingId = result.training?.trainingId;
+          if (loaded && this.data.trainings.some(row => row.trainingId === trainingId)) {
+            await this.loadTrainingDetail(trainingId);
+          }
+          return loaded;
+        });
     },
 
     onToggleTrainingEdit(event) {
@@ -255,7 +263,7 @@ module.exports = {
       if (!payload) return undefined;
       return this.writeSub(() => this.api.updateTraining({
         trainingId, ...payload, expectedRevision: this.data.trainingEditRevision,
-      }), '训练已更新', () => this.loadTrainings()).then(saved => {
+      }), '训练已更新', () => this.reloadTrainingDetail(trainingId)).then(saved => {
         if (saved) this.setData({ editingTrainingId: '' });
       });
     },
@@ -273,7 +281,7 @@ module.exports = {
         }));
         if (!confirmed || this.destroyed) return;
         return this.writeSub(() => this.api.cancelTraining({ trainingId }), '训练已取消',
-          () => this.loadTrainings());
+          () => this.reloadTrainingDetail(trainingId));
       } finally {
         this.confirmingTrainingCancel = false;
       }
@@ -283,45 +291,82 @@ module.exports = {
       const trainingId = event.currentTarget.dataset.trainingid;
       if (!trainingId || this.data.groupBusy) return undefined;
       return this.writeSub(() => this.api.finishTraining({ trainingId }), '训练已结束',
-        () => this.loadTrainings());
+        () => this.reloadTrainingDetail(trainingId));
     },
 
     onToggleTrainingDetail(event) {
       const trainingId = event.currentTarget.dataset.trainingid;
       if (!trainingId || this.data.groupBusy) return undefined;
       if (this.data.openTrainingId === trainingId) {
+        this.clearTrainingDetailTimer();
         return this.setData({ openTrainingId: '', trainingDetail: null, trainingRoster: [] });
       }
       return this.loadTrainingDetail(trainingId);
     },
 
-    /** 拉详情与名单；写操作后重进也会走这里 */
-    loadTrainingDetail(trainingId) {
+    clearTrainingDetailTimer() {
+      if (this.trainingDetailTimer == null) return;
+      clearTimeout(this.trainingDetailTimer);
+      this.trainingDetailTimer = null;
+    },
+
+    trainingDetailVisible() {
+      return !this.destroyed && !this.trainingPageHidden && this.data.active !== false &&
+        this.data.activeSub === 'training' && !this.data.noAccess && Boolean(this.data.openTrainingId);
+    },
+
+    refreshOpenTrainingDetail() {
+      if (!this.trainingDetailVisible() || this.data.trainingDetailLoading || this.data.trainingDetailRefreshing) return;
+      return this.loadTrainingDetail(this.data.openTrainingId, { preserve: true });
+    },
+
+    scheduleTrainingDetailRefresh(delay, trainingId) {
+      if (!this.trainingDetailVisible() || !Number.isFinite(delay) || delay < 0) return;
+      const ms = Math.min(2147483647, Math.max(50, delay));
+      this.trainingDetailTimer = setTimeout(() => {
+        this.trainingDetailTimer = null;
+        if (this.data.openTrainingId === trainingId) this.refreshOpenTrainingDetail();
+      }, ms);
+      // Node 页面测试无需为长期训练的预约定时器保留进程。
+      this.trainingDetailTimer?.unref?.();
+    },
+
+    /** 拉取签到状态与名单。刷新期间保留详情，失败时提供重试。 */
+    loadTrainingDetail(trainingId, { preserve = false } = {}) {
       if (this.destroyed || !trainingId || !this.api) return Promise.resolve();
+      this.clearTrainingDetailTimer();
       const seq = this.trainingDetailSeq = (this.trainingDetailSeq || 0) + 1;
       const stale = () => this.destroyed || seq !== this.trainingDetailSeq || this.data.openTrainingId !== trainingId;
+      const retain = preserve && this.data.openTrainingId === trainingId && Boolean(this.data.trainingDetail);
       this.setData({
-        openTrainingId: trainingId, trainingDetail: null, trainingDetailError: '',
-        trainingRoster: [], trainingRosterCursor: '', trainingRosterLoading: false, trainingRosterError: '',
-        trainingDetailLoading: true,
-        approvalAction: null, approvalReason: '',
+        openTrainingId: trainingId, trainingDetailError: '', trainingRosterLoading: false,
+        trainingDetailLoading: !retain, trainingDetailRefreshing: retain,
+        ...(retain ? {} : { approvalAction: null, approvalReason: '', trainingDetail: null,
+          trainingRoster: [], trainingRosterCursor: '', trainingRosterError: '' }),
       });
-      return Promise.all([
-        this.api.getTraining({ trainingId }),
-        this.api.listTrainingRegistrations({ trainingId }),
-      ]).then(([detail, roster]) => {
+
+      const rosterPromise = this.api.listTrainingRegistrations({ trainingId })
+        .catch(error => ({ ok: false, message: error.message || '报名名单加载失败' }));
+      return Promise.all([this.api.getTraining({ trainingId }), rosterPromise]).then(([detail, roster]) => {
         if (stale()) return;
+        const training = detail?.training;
         this.setData({
-          trainingDetailLoading: false,
-          trainingDetail: detail && detail.ok ? detail : null,
-          trainingDetailError: detail && detail.ok ? '' : ((detail && detail.message) || '训练详情读取失败'),
+          trainingDetailLoading: false, trainingDetailRefreshing: false,
+          trainingDetail: detail?.ok ? detail : null,
+          trainingDetailError: detail?.ok ? '' : (detail?.message || '训练详情读取失败'),
+          trainingCheckInTime: training?.checkInOpenAt && training?.checkInCloseAt
+            ? `${formatDateTime(training.checkInOpenAt)} 至 ${formatDateTime(training.checkInCloseAt)}` : '',
           trainingRoster: this.describeRoster(roster),
           trainingRosterCursor: roster?.hasMore ? roster.nextCursor : '',
           trainingRosterError: roster?.ok ? '' : (roster?.message || '报名名单加载失败'),
+          ...(detail?.ok && training ? { trainings: this.data.trainings.map(row =>
+            row.trainingId === trainingId ? this.describeTraining(training) : row) } : {}),
         });
-      }).catch((err) => {
+        if (detail?.ok) this.scheduleTrainingDetailRefresh(detail.refreshAfterMs, trainingId);
+      }).catch((error) => {
         if (stale()) return;
-        this.setData({ trainingDetailLoading: false, trainingDetailError: err.message || '训练详情读取失败' });
+        this.setData({ trainingDetailLoading: false, trainingDetailRefreshing: false,
+          trainingDetailError: error.message || '训练详情读取失败' });
       });
     },
 
@@ -406,7 +451,7 @@ module.exports = {
      */
     onRequestCheckIn() {
       const trainingId = this.data.openTrainingId;
-      if (!trainingId || !this.data.trainingDetail || this.data.groupBusy) return undefined;
+      if (!trainingId || !this.data.trainingDetail?.canCheckIn || this.data.groupBusy) return undefined;
       return this.writeSub(() => this.api.requestTrainingCheckIn({ trainingId }),
         '已提交签到，等待负责人确认', () => this.reloadTrainingDetail(trainingId));
     },
@@ -416,7 +461,9 @@ module.exports = {
       const trainingId = this.data.openTrainingId;
       const userId = event.currentTarget.dataset.userid;
       const revision = event.currentTarget.dataset.revision;
-      if (!trainingId || !userId || this.data.groupBusy) return undefined;
+      if (!trainingId || !userId || this.data.groupBusy || this.data.trainingDetail?.canConfirmCheckIns === false) {
+        return undefined;
+      }
       return this.writeSub(
         () => this.api.confirmTrainingCheckIn({ trainingId, userId, expectedRevision: revision }),
         '已确认签到', () => this.reloadTrainingDetail(trainingId));
@@ -424,9 +471,9 @@ module.exports = {
 
     /** 展开就地原因输入（退回 / 撤销都需要写原因，服务端强校验） */
     onStartApproval(event) {
-      const { userid: userId, kind } = event.currentTarget.dataset;
+      const { userid: userId, kind, revision } = event.currentTarget.dataset;
       if (!userId || (kind !== 'reject' && kind !== 'revoke')) return undefined;
-      return this.setData({ approvalAction: { userId, kind }, approvalReason: '', error: '' });
+      return this.setData({ approvalAction: { userId, kind, revision }, approvalReason: '', error: '' });
     },
 
     onApprovalReason(event) {
@@ -448,15 +495,19 @@ module.exports = {
       }
       const call = action.kind === 'reject' ? this.api.rejectTrainingCheckIn : this.api.revokeTrainingCheckIn;
       return this.writeSub(
-        () => call({ trainingId, userId: action.userId, reason }),
+        () => call({ trainingId, userId: action.userId, reason,
+          ...(Number.isInteger(action.revision) ? { expectedRevision: action.revision } : {}) }),
         action.kind === 'reject' ? '已退回该签到' : '已撤销确认',
         () => this.reloadTrainingDetail(trainingId))
         .then(saved => { if (saved) this.setData({ approvalAction: null, approvalReason: '' }); });
     },
 
     /** 详情内的写操作后：列表（人数 / 状态会变）与当前详情一起重拉 */
-    reloadTrainingDetail(trainingId) {
-      return Promise.all([this.loadTrainings(), this.loadTrainingDetail(trainingId)]);
+    async reloadTrainingDetail(trainingId) {
+      const list = this.loadTrainings();
+      if (this.data.openTrainingId !== trainingId) return list;
+      const [loaded] = await Promise.all([list, this.loadTrainingDetail(trainingId, { preserve: true })]);
+      return loaded;
     },
 
     /**

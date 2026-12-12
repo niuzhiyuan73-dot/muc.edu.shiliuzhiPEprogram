@@ -78,7 +78,7 @@ Page({
       association.setAssociation(row.target.association);
       this.setData({ focusMatchId: row.target.id, focusKey: `${row.target.association}:${row.target.id}`, themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
       if (typeof wx !== 'undefined' && wx.pageScrollTo) wx.pageScrollTo({ scrollTop: 0, duration: 180 });
-    } else openSportsTarget(row.target);
+    } else return openSportsTarget(row.target);
   },
   onCloseMatch() { this.setData({ focusMatchId: '' }); return this.refresh(false); },
   onRetry() { return this.refresh(false); },

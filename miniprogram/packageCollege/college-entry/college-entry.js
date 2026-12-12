@@ -23,7 +23,7 @@
  */
 
 const { loadCollegeEntryView } = require('../services/school-college-view.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const schoolSession = require('../../services/school-session.js');
 const associationScope = require('../../services/association-scope.js');
 const space = require('../../services/association-space.js');
@@ -40,6 +40,7 @@ Page({
     error: '',
     /** 当前协会的主题类，挂在页面根节点上 */
     themeClass: '',
+    themeStyle: '',
     /** 提交中，防止连点重复提交 */
     submitting: false,
     /** 视图模型，形状见 services/college-view.js */
@@ -131,12 +132,13 @@ Page({
         selectorOpen: false,
         remark: view.remark,
         themeClass: currentThemeClass(),
+        themeStyle: currentThemeStyle(),
       });
     } catch (err) {
       if (request !== this.loadRequest) return;
       console.error('[college-entry] 加载失败', err);
       this.loaded = true;
-      this.setData({ loading: false, view: {}, memberIds: [], error: '名单页加载失败，请返回重试', themeClass: currentThemeClass() });
+      this.setData({ loading: false, view: {}, memberIds: [], error: '名单页加载失败，请返回重试', themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     }
   },
 

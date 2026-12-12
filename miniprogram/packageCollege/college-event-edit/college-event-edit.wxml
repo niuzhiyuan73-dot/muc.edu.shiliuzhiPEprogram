@@ -3,7 +3,7 @@
   发布学院赛
   表单的校验在 services/college-event.js，这里只渲染，并把用户的操作交回去。
 -->
-<view class="page-container {{themeClass}}">
+<view class="page-container {{themeClass}}" style="{{themeStyle}}">
   <template is="form-error-summary" data="{{formErrorItems}}" />
 
   <!-- 没有发布权时不给表单：填完再被拒，比一开始就说清楚糟得多 -->
@@ -23,7 +23,11 @@
            一次发起只能落在一个项目上 -->
       <view wx:if="{{projectName}}" class="field-row">
         <view class="field-label">所属项目</view>
-        <view class="field-static">{{projectName}} · 石榴籽杯</view>
+        <view class="field-static">{{projectName}} · 石榴籽杯<text wx:if="{{isRankingOnly}}"> · 名次公示</text></view>
+      </view>
+      <view wx:if="{{canReusePrevious}}" class="field-row">
+        <view class="field-label">历史模板</view>
+        <view class="btn btn-outline" bindtap="onReusePrevious">复用上次配置</view>
       </view>
 
       <view class="field-row">
@@ -38,7 +42,8 @@
       </view>
       <view wx:if="{{errors.title}}" id="form-title" class="field-error">{{errors.title}}</view>
 
-      <!-- 小项序列：默认一项，管理员点「+」逐项加，行号即出场顺序 -->
+      <!-- 小项序列：默认一项，管理员点「+」逐项加，行号即出场顺序（名次公示型跳过） -->
+      <block wx:if="{{!isRankingOnly}}">
       <view class="field-row field-row-top">
         <view class="field-label">比赛小项</view>
         <view class="leg-list">
@@ -72,6 +77,7 @@
         <switch checked="{{form.allowMultiEntry}}" bindchange="onToggleMultiEntry" color="#2f7d4f" />
       </view>
       <view class="field-hint">打开后同一队员可参加本场学院赛的多个小项</view>
+      </block>
     </view></view>
 
     <!-- ========== 人数与判分 ========== -->
@@ -103,6 +109,7 @@
       <view wx:if="{{errors.rosterMax}}" id="form-rosterMax" class="field-error">{{errors.rosterMax}}</view>
       <view class="field-hint">每院名单须落在 {{rosterHardMin}}–{{rosterHardMax}} 人之间，且最少不得大于最多</view>
 
+      <block wx:if="{{!isRankingOnly}}">
       <view class="field-row">
         <view class="field-label">场地数</view>
         <input
@@ -136,6 +143,7 @@
         <view class="field-hint">打满全部小项后：按小场胜场差，或按累计局分净胜分高低定胜负</view>
       </block>
       <view wx:else class="field-hint">先赢下指定场数小项的一方获胜，无需再比净胜</view>
+      </block>
     </view></view>
 
     <!-- ========== 时间与场地 ========== -->

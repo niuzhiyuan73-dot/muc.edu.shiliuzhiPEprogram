@@ -407,7 +407,11 @@ Page({
     const { eventId, association, eventKind } = event.currentTarget.dataset;
     if (!eventId) return undefined;
     this.switchTo(association);
-    const path = eventKind === 'team' ? '/packageTeam/team-event-detail/team-event-detail' : '/packageEvent/event-detail/event-detail';
+    const path = eventKind === 'team'
+      ? '/packageTeam/team-event-detail/team-event-detail'
+      : (eventKind === 'college'
+        ? '/packageCollege/college-event-detail/college-event-detail'
+        : '/packageEvent/event-detail/event-detail');
     return wx.navigateTo({ url: `${path}?eventId=${encodeURIComponent(eventId)}` });
   },
 

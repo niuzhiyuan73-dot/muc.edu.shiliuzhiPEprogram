@@ -22,7 +22,7 @@ const { loadCollegeEntryReviewView } = require('../services/school-college-view.
 const { isMockNow } = require('../../services/runtime-mode.js');
 // 审核动作与入会审核共用同一套取值，直接复用，免得两处各写一份字符串
 const { REVIEW_ACTION } = require('../../shared/services/member-review.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const schoolSession = require('../../services/school-session.js');
 const associationScope = require('../../services/association-scope.js');
 const space = require('../../services/association-space.js');
@@ -39,6 +39,7 @@ Page({
     error: '',
     /** 当前协会的主题类，挂在页面根节点上 */
     themeClass: '',
+    themeStyle: '',
     /** 视图模型，形状见 services/college-view.js */
     view: {},
     /** 开发期标注模拟数据 */
@@ -113,11 +114,11 @@ Page({
       // （见 utils/route-query.js）。解析只做一次，之后读写与跳转都用它。
       if (view.eventId) this.eventId = view.eventId;
       this.loaded = true;
-      this.setData({ loading: false, error: '', view, themeClass: currentThemeClass() });
+      this.setData({ loading: false, error: '', view, themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     } catch (err) {
       console.error('[college-entry-review] 加载失败', err);
       this.loaded = true;
-      this.setData({ loading: false, error: '名单审核页加载失败，请返回重试', themeClass: currentThemeClass() });
+      this.setData({ loading: false, error: '名单审核页加载失败，请返回重试', themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     }
   },
 

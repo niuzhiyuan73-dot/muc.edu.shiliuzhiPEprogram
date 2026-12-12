@@ -25,7 +25,7 @@ const { buildPickerRows, pickerEmptyText } = require('../../services/match-entry
 const { watchLiveScores } = require('../../services/live-watch.js');
 const { applyLiveTies } = require('../../services/live-view.js');
 const { isMockNow } = require('../../services/runtime-mode.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const schoolSession = require('../../services/school-session.js');
 const associationScope = require('../../services/association-scope.js');
 const space = require('../../services/association-space.js');
@@ -42,6 +42,7 @@ Page(withDetailExperience({
     error: '',
     /** 当前协会的主题类，挂在页面根节点上 */
     themeClass: '',
+    themeStyle: '',
     /** 视图模型，形状见 services/college-view.js */
     view: {},
     /** 开发期标注模拟数据 */
@@ -178,6 +179,7 @@ Page(withDetailExperience({
         seeds,
         seedRows: buildSeedRows(approved, seeds),
         themeClass: currentThemeClass(),
+        themeStyle: currentThemeStyle(),
       });
       // 首屏若已有正在计分的小场（读接口已带上 live），才挂轮询取增量
       this.syncLiveWatch();
@@ -185,7 +187,7 @@ Page(withDetailExperience({
       if (stale()) return;
       console.error('[college-event-detail] 加载失败', err);
       this.loaded = true;
-      this.setData({ loading: false, error: '学院赛详情页加载失败，请返回重试', themeClass: currentThemeClass() });
+      this.setData({ loading: false, error: '学院赛详情页加载失败，请返回重试', themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     }
   },
 
@@ -298,7 +300,7 @@ Page(withDetailExperience({
       return undefined;
     }
 
-    this.showToast('赛事已开始，请各学院提交排阵', 'success');
+    this.showToast(this.data.view.isRankingOnly ? '赛事已开始，可录入名次' : '赛事已开始，请各学院提交排阵', 'success');
     return this.refresh();
   },
 

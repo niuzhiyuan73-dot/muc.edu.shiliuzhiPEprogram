@@ -473,6 +473,12 @@ function attachSchoolRepository(repo, io, inTx) {
   for (const key of SCHOOL_ONLY) {
     repo[key].listBySchool = (schoolId) => io.query(key, { schoolId: String(schoolId || '') });
   }
+  if (repo.schoolAssociations) {
+    repo.schoolAssociations.listBySchool = (schoolId) => {
+      if (inTx) throw new Error('事务内不允许按校列举协会配置，请改用 getById');
+      return io.query('schoolAssociations', { schoolId: String(schoolId || '') });
+    };
+  }
   for (const key of MEET_COLLECTIONS) {
     repo[key].listBySchool = (schoolId) => io.query(key, { schoolId: String(schoolId || '') });
   }

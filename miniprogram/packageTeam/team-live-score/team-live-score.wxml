@@ -1,4 +1,4 @@
-<view class="page-container {{themeClass}}">
+<view class="page-container {{themeClass}}" style="{{themeStyle}}">
   <view wx:if="{{loading}}" class="hint">正在恢复计分台…</view>
   <view wx:elif="{{error}}" class="hint"><text>{{error}}</text><button bindtap="onReload">重新载入</button></view>
   <block wx:elif="{{live}}">

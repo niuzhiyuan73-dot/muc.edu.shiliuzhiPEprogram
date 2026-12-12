@@ -50,6 +50,7 @@
           wx:for="{{associations}}"
           wx:key="id"
           class="assoc-item {{item.themeClass}} {{item.active ? 'is-active' : ''}}"
+          style="{{item.themeStyle}}"
           data-association="{{item.id}}"
           bindtap="onChooseAssociation"
         >

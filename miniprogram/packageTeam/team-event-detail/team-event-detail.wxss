@@ -592,3 +592,11 @@
   font-size: var(--font-caption);
   line-height: 1.6;
 }
+.entry-search-bar { margin-bottom: 12rpx; }
+.entry-search-input { height: 68rpx; padding: 0 20rpx; border-radius: 10rpx; background: var(--color-bg-subtle, #f5f6f8); font-size: var(--font-sm); }
+.entry-more-btn { margin-top: 16rpx; text-align: center; }
+.set-score-hint { font-size: var(--font-xs); color: var(--color-text-secondary); margin-bottom: 10rpx; text-align: center; }
+.set-row { display: flex; align-items: center; justify-content: center; gap: 12rpx; margin-bottom: 10rpx; }
+.set-label { width: 100rpx; font-size: var(--font-xs); color: var(--color-text-secondary); }
+.set-input { width: 110rpx; height: 64rpx; text-align: center; border-radius: 8rpx; background: var(--color-bg-subtle, #f5f6f8); font-size: var(--font-sm); }
+.set-ops { display: flex; justify-content: center; gap: 16rpx; margin-bottom: 12rpx; }

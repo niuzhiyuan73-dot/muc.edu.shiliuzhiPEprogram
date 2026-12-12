@@ -38,21 +38,24 @@ const {
   ROSTER_LIMITS,
   DEFAULT_ALLOW_MULTI_ENTRY,
   COURT_LIMITS,
+  EVENT_FORMAT,
 } = require('../../shared/utils/constants.js');
 const {
   TITLE_MAX,
   DESCRIPTION_MAX,
   LOCATION_MAX,
   LEG_PLAN_MAX,
+  cloneCollegeEventDraft,
 } = require('../../shared/services/college-event.js');
+const { resolveRouteId } = require('../../utils/route-query.js');
 const { canPublishCollegeEvent } = require('../services/school-college-view.js');
 const { isMockNow } = require('../../services/runtime-mode.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const schoolSession = require('../../services/school-session.js');
 const associationScope = require('../../services/association-scope.js');
 const space = require('../../services/association-space.js');
 const identity = require('../../services/school-identity.js');
-const { getAssociation } = require('../../shared/utils/associations.js');
+const { getAssociation, isCustomAssociationId } = require('../../shared/utils/associations.js');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 
 /** 生成一次提交的请求编号：时间戳 + 随机后缀，满足服务端的编号字符集要求 */
@@ -119,9 +122,14 @@ Page(withFormExperience({
     isMock: false,
     /** 当前协会的主题类，挂在页面根节点上 */
     themeClass: '',
+    themeStyle: '',
 
-    /** 所属项目（石榴籽杯的三个球类之一）：由进入时选定的项目决定，表单内不可改 */
+    /** 所属项目（石榴籽杯项目之一）：由进入时选定的项目决定，表单内不可改 */
     projectName: '',
+    /** 是否为轻量名次公示型（无需小项序列 / 胜负算法 / 场地数） */
+    isRankingOnly: false,
+    /** 是否存在可复用的历史场次 */
+    canReusePrevious: false,
 
     /** 没有发布权时的原因，非空就在页面上顶掉整张表单 */
     blockReason: '',
@@ -153,6 +161,7 @@ Page(withFormExperience({
 
     /** 表单本体。tieAlgo 初值为默认算法，但净胜口径随算法显隐 */
     form: {
+      format: EVENT_FORMAT.SINGLE_ELIM,
       title: '',
       description: '',
       // 默认摆一项（男单）：大场至少有得打，管理员再按需加
@@ -187,6 +196,18 @@ Page(withFormExperience({
     // 石榴籽杯首页带项目进来：直接锁定到该项目，避免落到全局默认协会。
     // 关键兜底——用户不经杯赛首页、直接从小程序码 / 分享链接进发布页时，
     // 全局当前协会可能仍是别的球类，必须按参数强制归属，否则会发到错误的项目。
+    const requested = query.projectId || associationScope.getAssociation();
+    if (isCustomAssociationId(requested)) {
+      this.setData({ blockReason: '正在读取项目配置…' });
+      try {
+        await identity.ensureSchoolProject({
+          schoolId: schoolSession.getSchoolId() || LEGACY_SCHOOL_ID, association: requested,
+        });
+      } catch (err) {
+        this.setData({ blockReason: err.message || '读取项目配置失败，请重新进入' });
+        return;
+      }
+    }
     this.applyProjectFromQuery(query);
     const scope = this.currentScope();
     this.scope = scope;
@@ -209,11 +230,30 @@ Page(withFormExperience({
       console.error('[college-event-edit] 发布权探针失败', err);
     }
 
+    const isRankingOnly = this.isRankingOnlyProject(scope.association, query);
     this.setData({
       blockReason: this.describeBlock(allowed, session),
       themeClass: currentThemeClass(),
+      themeStyle: currentThemeStyle(),
       projectName: this.projectNameOf(scope.association),
+      isRankingOnly,
+      'form.format': isRankingOnly ? EVENT_FORMAT.RANKING_ONLY : EVENT_FORMAT.SINGLE_ELIM,
     });
+
+    if (query && (query.reuseEventId || query.reuseLatest === '1')) {
+      await this.loadReuseDraft(scope, query.reuseEventId ? String(query.reuseEventId) : '');
+    } else if (allowed) {
+      try {
+        const latest = await space.forScope(scope).listCollegeEvents({ limit: 1, latestPublished: true });
+        if (latest && latest.ok && Array.isArray(latest.events) && latest.events.length > 0) {
+          const picked = this.pickLatestEvent(latest.events);
+          this.latestReuseEventId = picked ? picked.eventId : latest.events[0].eventId;
+          this.setData({ canReusePrevious: Boolean(this.latestReuseEventId) });
+        }
+      } catch (_err) {
+        // 最小桩或离线忽略复用探测
+      }
+    }
 
     // 小组清单（报名资格勾选用，B6）。读不到就保持空清单，提交端由服务端校验把关。
     try {
@@ -251,6 +291,92 @@ Page(withFormExperience({
     } catch (err) {
       return '';
     }
+  },
+
+  isRankingOnlyProject(associationId, query = {}) {
+    if (!isCustomAssociationId(associationId) && query && query.format === EVENT_FORMAT.RANKING_ONLY) return true;
+    try {
+      const assoc = getAssociation(associationId);
+      return assoc.engineType === 'ranking_only' || assoc.defaultCollegeFormat === EVENT_FORMAT.RANKING_ONLY;
+    } catch (_err) {
+      return false;
+    }
+  },
+
+  applyClonedDraft(source) {
+    const draft = cloneCollegeEventDraft(source);
+    const isRankingOnly = draft.format === EVENT_FORMAT.RANKING_ONLY || this.data.isRankingOnly;
+    const legPlan = draft.legPlan.length > 0 ? draft.legPlan : [DEFAULT_LEG_VALUE];
+    const tieAlgoIdx = Math.max(0, TIE_ALGOS.indexOf(draft.tieAlgo));
+    const tieNetIdx = Math.max(0, TIE_NET_MODES.indexOf(draft.tieNetMode));
+    this.setData({
+      isRankingOnly,
+      legRows: buildLegRows(legPlan),
+      tieAlgoIndex: tieAlgoIdx,
+      tieNetModeIndex: tieNetIdx,
+      form: {
+        ...this.data.form,
+        format: isRankingOnly ? EVENT_FORMAT.RANKING_ONLY : EVENT_FORMAT.SINGLE_ELIM,
+        description: draft.description,
+        legPlan,
+        allowMultiEntry: draft.allowMultiEntry,
+        rosterMin: draft.rosterMin,
+        rosterMax: draft.rosterMax,
+        tieAlgo: draft.tieAlgo,
+        tieNetMode: draft.tieNetMode,
+        location: draft.location,
+        courtCount: draft.courtCount,
+      },
+      errors: {},
+      errorText: '',
+    });
+  },
+
+  pickLatestEvent(events) {
+    const list = Array.isArray(events) ? events.slice() : [];
+    if (list.length === 0) return null;
+    list.sort((a, b) => {
+      const ta = Date.parse(a.publishTime || a.createdAt || a.startTime || '') || 0;
+      const tb = Date.parse(b.publishTime || b.createdAt || b.startTime || '') || 0;
+      return tb - ta;
+    });
+    return list[0];
+  },
+
+  async loadReuseDraft(scope, rawEventId) {
+    try {
+      const client = space.forScope(scope);
+      let targetId = '';
+      if (rawEventId) {
+        const resolved = await resolveRouteId(rawEventId, async (candidate) => {
+          const res = await client.getCollegeEvent({ eventId: candidate });
+          return res && res.ok && res.event ? res : null;
+        });
+        if (resolved && resolved.result && resolved.result.event) {
+          this.applyClonedDraft(resolved.result.event);
+          return;
+        }
+        targetId = rawEventId;
+      }
+      const list = await client.listCollegeEvents({ limit: 1, latestPublished: true });
+      const latest = list && list.ok ? this.pickLatestEvent(list.events) : null;
+      const pickId = (latest && latest.eventId) || targetId;
+      if (!pickId) return;
+      const detail = await client.getCollegeEvent({ eventId: pickId });
+      if (detail && detail.ok && detail.event) {
+        this.applyClonedDraft(detail.event);
+      } else if (latest) {
+        this.applyClonedDraft(latest);
+      }
+    } catch (_err) {
+      // 复用失败时保留默认空表单
+    }
+  },
+
+  async onReusePrevious() {
+    const scope = this.scope || this.currentScope();
+    await this.loadReuseDraft(scope, this.latestReuseEventId || '');
+    this.showToast('已复用上次赛事配置');
   },
 
   /** 不能发布的原因。能发布时返回空串 */

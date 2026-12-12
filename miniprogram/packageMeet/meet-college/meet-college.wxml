@@ -46,13 +46,19 @@
     <view wx:if="{{canManage}}" class="card meet-row">
       <view class="meet-row-head">
         <view class="meet-row-main">
-          <view class="meet-row-name">{{collegeName || collegeId}} · 学院部长</view>
-          <view class="meet-row-meta">{{currentLead ? currentLead.name + '（可在下方任命改派）' : '未任命，学院无法自主提交名单'}}</view>
+          <view class="meet-row-name">{{collegeName || collegeId}} · 学院部长 / 总领队</view>
+          <view class="meet-row-meta">{{currentLead ? currentLead.name + '（' + (currentLead.scopesText || '仅运动会') + '）' : '未任命，学院无法自主提交名单'}}</view>
         </view>
         <view class="meet-actions">
           <view class="meet-btn is-primary" bindtap="onAppointLead">{{leadOpen ? '收起' : (currentLead ? '更换部长' : '任命部长')}}</view>
+          <view wx:if="{{currentLead}}" class="meet-btn" bindtap="onSaveLeadScopes">保存范围</view>
           <view wx:if="{{currentLead}}" class="meet-btn" bindtap="onRevokeLead">撤销</view>
         </view>
+      </view>
+      <view class="meet-scopes">
+        <text class="meet-scope-label">授权范围：</text>
+        <view class="meet-scope-chip {{leadScopeMeet ? 'is-on' : ''}}" bindtap="onToggleLeadScopeMeet">{{leadScopeMeet ? '✓ ' : ''}}运动会</view>
+        <view class="meet-scope-chip {{leadScopeCup ? 'is-on' : ''}}" bindtap="onToggleLeadScopeCup">{{leadScopeCup ? '✓ ' : ''}}石榴籽杯（无协会项目）</view>
       </view>
 
       <view wx:if="{{leadOpen}}" class="meet-pool">

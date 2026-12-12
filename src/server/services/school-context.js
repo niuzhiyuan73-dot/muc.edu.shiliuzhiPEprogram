@@ -2,6 +2,9 @@
 const {
   schoolScope, schoolAssociationKey, schoolMemberKey, schoolRoleKey, schoolMembershipKey,
 } = require('../../shared/utils/school.js');
+const { meetCollegeLeadKey } = require('../../shared/utils/meet-scope.js');
+const { getBuiltinAssociation } = require('../../shared/associations/registry.js');
+const { ASSOCIATION_KIND, resolveAssociationConfig } = require('../../shared/associations/custom.js');
 const contextCache = require('./context-cache.js');
 
 /**
@@ -60,6 +63,12 @@ async function buildSchoolContext({
     err.code = 'ASSOCIATION_DISABLED';
     throw err;
   }
+  const associationConfig = resolveAssociationConfig(target.association, schoolAssociation, getBuiltinAssociation);
+  if (!associationConfig) {
+    const err = new Error('该校尚未启用此协会');
+    err.code = 'ASSOCIATION_DISABLED';
+    throw err;
+  }
   let member = null;
   let role = null;
   let membership = null;
@@ -77,12 +86,24 @@ async function buildSchoolContext({
     }
   }
   const owned = (doc) => doc && doc.schoolId === target.schoolId && doc.userId === actor._id ? doc : null;
+  const ownedMember = owned(member);
+  let cupCollegeLead = null;
+  if (associationConfig.kind === ASSOCIATION_KIND.CUP_ONLY && actor && ownedMember
+    && ownedMember.status === 'active' && ownedMember.collegeId && repo.sportsMeetCollegeLeads) {
+    const rawLead = await repo.sportsMeetCollegeLeads.getById(
+      meetCollegeLeadKey(target.schoolId, ownedMember.collegeId),
+    );
+    if (rawLead && rawLead.schoolId === target.schoolId && rawLead.collegeId === ownedMember.collegeId) {
+      cupCollegeLead = rawLead;
+    }
+  }
   // openId 供注册平台账号（M3-d）取用：尚无账号时只能凭微信身份开户，actorId 还不存在。
   // 云端按 OpenID 解析 actor；模拟端按 actorId 解析，回填该账号的 openId 以对齐语义。
   const resolvedOpenId = openId || (actor && actor.openId) || '';
   const docs = { actor, openId: resolvedOpenId, actorId: actor ? actor._id : '',
-    school, schoolAssociation, schoolMember: owned(member), schoolRole: owned(role),
-    membership: owned(membership) && membership.association === target.association ? membership : null };
+    school, schoolAssociation, associationConfig, schoolMember: ownedMember, schoolRole: owned(role),
+    membership: owned(membership) && membership.association === target.association ? membership : null,
+    cupCollegeLead };
   if (cacheable) contextCache.set(cacheKey, docs, readStartedAt);
   return Object.freeze({ repo, ...target, now, ...docs });
 }

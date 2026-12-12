@@ -280,6 +280,7 @@ async function loadCollegeEntryView(eventId, options = {}) {
     statusLabel: found ? event.statusLabel || '未知状态' : '',
     college,
     collegeId,
+    isRankingOnly: Boolean(found && (event.isRankingOnly || event.format === 'ranking_only')),
     collegeOptions: submittable.map(id => ({ collegeId: id, name: nameById.get(id) || id })),
     collegeIndex: Math.max(0, submittable.indexOf(collegeId)),
     legPlanText: found ? event.legPlanText : '',
@@ -418,6 +419,7 @@ async function loadCollegeEventDetailView(eventId, options = {}) {
   const isSignup = event.status === COLLEGE_EVENT_STATUS.SIGNUP;
   const isReady = event.status === COLLEGE_EVENT_STATUS.READY;
   const isOngoing = event.status === COLLEGE_EVENT_STATUS.ONGOING;
+  const isRankingOnly = Boolean(event.isRankingOnly || event.format === 'ranking_only');
   const approvedColleges = approvedCollegesOf(entries);
 
   // 大场行：在服务端已算好的 buildTieRow 之上补「我能不能排阵 / 该显示什么按钮」。
@@ -479,6 +481,7 @@ async function loadCollegeEventDetailView(eventId, options = {}) {
       college: item.college || '',
       placement: Number(item.placement),
       placementText: formatPlacementText(item.placement),
+      scoreText: item.scoreText || '',
     }));
 
   return {
@@ -493,6 +496,7 @@ async function loadCollegeEventDetailView(eventId, options = {}) {
     isReady,
     isOngoing,
     isFinished: event.status === COLLEGE_EVENT_STATUS.FINISHED,
+    isRankingOnly,
     legPlanText: event.legPlanText,
     rosterText: event.rosterText,
     startTimeText: event.startTimeText,
@@ -501,7 +505,7 @@ async function loadCollegeEventDetailView(eventId, options = {}) {
     tieAlgoLabel: event.tieAlgoLabel,
     tieNetModeLabel: event.tieNetModeLabel,
     canManage,
-    canDraw: isSignup && canManage,
+    canDraw: !isRankingOnly && isSignup && canManage,
     canSubmitEntry: Boolean(eventDto.canSubmitEntry),
     approvedColleges,
     hasApprovedColleges: approvedColleges.length > 0,
@@ -510,10 +514,12 @@ async function loadCollegeEventDetailView(eventId, options = {}) {
     drawPairsText: draw ? firstRoundPairsTextOf(draw) : '',
     drawSeedsText: draw && asArray(draw.seeds).length > 0 ? draw.seeds.join('、') : '未指定种子',
     drawByesText: draw && asArray(draw.byes).length > 0 ? `轮空：${draw.byes.join('、')}` : '',
-    canStartEvent: isReady && canManage,
+    canStartEvent: (isRankingOnly ? isSignup : isReady) && canManage,
     ties: liveTies,
     hasTies: liveTies.length > 0,
-    tiesEmptyNote: '本轮还没有大场',
+    tiesEmptyNote: isRankingOnly
+      ? '名次公示型赛事无需对阵抽签，审核锁定名单后直接录入学院名次'
+      : '本轮还没有大场',
     currentRound: Number(event.currentRound) || 0,
     approvedCount: approvedColleges.length,
     canFinish: isOngoing && canManage,
@@ -860,6 +866,7 @@ async function loadCollegePlacementView(eventId, options = {}) {
     title: found ? event.title || '' : '',
     statusLabel: found ? event.statusLabel || '未知状态' : '',
     isFinished: found && event.status === COLLEGE_EVENT_STATUS.FINISHED,
+    isRankingOnly: Boolean(found && (event.isRankingOnly || event.format === 'ranking_only')),
     startTimeText: found ? event.startTimeText : '',
     location: found ? event.location || '' : '',
     legPlanText: found ? event.legPlanText : '',
@@ -886,11 +893,15 @@ async function loadCollegePlacementView(eventId, options = {}) {
   const recorded = new Map(
     asArray(event.results).map(row => [row.college, String(row.placement)])
   );
+  const recordedScore = new Map(
+    asArray(event.results).map(row => [row.college, row.scoreText || ''])
+  );
   const rows = entries
     .filter(entry => entry.status === COLLEGE_ENTRY_STATUS.APPROVED)
     .map(entry => ({
       college: entry.college,
       placementText: recorded.get(entry.college) || '',
+      scoreText: recordedScore.get(entry.college) || '',
     }));
 
   return {

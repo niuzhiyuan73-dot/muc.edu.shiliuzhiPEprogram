@@ -15,7 +15,9 @@
 const space = require('../../services/association-space.js');
 const associationScope = require('../../services/association-scope.js');
 const schoolSession = require('../../services/school-session.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const identity = require('../../services/school-identity.js');
+const { isCustomAssociationId, isKnownAssociation } = require('../../shared/utils/associations.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 const { CUP_MODE } = require('../../shared/utils/constants.js');
 const { eventFormConfigOf } = require('../services/team-event-form-view.js');
@@ -35,6 +37,7 @@ Page({
     loading: true,
     error: '',
     themeClass: '',
+    themeStyle: '',
     /** 赛事行 */
     events: [],
     canManage: false,
@@ -60,12 +63,13 @@ Page({
     isCollegeCup: false,
   },
 
-  onLoad(query = {}) {
+  async onLoad(query = {}) {
+    this.unloaded = false;
     const schoolId = schoolSession.getSchoolId() || LEGACY_SCHOOL_ID;
     // 从杯赛页带项目进来时，先把它写成当前协会，避免沿用上一次留下的协会
     if (query.projectId) {
       try {
-        const app = getApp();
+        const app = typeof getApp === 'function' ? getApp() : null;
         if (app && typeof app.setAssociation === 'function') app.setAssociation(String(query.projectId));
         else associationScope.setAssociation(String(query.projectId));
       } catch (err) {
@@ -74,11 +78,26 @@ Page({
     }
     const association = associationScope.getAssociation();
     this.scope = { schoolId, association };
+    this.reuseEventId = query.reuseEventId ? String(query.reuseEventId) : '';
+    this.reuseLatest = query.reuseLatest === '1';
     const cupMode = query.cupMode === CUP_MODE.COLLEGE ? CUP_MODE.COLLEGE : '';
+    if (isCustomAssociationId(association) && !isKnownAssociation(association)) {
+      this.setData({ loading: true, error: '', themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
+      try {
+        await identity.ensureSchoolProject({ schoolId, association });
+      } catch (err) {
+        if (!this.unloaded) {
+          this.setData({ loading: false, error: (err && err.message) || '读取项目配置失败，请重试' });
+        }
+        return undefined;
+      }
+      if (this.unloaded) return undefined;
+    }
     const form = eventFormConfigOf(association);
     const presetIndex = Math.max(0, form.presets.findIndex(item => item.key === form.defaultPresetKey));
     this.setData({
       themeClass: currentThemeClass(),
+      themeStyle: currentThemeStyle(),
       eventFormMode: form.mode,
       isFootball: form.mode === 'football',
       presetOptions: form.presets,
@@ -93,21 +112,53 @@ Page({
     return this.refresh();
   },
 
+  onUnload() {
+    this.unloaded = true;
+  },
+
   async refresh() {
     this.setData({ loading: true, error: '' });
     try {
       // 从石榴籽杯进来时只列学院赛：页签语义是「本杯赛的赛事」，不是全协会赛事。
       const result = await space.forScope(this.scope)
         .listTeamEvents(this.data.cupMode ? { cupMode: this.data.cupMode } : {});
+      if (this.unloaded) return undefined;
       if (!result.ok) {
         this.setData({ loading: false, error: result.message || '赛事列表加载失败' });
         return undefined;
       }
-      this.setData({
+      const events = result.events || [];
+      const patch = {
         loading: false,
-        events: result.events || [],
+        events,
         canManage: result.canManage === true,
-      });
+      };
+      if ((this.reuseEventId || this.reuseLatest) && events.length > 0) {
+        let wantedId = this.reuseEventId;
+        if (wantedId) {
+          try {
+            if (!events.some(item => item.eventId === wantedId)) {
+              const decoded = decodeURIComponent(wantedId);
+              if (decoded && events.some(item => item.eventId === decoded)) wantedId = decoded;
+            }
+          } catch (_err) { /* ignore malformed URI */ }
+        }
+        const byTimeDesc = events.slice().sort((a, b) => (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0));
+        const target = (wantedId ? events.find(item => item.eventId === wantedId) : null) || byTimeDesc[0];
+        this.reuseEventId = '';
+        this.reuseLatest = false;
+        if (target) {
+          const fIdx = FORMAT_OPTIONS.findIndex(opt => opt.value === target.format);
+          if (fIdx >= 0) patch.formatIndex = fIdx;
+          const pKey = target.rules && target.rules.presetKey;
+          const pIdx = pKey ? this.data.presetOptions.findIndex(opt => opt.key === pKey) : -1;
+          if (pIdx >= 0) patch.presetIndex = pIdx;
+          if (target.format === 'single_elim' && target.placementMode === 'top8') {
+            patch.placementTop8 = true;
+          }
+        }
+      }
+      this.setData(patch);
       return undefined;
     } catch (err) {
       console.error('[team-event-list] 加载失败', err);

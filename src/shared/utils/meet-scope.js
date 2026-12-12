@@ -296,6 +296,39 @@ const MEET_COLLEGE_LEAD_STATUS = Object.freeze({
   REVOKED: 'revoked',
 });
 
+/** 学院总领队 / 学院部长可授权的业务范围（存量记录缺省仅 ['meet']）。 */
+const COLLEGE_LEAD_SCOPE = Object.freeze({
+  MEET: 'meet',
+  CUP: 'cup',
+});
+const DEFAULT_COLLEGE_LEAD_SCOPES = Object.freeze([COLLEGE_LEAD_SCOPE.MEET]);
+const VALID_COLLEGE_LEAD_SCOPES = new Set(Object.values(COLLEGE_LEAD_SCOPE));
+
+/**
+ * 归一化学院部长/总领队授权范围。
+ * 存量无 scopes 字段的记录按 ['meet'] 处理，绝不隐式放开石榴籽杯权限。
+ * 显式传入非法值时返回 null。
+ */
+function normalizeCollegeLeadScopes(input) {
+  if (input === undefined || input === null) return DEFAULT_COLLEGE_LEAD_SCOPES.slice();
+  if (!Array.isArray(input)) return null;
+  const normalized = [];
+  for (const raw of input) {
+    const scope = String(raw || '').trim();
+    if (!VALID_COLLEGE_LEAD_SCOPES.has(scope)) return null;
+    if (!normalized.includes(scope)) normalized.push(scope);
+  }
+  return normalized.length > 0 ? normalized : null;
+}
+
+/** 授权记录是否有效且包含目标业务范围（'meet' 或 'cup'）。 */
+function hasCollegeLeadScope(leadDoc, scope = COLLEGE_LEAD_SCOPE.MEET) {
+  if (!leadDoc || leadDoc.status !== MEET_COLLEGE_LEAD_STATUS.ACTIVE) return false;
+  if (typeof leadDoc.userId !== 'string' || !leadDoc.userId) return false;
+  const scopes = normalizeCollegeLeadScopes(leadDoc.scopes);
+  return Array.isArray(scopes) && scopes.includes(scope);
+}
+
 /**
  * 学院部长授权主键：**按学校 + 学院**，不含届次。
  *
@@ -327,6 +360,10 @@ module.exports = {
   MEET_INTEREST_STATUS,
   MEET_ENTRY_STATUS,
   MEET_COLLEGE_LEAD_STATUS,
+  COLLEGE_LEAD_SCOPE,
+  DEFAULT_COLLEGE_LEAD_SCOPES,
+  normalizeCollegeLeadScopes,
+  hasCollegeLeadScope,
   MEET_EVENT_STATUS,
   MEET_ENTRY_MAX_MEMBERS,
   isEventAlive,

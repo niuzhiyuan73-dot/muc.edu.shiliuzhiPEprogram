@@ -13,8 +13,8 @@ function teamSportStrategy(sportFormat) {
   return toLegacyStrategy(getSportAdapter(sportFormat));
 }
 
-function teamSportStrategyFor(associationId, event = null) {
-  return toLegacyStrategy(getSportAdapterFor(associationId, event));
+function teamSportStrategyFor(associationOrCtx, event = null) {
+  return toLegacyStrategy(getSportAdapterFor(associationOrCtx, event));
 }
 
 module.exports = { teamSportStrategy, teamSportStrategyFor };

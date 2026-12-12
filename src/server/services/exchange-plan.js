@@ -50,8 +50,8 @@ const {
 const { eventMatchKey, planGroupDraw, normalizeGroupCount, normalizeAdvancePerGroup } = require('../../shared/services/draw.js');
 const { planStageMatches, derivePlacements, findDependentMatches } = require('../../shared/services/format-plan.js');
 
-/** 合法赛制集合（与普通赛事同一枚举） */
-const VALID_FORMATS = Object.values(EVENT_FORMAT);
+/** 合法赛制集合（名次公示为学院赛专属，不开放给跨校邀请赛） */
+const VALID_FORMATS = Object.values(EVENT_FORMAT).filter(fmt => fmt !== EVENT_FORMAT.RANKING_ONLY);
 
 /**
  * 单场跨校比赛的记录键。

@@ -86,7 +86,8 @@ const ACTION_READ_COST = Object.freeze({
   // 录分入口已改窄查
   getSchoolMatchEntryContext: 5,
   getMySportsDashboard: 20,
-  getSchoolHomeSummary: 8,
+  getSchoolHomeSummary: 12,
+  listSchoolAssociations: 2,
   // 赛事 / 比赛分页下推；训练列表仍为范围扫描
   listSchoolEvents: 2,
   listCollegeEvents: 2,

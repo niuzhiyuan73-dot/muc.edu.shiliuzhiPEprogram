@@ -7101,7 +7101,10 @@ test('协会空间 —— 训练页签：负责人发布，会员报名与取消
     await page.onCreateTraining();
 
     assert.strictEqual(page.data.error, '');
-    assert.strictEqual(page.data.notice, '训练已发布');
+    assert.match(page.data.notice, /训练已发布.*报名与签到/);
+    assert.equal(page.data.trainingFilter, 'open');
+    assert.equal(page.data.openTrainingId, page.data.trainings[0].trainingId, '发布后展开可见的新训练');
+    assert.match(page.data.trainingDetail.checkInNote, /先报名/);
     assert.strictEqual(page.data.trainings.length, 1);
     assert.strictEqual(page.data.trainings[0].state, 'open');
     const trainingId = page.data.trainings[0].trainingId;
@@ -7114,6 +7117,7 @@ test('协会空间 —— 训练页签：负责人发布，会员报名与取消
     assert.ok(memberPage.data.trainingDetail, '详情已拉到');
     assert.strictEqual(memberPage.data.trainingDetail.canRegister, true,
       memberPage.data.trainingDetail.registerNote);
+    assert.match(memberPage.data.trainingCheckInTime, /至/, '报名之前也能看到签到时间');
 
     await memberPage.onRegisterTraining();
     assert.strictEqual(memberPage.data.notice, '报名成功');
@@ -7157,6 +7161,50 @@ test('协会空间展开新训练后忽略旧详情错误，卸载后忽略在�
   page.setData = () => assert.fail('卸载后不应写视图');
   completeWrite({ ok: true });
   assert.equal(await saving, false);
+});
+
+test('训练详情到点刷新签到，名单读取失败时仍可本人签到', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const page = instantiate(spacePanelConfig);
+  let detailReads = 0;
+  page.api = {
+    getTraining: async ({ trainingId }) => {
+      detailReads += 1;
+      return { ok: true, training: { trainingId }, canCheckIn: detailReads > 1, refreshAfterMs: 100 };
+    },
+    listTrainingRegistrations: async () => { throw new Error('报名名单暂不可用'); },
+  };
+  await page.loadTrainingDetail('t1');
+  assert.equal(page.data.trainingDetail.canCheckIn, false);
+  assert.equal(page.data.trainingDetailError, '');
+  assert.equal(page.data.trainingRosterError, '报名名单暂不可用');
+
+  context.mock.timers.tick(100);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(detailReads, 2);
+  assert.equal(page.data.trainingDetail.canCheckIn, true, '到点后无需收起详情重开');
+
+  spacePanelConfig.pageLifetimes.hide.call(page);
+  context.mock.timers.tick(100);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(detailReads, 2, '页面隐藏后停止边界刷新');
+});
+
+test('训练详情内写操作后列表刷新失败时，writeSub 返回刷新失败提示', async () => {
+  const page = instantiate(spacePanelConfig);
+  page.api = {
+    requestTrainingCheckIn: async () => ({ ok: true }),
+    listTrainings: async () => ({ ok: false, message: '列表请求失败' }),
+    getTraining: async ({ trainingId }) => ({ ok: true, training: { trainingId }, canCheckIn: false }),
+    listTrainingRegistrations: async () => ({ ok: true, members: [] }),
+  };
+  page.setData({
+    openTrainingId: 't1',
+    trainingDetail: { training: { trainingId: 't1' }, canCheckIn: true },
+  });
+  const saved = await page.onRequestCheckIn();
+  assert.equal(saved, false);
+  assert.match(page.data.error, /列表刷新失败/);
 });
 
 test('协会空间 —— 训练签到：本人提交，负责人确认 / 退回（须填原因）', async () => {
@@ -7214,8 +7262,8 @@ test('协会空间 —— 训练签到：本人提交，负责人确认 / 退回
     assert.deepStrictEqual(adminCalls[0], ['confirm',
       { trainingId: 't1', userId: 'demo_muc_member', expectedRevision: 2 }]);
 
-    adminPage.onStartApproval({ currentTarget: { dataset: { userid: 'demo_muc_member', kind: 'reject' } } });
-    assert.deepStrictEqual(adminPage.data.approvalAction, { userId: 'demo_muc_member', kind: 'reject' });
+    adminPage.onStartApproval({ currentTarget: { dataset: { userid: 'demo_muc_member', kind: 'reject', revision: 2 } } });
+    assert.deepStrictEqual(adminPage.data.approvalAction, { userId: 'demo_muc_member', kind: 'reject', revision: 2 });
     await adminPage.onSubmitApproval();
     assert.ok(adminPage.data.error, '未填原因给出就地错误');
     assert.strictEqual(adminCalls.length, 1, '没填原因不调用退回接口');
@@ -7223,7 +7271,7 @@ test('协会空间 —— 训练签到：本人提交，负责人确认 / 退回
     adminPage.onApprovalReason({ detail: { value: '未到场' } });
     await adminPage.onSubmitApproval();
     assert.deepStrictEqual(adminCalls[1], ['reject',
-      { trainingId: 't1', userId: 'demo_muc_member', reason: '未到场' }]);
+      { trainingId: 't1', userId: 'demo_muc_member', reason: '未到场', expectedRevision: 2 }]);
     assert.strictEqual(adminPage.data.approvalAction, null, '提交后收起原因输入');
     assert.strictEqual(adminPage.data.notice, '已退回该签到');
   } finally {

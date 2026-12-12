@@ -12,7 +12,7 @@ const {
   DEFAULT_GF_RESET, BRACKET_STAGE, stageOrder,
 } = require('../../shared/utils/constants.js');
 
-const FORMAT_VALUES = Object.values(EVENT_FORMAT);
+const FORMAT_VALUES = Object.values(EVENT_FORMAT).filter(fmt => fmt !== EVENT_FORMAT.RANKING_ONLY);
 
 /** 阶段文案（对阵列表用；与普通赛事同一套 BRACKET_STAGE） */
 const STAGE_TEXT = {
@@ -137,6 +137,9 @@ async function createExchangeEvent(payload = {}, ctx) {
     ids.reduce((sum, id) => sum + quotas[id], 0) < quota) return ok(refused('请设置有效的总名额和各校名额'));
   const schoolIds = [...ids].sort();
   const schoolQuotas = Object.fromEntries(schoolIds.map(id => [id, quotas[id]]));
+  if (payload.format === EVENT_FORMAT.RANKING_ONLY) {
+    return ok(refused('跨校邀请赛不支持名次公示赛制'));
+  }
   // 赛制进指纹：同一请求编号下改了赛制就该被拒绝，而不是静默沿用旧的那一场
   const formatConfig = normalizeExchangeFormat(payload);
   const capacityCheck = planExchangeDraw({ ...formatConfig, seedValue: 0,

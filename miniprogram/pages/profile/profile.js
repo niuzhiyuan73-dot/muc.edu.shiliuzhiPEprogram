@@ -353,6 +353,11 @@ Page({
     wx.navigateTo({ url: '/packageMember/announcement-manage/announcement-manage' });
   },
 
+  /** 进项目与协会管理页 */
+  onGoProjectManage() {
+    wx.navigateTo({ url: '/packageCollege/project-manage/project-manage' });
+  },
+
   /** 点头卡头像进个人详情页。等级分、赛季积分、走势、战绩这些细账都在那边 */
   /** 我的球队与团队成绩（仅团队项目显示入口） */
   onGoMyTeamProfile() {

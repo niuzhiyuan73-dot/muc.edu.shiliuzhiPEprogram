@@ -22,7 +22,9 @@
 const {
   PLATFORM_STATUS, PLATFORM_ROLE, SCHOOL_MEMBER_STATUS, SCHOOL_ROLE,
 } = require('../../shared/utils/school.js');
-const { MEET_COLLEGE_LEAD_STATUS } = require('../../shared/utils/meet-scope.js');
+const {
+  MEET_COLLEGE_LEAD_STATUS, COLLEGE_LEAD_SCOPE, hasCollegeLeadScope,
+} = require('../../shared/utils/meet-scope.js');
 
 /** 账号本身有效（被停用的账号任何动作都不行）。 */
 function isActiveActor(ctx) {
@@ -59,11 +61,12 @@ function canManageMeet(ctx) {
   return meetReadable(ctx) && (isPlatformAdminCtx(ctx) || isSchoolAdminCtx(ctx));
 }
 
-/** 授权记录是否有效：状态 active 且有明确的人。 */
+/** 授权记录是否有效：状态 active、有明确的人且具备运动会 ('meet') 授权范围。 */
 function isActiveMeetLead(leadDoc) {
   return Boolean(leadDoc
     && leadDoc.status === MEET_COLLEGE_LEAD_STATUS.ACTIVE
-    && typeof leadDoc.userId === 'string' && leadDoc.userId);
+    && typeof leadDoc.userId === 'string' && leadDoc.userId
+    && hasCollegeLeadScope(leadDoc, COLLEGE_LEAD_SCOPE.MEET));
 }
 
 /**

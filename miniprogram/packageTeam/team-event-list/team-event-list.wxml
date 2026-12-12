@@ -1,5 +1,5 @@
 <!-- 团队赛事列表：一行一届，右上角「建赛」只有协会负责人看得到 -->
-<view class="page-container {{themeClass}}">
+<view class="page-container {{themeClass}}" style="{{themeStyle}}">
   <view class="hero">
     <view class="hero-title">团队赛事</view>
     <view class="hero-subtitle">建赛后收报名、锁定名单、抽签编排、录分发布，最后结算名次。</view>

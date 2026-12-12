@@ -137,7 +137,13 @@
 }
 
 .cup-create {
+  display: flex;
+  gap: var(--space-sm);
   padding: 12rpx 32rpx 8rpx;
+}
+
+.cup-create .btn {
+  flex: 1;
 }
 
 /* 分状态列表 */

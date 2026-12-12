@@ -18,7 +18,7 @@
 const space = require('../../services/association-space.js');
 const associationScope = require('../../services/association-scope.js');
 const schoolSession = require('../../services/school-session.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 const { getSportAdapter } = require('../../shared/sports/registry.js');
 const { teamProfileView } = require('../../utils/team-profile-view');
@@ -28,6 +28,7 @@ Page({
     loading: true,
     error: '',
     themeClass: '',
+    themeStyle: '',
     /** 服务端下发的整份档案：teams / events / honors / statEvents / totals */
     profile: null,
     /** 累计表里排在前面的几个指标（按页面列顺序） */
@@ -41,7 +42,7 @@ Page({
   onLoad() {
     const schoolId = schoolSession.getSchoolId() || LEGACY_SCHOOL_ID;
     this.scope = { schoolId, association: associationScope.getAssociation() };
-    this.setData({ themeClass: currentThemeClass() });
+    this.setData({ themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     return this.refresh();
   },
 

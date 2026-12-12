@@ -1,6 +1,6 @@
 <import src="../../templates/detail-experience.wxml" />
 <!-- 团队赛事详情：一页走完 报名 → 锁定 → 抽签 → 录分 → 发布 → 名次 -->
-<view class="page-container experience-safe-page {{themeClass}}">
+<view class="page-container experience-safe-page {{themeClass}}" style="{{themeStyle}}">
   <view wx:if="{{loading}}" class="hint">加载中…</view>
   <view wx:elif="{{error}}" class="hint">{{error}}</view>
 
@@ -135,7 +135,7 @@
             <text wx:if="{{match.recorderName}}">记录 {{match.recorderName}}</text>
           </view>
           <view class="match-actions">
-            <view wx:if="{{!isFootball && match.canRecord && (match.status === 'scheduled' || match.status === 'live')}}"
+            <view wx:if="{{supportsLiveScore && !isFootball && match.canRecord && (match.status === 'scheduled' || match.status === 'live')}}"
               class="mini mini-primary" data-matchid="{{match.matchId}}" bindtap="onOpenLiveScore">
               {{match.status === 'live' ? '继续计分' : '实时计分'}}
             </view>
@@ -227,11 +227,19 @@
       </view>
     </view>
 
-    <!-- 报名选人浮层：勾人 + 填号码，不再默认带入全队 -->
+    <!-- 报名选人浮层：勾人 + 填号码，院队支持搜索与游标加载更多 -->
     <view wx:if="{{entryEditing}}" class="mask" bindtap="onCloseEntry"></view>
     <view wx:if="{{entryEditing}}" class="sheet sheet-tall">
       <view class="sheet-title">{{entryEditing.teamName}} · 报名名单</view>
       <view class="sheet-sub">已选 {{entryEditing.selectedCount}} 人 · 上限 {{entryEditing.max}} 人 · 至少 {{entryEditing.min}} 人</view>
+      <view wx:if="{{entryEditing.isCollegeTeam}}" class="entry-search-bar">
+        <input
+          class="entry-search-input"
+          value="{{entryEditing.keyword}}"
+          placeholder="搜索姓名或完整学号"
+          bindinput="onSearchEntryMembers"
+        />
+      </view>
       <scroll-view scroll-y class="stats-scroll">
         <view wx:for="{{entryEditing.members}}" wx:key="userId" class="pick-row">
           <view
@@ -248,6 +256,9 @@
             data-userid="{{item.userId}}"
             bindinput="onInputJersey"
           />
+        </view>
+        <view wx:if="{{entryEditing.hasMore}}" class="btn btn-outline entry-more-btn" bindtap="onMoreEntryMembers">
+          {{entryEditing.loadingMore ? '加载中…' : '加载更多候选'}}
         </view>
       </scroll-view>
       <view class="sheet-note">
@@ -385,6 +396,7 @@
     <view wx:if="{{recording}}" class="mask" bindtap="onCloseRecord"></view>
     <view wx:if="{{recording}}" class="sheet">
       <view class="sheet-title">{{recording.teamAName}} vs {{recording.teamBName}}</view>
+      <view wx:if="{{isSetsScoring}}" class="set-score-hint">局分制（{{bestOfSets}} 局 {{setWinTarget}} 胜）：填各局小分自动汇总大比分</view>
       <view class="score-form">
         <input
           class="score-input"
@@ -404,6 +416,18 @@
           placeholder="0"
         />
       </view>
+      <block wx:if="{{isSetsScoring && forfeitIndex === 0}}">
+        <view wx:for="{{setScoreRows}}" wx:key="index" class="set-row">
+          <text class="set-label">第 {{index + 1}} 局</text>
+          <input class="set-input" type="number" value="{{item.a}}" data-index="{{index}}" data-side="A" bindinput="onInputSetScore" placeholder="0" />
+          <text class="score-colon">:</text>
+          <input class="set-input" type="number" value="{{item.b}}" data-index="{{index}}" data-side="B" bindinput="onInputSetScore" placeholder="0" />
+        </view>
+        <view class="set-ops">
+          <view wx:if="{{setScoreRows.length < bestOfSets}}" class="mini" bindtap="onAddSetRow">+ 加一局</view>
+          <view wx:if="{{setScoreRows.length > 1}}" class="mini" bindtap="onRemoveSetRow">- 减一局</view>
+        </view>
+      </block>
       <view class="ot-row">
         <text>本场结果</text>
         <picker mode="selector" range="{{forfeitLabels}}" value="{{forfeitIndex}}" bindchange="onPickForfeit">
@@ -411,9 +435,9 @@
         </picker>
       </view>
       <view wx:if="{{forfeitIndex > 0}}" class="forfeit-note">
-        弃权按 20:0 记（弃权方 0 分、对手胜），比分可以按实际改。
+        {{forfeitNote}}
       </view>
-      <view wx:if="{{forfeitIndex === 0}}" class="ot-row">
+      <view wx:if="{{showOvertimeToggle && forfeitIndex === 0}}" class="ot-row">
         <text>打了加时</text>
         <switch checked="{{overtime}}" color="#2E7D32" bindchange="onToggleOvertime" />
       </view>

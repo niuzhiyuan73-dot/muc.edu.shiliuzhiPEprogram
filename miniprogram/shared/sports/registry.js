@@ -10,6 +10,7 @@ const {
 const { validateSportAdapter } = require('./contract.js');
 const { basketballAdapter } = require('./basketball/adapter.js');
 const { footballAdapter } = require('./football/adapter.js');
+const { genericTeamAdapter } = require('./generic/adapter.js');
 
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 
@@ -17,27 +18,53 @@ const ADAPTERS = new Map([
   [basketballAdapter.meta.sportFormat, basketballAdapter],
   [footballAdapter.meta.sportFormat, footballAdapter],
 ]);
-const BUILTIN_FORMATS = new Set(ADAPTERS.keys());
+/** 通用模板适配器单独存放，不进入 listSportAdapters()，避免破坏「每个适配器对应内置协会」完整性契约。 */
+const TEMPLATE_ADAPTERS = new Map([
+  [genericTeamAdapter.meta.sportFormat, genericTeamAdapter],
+]);
+const BUILTIN_FORMATS = new Set([...ADAPTERS.keys(), ...TEMPLATE_ADAPTERS.keys()]);
 
 function getSportAdapter(sportFormat) {
   if (typeof sportFormat !== 'string' || !sportFormat) return null;
-  return ADAPTERS.get(sportFormat) || null;
+  return ADAPTERS.get(sportFormat) || TEMPLATE_ADAPTERS.get(sportFormat) || null;
 }
 
-function getSportAdapterFor(associationId, event = null) {
-  let association;
-  try { association = getAssociation(associationId); } catch (_error) { return null; }
-  if (association.sportType !== SPORT_TYPE.TEAM) return null;
+function resolveAssociationDescriptor(associationOrCtx) {
+  if (!associationOrCtx) return { id: '', config: null };
+  if (typeof associationOrCtx === 'string') {
+    try {
+      return { id: associationOrCtx, config: getAssociation(associationOrCtx) };
+    } catch (_error) {
+      return { id: associationOrCtx, config: null };
+    }
+  }
+  if (typeof associationOrCtx === 'object') {
+    const cfg = associationOrCtx.associationConfig || (associationOrCtx.sportType ? associationOrCtx : null);
+    const id = associationOrCtx.association || (cfg && cfg.id) || '';
+    if (cfg) return { id, config: cfg };
+    if (id) {
+      try {
+        return { id, config: getAssociation(id) };
+      } catch (_error) {
+        return { id, config: null };
+      }
+    }
+  }
+  return { id: '', config: null };
+}
+
+function getSportAdapterFor(associationOrCtx, event = null) {
+  const { id: associationId, config: association } = resolveAssociationDescriptor(associationOrCtx);
+  if (!association || association.sportType !== SPORT_TYPE.TEAM) return null;
   const format = own(association, 'teamSportFormat') ? association.teamSportFormat
     : (association.basketballRules && association.basketballRules.sportFormat);
   const adapter = getSportAdapter(format);
-  // sportKey 不一致时按"无适配器"处理（拒绝而非错配）。联合注册入口
-  // registerAssociationWithAdapter 已在写入时校验双方 sportKey，正常路径
-  // 不会到这里；若有人绕过它用旧的两步 API 注册且 key 不一致，适配器会
-  // 静默失效——这是刻意的保守降级，宁可拒绝也不要串用别的运动规则。
-  if (!adapter || adapter.meta.sportKey !== association.sportKey) return null;
+  if (!adapter) return null;
+  // 通用模板适配器（如 generic_team）可服务任意自定义团队项目，跳过 sportKey 一一绑定校验；
+  // 其余专用适配器必须与协会 sportKey 严格一致，宁可拒绝也不要串用规则。
+  if (adapter.meta.isGeneric !== true && adapter.meta.sportKey !== association.sportKey) return null;
   if (event) {
-    if (event.association && event.association !== associationId) return null;
+    if (event.association && associationId && event.association !== associationId) return null;
     if (event.sportFormat !== undefined && event.sportFormat !== format) return null;
     if (event.rules && event.rules.sportFormat !== undefined && event.rules.sportFormat !== format) return null;
     if (event.rules && own(event.rules, 'presetKey')) {
@@ -55,6 +82,10 @@ function getSportAdapterFor(associationId, event = null) {
 
 function listSportAdapters() {
   return [...ADAPTERS.values()];
+}
+
+function listTemplateSportAdapters() {
+  return [...TEMPLATE_ADAPTERS.values()];
 }
 
 function registerSportAdapter(adapter) {
@@ -124,6 +155,7 @@ module.exports = {
   getSportAdapter,
   getSportAdapterFor,
   listSportAdapters,
+  listTemplateSportAdapters,
   registerSportAdapter,
   unregisterSportAdapter,
   registerAssociationWithAdapter,

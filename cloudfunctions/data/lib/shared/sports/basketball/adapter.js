@@ -27,6 +27,7 @@ const basketballAdapter = createSportAdapter({
     supportsMatchData: true,
     supportsRedraw: true,
     allowsDraw: false,
+    noDrawMessage: '篮球不允许平局，请打加时后再录',
     defaultMatchTimeFromEvent: true,
     strictEntryRosterCheck: false,
     schedulePeopleSource: 'membership',

@@ -15,11 +15,11 @@
   也可能是「2026 篮球联赛」这场赛事。分开两个搜索框是让用户先分类再输入，
   不如一个框两样都找：命中的项目在上、匹配的赛事在下，点项目即切换。
 -->
-<view class="page-container {{themeClass}}">
+<view class="page-container {{themeClass}}" style="{{themeStyle}}">
 
   <view class="cup-header">
     <view class="cup-title">石榴籽杯</view>
-    <view class="cup-subtitle">学院赛 · {{projectName}}</view>
+    <view class="cup-subtitle">学院赛 · {{projectName}}<text wx:if="{{isCupOnly}}"> · 校级杯赛</text></view>
   </view>
 
   <scroll-view
@@ -69,8 +69,10 @@
     <view class="cup-total">共 {{total}} 场</view>
   </view>
 
-  <view wx:if="{{canManage}}" class="cup-create">
-    <button class="btn btn-primary" bindtap="onCreate">发起学院赛</button>
+  <view wx:if="{{canManage || canManageProjects}}" class="cup-create">
+    <button wx:if="{{canManage}}" class="btn btn-primary" bindtap="onCreate">发起学院赛</button>
+    <button wx:if="{{canManage && rows.length > 0}}" class="btn btn-outline cup-reuse-btn" bindtap="onReuseLast">复用上次配置</button>
+    <button wx:if="{{canManageProjects}}" class="btn btn-outline cup-reuse-btn" bindtap="onManageProjects">管理项目</button>
   </view>
 
   <view wx:if="{{loading && rows.length === 0}}" class="loading">正在加载…</view>
@@ -98,6 +100,7 @@
         <view class="cup-row-main">
           <view class="cup-row-title">
             <text class="cup-row-name">{{item.sportName}}</text>
+            <text wx:if="{{item.isCupOnly}}" class="tag tag-gray">校级杯赛</text>
             <text wx:if="{{item.current}}" class="tag tag-gray">当前</text>
           </view>
           <view class="cup-row-meta">{{item.name}}</view>

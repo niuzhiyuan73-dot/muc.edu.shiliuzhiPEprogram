@@ -111,8 +111,8 @@ const VALID_SEED_MODES = Object.values(SEED_MODE);
 const VALID_DOUBLES_SEED_MODES = DOUBLES_SEED_MODES;
 /** 合法的种子数量集合（单打为人数，双打为组数） */
 const VALID_SEED_COUNTS = SEED_COUNTS;
-/** 合法的赛制集合 */
-const VALID_FORMATS = Object.values(EVENT_FORMAT);
+/** 合法的个人赛制集合（名次公示为学院赛专属，不开放给个人赛） */
+const VALID_FORMATS = Object.values(EVENT_FORMAT).filter(fmt => fmt !== EVENT_FORMAT.RANKING_ONLY);
 /** 合法的排位赛开关集合 */
 const VALID_PLACEMENT_MODES = Object.values(EVENT_PLACEMENT_MODE);
 

@@ -23,11 +23,14 @@
  */
 
 const {
-  getAssociation, isKnownAssociation, workbenchTabsOf, sportTypeOf, SPORT_TYPE,
+  getAssociation, isValidAssociationId, isCustomAssociationId, isKnownAssociation,
+  workbenchTabsOf, sportTypeOf, SPORT_TYPE,
 } = require('../../shared/utils/associations.js');
 const { applyBranding, themeStyleOf } = require('../../services/branding.js');
 const scope = require('../../services/association-scope.js');
 const schoolSession = require('../../services/school-session.js');
+const identity = require('../../services/school-identity.js');
+const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 const { isMockNow } = require('../../services/runtime-mode.js');
 
 /**
@@ -71,16 +74,35 @@ Page({
    * 再按参数决定初始页签。三个面板会在自己 attached 时按全局协会取数。
    */
   onLoad(options = {}) {
+    this.unloaded = false;
     this.boundIdentity = this.identityKey();
     this.scrollPositions = {};
     const requested = options.association;
-    const id = isKnownAssociation(requested) ? requested : scope.getAssociation();
+    const id = isValidAssociationId(requested) ? requested : scope.getAssociation();
     try {
       scope.setAssociation(id);
     } catch (err) {
       console.error('[association-home] 切换协会失败', err);
     }
+    this.mountAssociation(id, options);
+    if (isCustomAssociationId(id) && !isKnownAssociation(id)) {
+      const schoolId = schoolSession.getSchoolId() || LEGACY_SCHOOL_ID;
+      return identity.ensureSchoolProject({ schoolId, association: id })
+        .then(() => {
+          if (!this.unloaded && this.data.associationId === id) {
+            this.mountAssociation(id, options);
+          }
+        })
+        .catch(() => {});
+    }
+    return undefined;
+  },
 
+  onUnload() {
+    this.unloaded = true;
+  },
+
+  mountAssociation(id, options = {}) {
     const meta = this.resolveMeta(id);
     // 页签按协会能力生成：团队运动没有排行榜与个人比赛入口，多一个「组队」。
     const definitions = workbenchTabsOf(id);
@@ -114,7 +136,7 @@ Page({
 
   onShow() {
     if (this.boundIdentity && this.boundIdentity !== this.identityKey()) return this.onLoad({ association: this.data.associationId });
-    if (isKnownAssociation(this.data.associationId)) scope.setAssociation(this.data.associationId);
+    if (isValidAssociationId(this.data.associationId)) scope.setAssociation(this.data.associationId);
     this.paintNav();
   },
 
@@ -135,8 +157,12 @@ Page({
     const icon = this.iconOf(id);
     if (found) return { name: found.name, glyph: found.glyph, icon };
 
-    const assoc = getAssociation(id);
-    return { name: assoc.shortName, glyph: assoc.logoGlyph, icon };
+    try {
+      const assoc = getAssociation(id);
+      return { name: assoc.shortName, glyph: assoc.logoGlyph, icon };
+    } catch (_err) {
+      return { name: id || '协会', glyph: '赛', icon };
+    }
   },
 
   /**

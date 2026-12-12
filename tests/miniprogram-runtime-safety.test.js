@@ -134,14 +134,17 @@ describe('小程序端不得使用 Node 专有 API', () => {
       Map, Set, Number, Boolean, String, Array, Object, Math, Date, RegExp, JSON, Promise,
       require: (id) => {
         calls.push(id);
-        if (id === '../../shared/utils/school.js') {
-          return require(path.join(ROOT, 'src', 'shared', 'utils', 'school.js'));
-        }
-        return require(path.join(ROOT, 'src', 'server', 'services', 'context-cache.js'));
+        return require(path.resolve(path.dirname(ctxFile), id));
       },
     };
     vm.runInNewContext(code, sandbox);
     assert.equal(typeof mod.exports.buildSchoolContext, 'function');
-    assert.deepEqual(calls.sort(), ['../../shared/utils/school.js', './context-cache.js']);
+    assert.deepEqual(calls.sort(), [
+      '../../shared/associations/custom.js',
+      '../../shared/associations/registry.js',
+      '../../shared/utils/meet-scope.js',
+      '../../shared/utils/school.js',
+      './context-cache.js',
+    ]);
   });
 });

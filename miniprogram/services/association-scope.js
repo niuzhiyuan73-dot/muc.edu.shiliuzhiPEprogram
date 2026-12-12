@@ -20,7 +20,7 @@
 
 const {
   defaultAssociationId,
-  isKnownAssociation,
+  isValidAssociationId,
 } = require('../shared/utils/associations.js');
 
 /** 当前协会 id；空串表示尚未设定 */
@@ -42,7 +42,7 @@ function getAssociation() {
  * @throws {Error} 未知协会
  */
 function setAssociation(id) {
-  if (!isKnownAssociation(id)) throw new Error(`未知的协会 id：${id}`);
+  if (!isValidAssociationId(id)) throw new Error(`未知的协会 id：${id}`);
   current = id;
   return current;
 }
@@ -80,7 +80,7 @@ function perAssociation(init) {
 }
 
 function validateAssociation(id) {
-  if (!isKnownAssociation(id)) throw new Error(`未知的协会 id：${id}`);
+  if (!isValidAssociationId(id)) throw new Error(`未知的协会 id：${id}`);
 }
 
 // 只供 mock 的同步内存操作使用，返回 Promise 前即恢复全局选择。

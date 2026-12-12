@@ -25,7 +25,7 @@
 
 const { collegeKey, schoolMemberKey, PLATFORM_STATUS, SCHOOL_MEMBER_STATUS } = require('../../shared/utils/school.js');
 const {
-  meetCollegeLeadKey, MEET_COLLEGE_LEAD_STATUS,
+  meetCollegeLeadKey, MEET_COLLEGE_LEAD_STATUS, normalizeCollegeLeadScopes,
 } = require('../../shared/utils/meet-scope.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const { canManageMeet, canLeadCollegeMeet, isActiveMeetLead } = require('./meet-permission.js');
@@ -64,6 +64,7 @@ function summaryOf(doc) {
     collegeId: doc.collegeId,
     userId: doc.userId,
     status: doc.status,
+    scopes: normalizeCollegeLeadScopes(doc.scopes) || ['meet'],
     grantedAt: doc.grantedAt || '',
     updatedAt: doc.updatedAt || '',
   };
@@ -81,6 +82,9 @@ async function grantMeetCollegeLead(payload = {}, ctx) {
   if (!college.ok) return refused(college.message);
   const user = userIdOf(payload.userId, '成员');
   if (!user.ok) return refused(user.message);
+  const hasExplicitScopes = payload.scopes !== undefined && payload.scopes !== null;
+  const requestedScopes = normalizeCollegeLeadScopes(payload.scopes);
+  if (!requestedScopes) return refused('授权范围无效，请至少选择运动会或石榴籽杯');
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
@@ -103,20 +107,33 @@ async function grantMeetCollegeLead(payload = {}, ctx) {
 
     const key = meetCollegeLeadKey(fresh.schoolId, college.value);
     const current = await tx.sportsMeetCollegeLeads.getById(key);
-    if (isActiveMeetLead(current)) {
-      // 同一人重复任命是幂等的：管理员连点两次不该报错。
+    const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
+    const currentIsActive = Boolean(current && current.status === MEET_COLLEGE_LEAD_STATUS.ACTIVE
+      && typeof current.userId === 'string' && current.userId);
+    if (currentIsActive) {
       if (current.userId === user.value) {
+        const currentScopes = normalizeCollegeLeadScopes(current.scopes) || ['meet'];
+        if (hasExplicitScopes && JSON.stringify(currentScopes) !== JSON.stringify(requestedScopes)) {
+          const updated = {
+            ...current,
+            scopes: requestedScopes,
+            updatedAt: now,
+          };
+          await tx.users.set(user.value, { ...account, meetRoleRevision: Number(account.meetRoleRevision || 0) + 1 });
+          await tx.sportsMeetCollegeLeads.set(key, updated);
+          return ok({ lead: summaryOf(updated), created: false, updated: true, message: '' });
+        }
         return ok({ lead: summaryOf(current), created: false, message: '' });
       }
       return refused('该学院已有学院部长，请先撤销原任命');
     }
 
-    const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
     const doc = {
       schoolId: fresh.schoolId,
       collegeId: college.value,
       userId: user.value,
       status: MEET_COLLEGE_LEAD_STATUS.ACTIVE,
+      scopes: requestedScopes,
       grantedBy: fresh.actorId,
       grantedAt: now,
       updatedAt: now,
@@ -145,7 +162,9 @@ async function revokeMeetCollegeLead(payload = {}, ctx) {
     const key = meetCollegeLeadKey(fresh.schoolId, college.value);
     const current = await tx.sportsMeetCollegeLeads.getById(key);
     if (!current || current.schoolId !== fresh.schoolId) return refused('该学院没有任职记录');
-    if (!isActiveMeetLead(current)) return refused('该学院当前没有在任的学院部长');
+    if (current.status !== MEET_COLLEGE_LEAD_STATUS.ACTIVE || !current.userId) {
+      return refused('该学院当前没有在任的学院部长');
+    }
 
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
     const next = {
@@ -173,7 +192,9 @@ async function listMeetCollegeLeads(payload = {}, ctx) {
     ctx.repo.colleges.listBySchool(fresh.schoolId),
   ]);
   const nameOf = new Map(colleges.map((doc) => [doc.collegeId, doc.name]));
-  const active = leads.filter((doc) => doc.schoolId === fresh.schoolId && isActiveMeetLead(doc));
+  const active = leads.filter((doc) => doc.schoolId === fresh.schoolId
+    && doc.status === MEET_COLLEGE_LEAD_STATUS.ACTIVE
+    && typeof doc.userId === 'string' && doc.userId);
   // 先分页再补姓名：一页 100 行只读这 100 个人的账号，不随全校部长数增长。
   const total = active.length;
   const offset = Math.max(0, Number(payload.offset) || 0);

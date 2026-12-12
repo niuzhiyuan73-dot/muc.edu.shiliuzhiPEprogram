@@ -1,4 +1,4 @@
-<view class="page-container football-report-page {{themeClass}}">
+<view class="page-container football-report-page {{themeClass}}" style="{{themeStyle}}">
   <view wx:if="{{loading}}" class="hint">加载中…</view>
   <view wx:elif="{{error}}" class="card">{{error}}<button bindtap="refresh">重试</button></view>
   <block wx:elif="{{form}}">

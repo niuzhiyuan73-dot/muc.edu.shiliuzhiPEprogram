@@ -25,11 +25,14 @@
  * ============================================================
  */
 
-const { activeAssociations, sportTypeOf, SPORT_TYPE } = require('../../shared/utils/associations.js');
+const {
+  listAssociationsForView, syncSchoolAssociationCatalog, isCustomAssociationId, sportTypeOf, SPORT_TYPE,
+} = require('../../shared/utils/associations.js');
 const space = require('../../services/association-space.js');
 const associationScope = require('../../services/association-scope.js');
 const schoolSession = require('../../services/school-session.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const identity = require('../../services/school-identity.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 const { CUP_MODE, EVENT_FORMAT_LABEL } = require('../../shared/utils/constants.js');
 
@@ -81,6 +84,18 @@ function buildYears(now = new Date()) {
   return years;
 }
 
+function buildProjectList() {
+  return listAssociationsForView({ enableCup: true }).map((assoc) => ({
+    id: assoc.id,
+    sportName: assoc.sportName,
+    shortName: assoc.shortName || '',
+    name: assoc.name || '',
+    glyph: assoc.logoGlyph,
+    isCupOnly: assoc.kind === 'cup_only',
+    engineType: assoc.engineType || '',
+  }));
+}
+
 Page({
   data: {
     loading: true,
@@ -88,10 +103,12 @@ Page({
     busy: false,
     schoolId: '',
     themeClass: '',
-    /** 各球类项目：{ id, sportName, shortName, name, glyph } */
+    themeStyle: '',
+    /** 各球类项目：{ id, sportName, shortName, name, glyph, isCupOnly } */
     projects: [],
     projectId: '',
     projectName: '',
+    isCupOnly: false,
     /** 项目栏滚动定位：切换后把选中项滚进可视区，别把当前项目留在屏幕外 */
     projectAnchor: '',
     /** 搜索关键词：同时匹配项目与赛事（名称 / 场地） */
@@ -110,6 +127,7 @@ Page({
     offset: 0,
     hasMore: false,
     canManage: false,
+    canManageProjects: false,
     years: buildYears(),
     yearIndex: 0,
     statusOptions: STATUS_OPTIONS,
@@ -119,16 +137,12 @@ Page({
   onLoad(query = {}) {
     this.unloaded = false;
     this.loaded = false;
+    this.catalogSynced = false;
     this.rows = [];
 
-    const projects = activeAssociations().map((assoc) => ({
-      id: assoc.id,
-      sportName: assoc.sportName,
-      shortName: assoc.shortName || '',
-      name: assoc.name || '',
-      glyph: assoc.logoGlyph,
-    }));
+    const projects = buildProjectList();
     const wanted = String(query.projectId || associationScope.getAssociation() || '');
+    this.pendingProjectId = isCustomAssociationId(wanted) ? wanted : '';
     const current = projects.some((item) => item.id === wanted)
       ? wanted
       : (projects[0] ? projects[0].id : '');
@@ -136,21 +150,25 @@ Page({
     // 进入即把当前项目写成全局当前协会：发布页、详情页、名单页都按它取数，
     // 不必给七页各加一套「杯赛参数」。
     if (current) this.applyProject(current);
+    const currentProject = projects.find((item) => item.id === current) || null;
 
     this.update({
       schoolId: schoolSession.getSchoolId() || LEGACY_SCHOOL_ID,
       projects,
       projectId: current,
-      projectName: this.sportNameOf(current, projects),
+      projectName: currentProject ? currentProject.sportName : '',
+      isCupOnly: Boolean(currentProject && currentProject.isCupOnly),
       projectAnchor: this.anchorOf(current),
       isTeamFeed: this.isTeamProject(current),
       themeClass: currentThemeClass(),
+      themeStyle: currentThemeStyle(),
     });
     return this.reload();
   },
 
   onShow() {
     if (!this.loaded) return undefined;
+    this.catalogSynced = false;
     return this.reload();
   },
 
@@ -163,6 +181,7 @@ Page({
   },
 
   onPullDownRefresh() {
+    this.catalogSynced = false;
     const done = () => (typeof wx !== 'undefined' && wx.stopPullDownRefresh ? wx.stopPullDownRefresh() : null);
     return this.reload().then(done, done);
   },
@@ -272,10 +291,53 @@ Page({
    * 一个字都打不完整。所以搜索走 silent：保留旧列表，直到新结果回来再换。
    * 令牌用来丢弃过期响应：连打三个字会发三次请求，先回的不一定是最后那个。
    */
+  async syncCatalogIfNeeded(token) {
+    if (this.catalogSynced) return;
+    try {
+      const scopeId = this.data.projectId || 'pkb';
+      const schoolId = this.data.schoolId || LEGACY_SCHOOL_ID;
+      const client = identity.forSchoolIdentity({ schoolId, association: scopeId });
+      const res = await client.listSchoolAssociations({ includeArchived: true });
+      if (this.unloaded || token !== this.requestToken || !res || !res.ok || !Array.isArray(res.associations)) return;
+      if (schoolId !== (schoolSession.getSchoolId() || LEGACY_SCHOOL_ID)) return;
+      this.catalogSynced = true;
+      const canManageProjects = Boolean(res.canManageProjects);
+      syncSchoolAssociationCatalog(res.associations, { schoolId });
+      const projects = buildProjectList();
+      if (projects.length === 0) {
+        this.update({ projects: [], projectId: '', projectName: '', canManage: false,
+          rows: [], groups: [], total: 0, hasMore: false, canManageProjects });
+        return;
+      }
+      const preferred = this.pendingProjectId || this.data.projectId;
+      this.pendingProjectId = '';
+      const current = projects.some((item) => item.id === preferred)
+        ? preferred
+        : projects[0].id;
+      this.applyProject(current);
+      const currentProject = projects.find((item) => item.id === current) || null;
+      this.update({
+        projects,
+        projectId: current,
+        projectName: currentProject ? currentProject.sportName : '',
+        isCupOnly: Boolean(currentProject && currentProject.isCupOnly),
+        projectAnchor: this.anchorOf(current),
+        isTeamFeed: this.isTeamProject(current),
+        canManageProjects,
+        themeClass: currentThemeClass(),
+        themeStyle: currentThemeStyle(),
+      });
+    } catch (_err) {
+      // 最小测试桩或离线时回落到已有目录
+    }
+  },
+
   async reload(options = {}) {
     const silent = options && options.silent === true;
     const token = (this.requestToken || 0) + 1;
     this.requestToken = token;
+    if (!silent) await this.syncCatalogIfNeeded(token);
+    if (this.unloaded || token !== this.requestToken) return undefined;
     if (!this.data.projectId) {
       this.update({ loading: false, error: '这所学校还没有启用任何协会' });
       return undefined;
@@ -304,6 +366,7 @@ Page({
         hasMore: this.data.isTeamFeed ? false : Boolean(result.hasMore),
         canManage: Boolean(result.canManage),
         themeClass: currentThemeClass(),
+        themeStyle: currentThemeStyle(),
       });
     } catch (err) {
       if (this.unloaded || token !== this.requestToken) return undefined;
@@ -353,6 +416,7 @@ Page({
           statusLabel: event.statusLabel,
           isSignup: group === 0,
           isOngoing: group === 2,
+          createdAt: event.createdAt,
           startTimeText: this.dateTextOf(event),
           location: event.location || '',
           // 团队学院赛的报名单位是学院：副信息说清赛制与已报名学院数
@@ -454,14 +518,17 @@ Page({
       this.searchTimer = null;
     }
     this.applyProject(id);
+    const picked = (this.data.projects || []).find((item) => item.id === id) || null;
     this.update({
       keyword: '',
       projectMatches: [],
       projectId: id,
-      projectName: this.sportNameOf(id, this.data.projects),
+      projectName: picked ? picked.sportName : this.sportNameOf(id, this.data.projects),
+      isCupOnly: Boolean(picked && picked.isCupOnly),
       projectAnchor: this.anchorOf(id),
       isTeamFeed: this.isTeamProject(id),
       themeClass: currentThemeClass(),
+      themeStyle: currentThemeStyle(),
       rows: [],
       groups: [],
       total: 0,
@@ -475,12 +542,15 @@ Page({
     const id = event.currentTarget.dataset.id;
     if (!id || id === this.data.projectId) return undefined;
     this.applyProject(id);
+    const picked = (this.data.projects || []).find((item) => item.id === id) || null;
     this.update({
       projectId: id,
-      projectName: this.sportNameOf(id, this.data.projects),
+      projectName: picked ? picked.sportName : this.sportNameOf(id, this.data.projects),
+      isCupOnly: Boolean(picked && picked.isCupOnly),
       projectAnchor: this.anchorOf(id),
       isTeamFeed: this.isTeamProject(id),
       themeClass: currentThemeClass(),
+      themeStyle: currentThemeStyle(),
       // 项目变了，命中的项目行要重算「当前」标记；关键词保留，接着在新项目里搜赛事
       projectMatches: this.projectMatchesOf(this.data.keyword, id),
       rows: [],
@@ -508,6 +578,41 @@ Page({
     return wx.navigateTo({
       url: `/packageCollege/college-event-edit/college-event-edit?projectId=${this.data.projectId}`,
     });
+  },
+
+  /** 若当前未筛选且未有下一页截断，按发起/创建时间挑真正最新一场；否则走 reuseLatest=1 由编辑页无筛选取最新一届。 */
+  pickLatestReuseId() {
+    const statusFilter = (this.data.statusOptions[this.data.statusIndex] || { value: '' }).value;
+    const yearFilter = (this.data.years[this.data.yearIndex] || { value: '' }).value;
+    const keyword = String(this.data.keyword || '').trim();
+    if (this.data.hasMore || statusFilter !== '' || yearFilter || keyword) return '';
+    const rows = Array.isArray(this.data.rows) ? this.data.rows : [];
+    if (rows.length === 0) return '';
+    const sorted = rows.slice().sort((a, b) => {
+      const ta = Date.parse(a.publishTime || a.createdAt || a.startTimeText || '') || 0;
+      const tb = Date.parse(b.publishTime || b.createdAt || b.startTimeText || '') || 0;
+      return tb - ta;
+    });
+    return (sorted[0] && sorted[0].eventId) || '';
+  },
+
+  /** 复用最近一场赛事配置发起新杯赛 */
+  onReuseLast() {
+    if (!this.data.projectId) return undefined;
+    const latestId = this.pickLatestReuseId();
+    const reuse = latestId ? `&reuseEventId=${encodeURIComponent(latestId)}` : '&reuseLatest=1';
+    if (this.data.isTeamFeed) {
+      return wx.navigateTo({
+        url: `/packageTeam/team-event-list/team-event-list?create=1&cupMode=${CUP_MODE.COLLEGE}&projectId=${this.data.projectId}${reuse}`,
+      });
+    }
+    return wx.navigateTo({
+      url: `/packageCollege/college-event-edit/college-event-edit?projectId=${this.data.projectId}${reuse}`,
+    });
+  },
+
+  onManageProjects() {
+    return wx.navigateTo({ url: '/packageCollege/project-manage/project-manage' });
   },
 
   /**

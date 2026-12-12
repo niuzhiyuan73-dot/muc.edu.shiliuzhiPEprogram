@@ -49,7 +49,10 @@ Component({
   },
 
   properties: {
-    active: { type: Boolean, value: true },
+    active: { type: Boolean, value: true, observer(active) {
+      if (active) this.refreshOpenTrainingDetail();
+      else this.clearTrainingDetailTimer();
+    } },
   },
 
   data: {
@@ -172,6 +175,8 @@ Component({
     trainingRosterLoading: false,
     trainingRosterError: '',
     trainingDetailLoading: false,
+    trainingDetailRefreshing: false,
+    trainingCheckInTime: '',
     /**
      * 退回 / 撤销需要写原因。WXML 不便弹输入框，于是在名单行下方就地展开一个
      * 原因输入。approvalAction = { userId, kind }：kind 为 'reject' | 'revoke'。
@@ -205,12 +210,18 @@ Component({
       this.trainingSeq = (this.trainingSeq || 0) + 1;
       this.noticeSeq = (this.noticeSeq || 0) + 1;
       this.cancelSearchTimers();
+      this.clearTrainingDetailTimer();
     },
   },
 
   pageLifetimes: {
     show() {
+      this.trainingPageHidden = false;
       if (typeof this.onShow === 'function') this.onShow();
+    },
+    hide() {
+      this.trainingPageHidden = true;
+      this.clearTrainingDetailTimer();
     },
   },
 
@@ -225,11 +236,11 @@ Component({
      */
     onShow() {
       if (!this.loaded || this.data.active === false) return undefined;
-      return this.refresh();
+      return this.refresh().then(() => this.refreshOpenTrainingDetail());
     },
 
     onPullDownRefresh() {
-      return this.refresh().then(() => wx.stopPullDownRefresh());
+      return this.refresh().then(() => this.refreshOpenTrainingDetail()).finally(() => wx.stopPullDownRefresh());
     },
 
     /** 组装当前范围（学校 + 协会），并固定成本次的客户端 */
@@ -376,13 +387,16 @@ Component({
         // 上一个页签的表单错误不跟着漂到新页签
         error: '',
       });
+      if (sub !== 'training') this.clearTrainingDetailTimer();
       // 成员 / 通知首次展开时才拉第一页；挂过之后保留状态，来回切不重拉。
       if (sub === 'member' && !this.memberLoaded) {
         this.memberLoaded = true;
         return this.loadMembers();
       }
       if (sub === 'notice' && !this.noticeLoaded) return this.loadNotices();
-      if (sub === 'training' && !this.trainingLoaded) return this.loadTrainings();
+      if (sub === 'training') {
+        return this.trainingLoaded ? this.refreshOpenTrainingDetail() : this.loadTrainings();
+      }
       return undefined;
     },
 
@@ -409,7 +423,7 @@ Component({
         const result = await action();
         if (this.destroyed) return false;
         if (!result || !result.ok) throw new Error((result && result.message) || '操作失败');
-        const reloaded = reload ? await reload() : undefined;
+        const reloaded = reload ? await reload(result) : undefined;
         if (this.destroyed) return false;
         if (reloaded === false) throw new Error('已保存，但列表刷新失败，请下拉重试');
         this.setData({ groupBusy: false, notice: successText || '操作成功' });

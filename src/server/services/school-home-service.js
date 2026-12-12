@@ -10,10 +10,12 @@
  * 团队赛事走受控 `listPage` / `homeSummary`，会员数走 `countDirectory`。
  */
 
-const { allAssociations, isTeamSport } = require('../../shared/utils/associations.js');
-const { schoolAssociationKey, schoolEventSignupKey, scopeKey } = require('../../shared/utils/school.js');
+const { allAssociations } = require('../../shared/utils/associations.js');
+const { loadSchoolAssociations, summaryOf } = require('./school-association-service.js');
+const { schoolEventSignupKey, scopeKey } = require('../../shared/utils/school.js');
 const {
   ANNOUNCEMENT_STATUS, EVENT_STATUS, EVENT_STATUS_LABEL,
+  COLLEGE_EVENT_STATUS, COLLEGE_EVENT_STATUS_LABEL, EVENT_FORMAT,
   TEAM_EVENT_STATUS, TEAM_EVENT_STATUS_LABEL, SIGNUP_STATUS,
 } = require('../../shared/utils/constants.js');
 const { isSettled } = require('./season-points.js');
@@ -24,6 +26,24 @@ const DEFAULT_ANNOUNCEMENT_LIMIT = 2;
 const DEFAULT_EVENT_LIMIT = 3;
 const DEFAULT_EVENT_FETCH = 5;
 const ANNOUNCEMENT_PAGE_LIMIT = 50;
+const HOME_ASSOC_CONCURRENCY = 6;
+
+async function mapWithConcurrency(items, concurrency, fn) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+  const width = Math.max(1, Math.min(Number(concurrency) || 1, list.length));
+  const out = new Array(list.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < list.length) {
+      const index = cursor;
+      cursor += 1;
+      out[index] = await fn(list[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: width }, () => worker()));
+  return out;
+}
 
 function clampInt(value, fallback, min, max) {
   const n = Number(value);
@@ -52,12 +72,17 @@ function isIndividualEventDoc(doc) {
   return Boolean(doc && doc.title && typeof doc.status === 'number' && doc.startTime);
 }
 
+function isCollegeEventDoc(doc) {
+  return Boolean(doc && doc.title && typeof doc.status === 'number');
+}
+
 function emptyResponse() {
   return {
     ok: true,
     announcements: { announcements: [], total: 0, hasMore: false },
     upcomingEvents: [],
     summary: null,
+    associations: [],
     message: '',
   };
 }
@@ -97,23 +122,16 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
     && ctx.actor.primarySchoolId !== ctx.schoolId) && !isPlatformAdmin;
   if (belongsToOtherSchool) return ok({ ...emptyResponse(), announcementRefused: true });
 
-  // 并发点读本校各协会启用状态（按主键 6 次点读，0 次 .list()）
-  const associations = allAssociations();
-  const assocDocs = await Promise.all(
-    associations.map(assoc => ctx.repo.schoolAssociations.getById(
-      schoolAssociationKey({ schoolId: ctx.schoolId, association: assoc.id }),
-    )),
-  );
-  const enabledAssociations = associations.filter((assoc, index) => {
-    const doc = assocDocs[index];
-    return Boolean(doc && doc.schoolId === ctx.schoolId && doc.association === assoc.id && doc.status === 'active');
-  });
+  // 读取本校已启用的协会/杯赛项目（兼容 listBySchool 与最小测试桩 getById）
+  const { configs: assocConfigs } = await loadSchoolAssociations(ctx.repo, ctx.schoolId);
+  const enabledAssociations = assocConfigs.filter(assoc => assoc.status === 'active');
 
   // 公告已移入 SCHOOL_ONLY 档，**读路径只按 schoolId 过滤**（association 只用于让
   // forScope 通过范围校验，并不参与公告的增减）。首页与公告页保持同一口径：优先
   // 首个**启用**协会；零启用时回退注册表首个协会，保证「协会全停用」的学校仍能
   // 读到学校公告，而不是得到假空态。
-  const announcementAssociation = (enabledAssociations[0] || associations[0]).id;
+  const fallbackAssociations = allAssociations();
+  const announcementAssociation = (enabledAssociations[0] || assocConfigs[0] || fallbackAssociations[0]).id;
   const announcementScoped = ctx.repo.forScope({ schoolId: ctx.schoolId, association: announcementAssociation });
   let announcements = [];
   let annTotal = 0;
@@ -147,6 +165,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
       upcomingEvents: [],
       announcementError,
       summary: null,
+      associations: enabledAssociations.map(summaryOf),
       message: '',
     });
   }
@@ -158,6 +177,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
       upcomingEvents: [],
       announcementError,
       summary: null,
+      associations: [],
       message: '',
     });
   }
@@ -165,12 +185,12 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
   const primaryAssoc = enabledAssociations[0].id;
   const primaryScoped = ctx.repo.forScope({ schoolId: ctx.schoolId, association: primaryAssoc });
 
-  // 2. 各启用协会并发取近期赛事 + 赛事/比赛总数（全走 listPage / homeSummary，0 次 .list()）
-  const perAssoc = await Promise.all(enabledAssociations.map(async (assoc) => {
+  // 2. 各启用协会限流并发取近期赛事 + 赛事/比赛总数（全走 listPage / homeSummary，0 次 .list()）
+  const perAssoc = await mapWithConcurrency(enabledAssociations, HOME_ASSOC_CONCURRENCY, async (assoc) => {
     const scope = { schoolId: ctx.schoolId, association: assoc.id };
     const scoped = ctx.repo.forScope(scope);
     try {
-      if (isTeamSport(assoc.id)) {
+      if (assoc.sportType === 'team') {
         const page = await scoped.teamEvents.homeSummary({ limit: eventFetchLimit });
         const events = (page.events || []).map(event => ({
           eventId: event._id,
@@ -197,7 +217,43 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
           matchTotal: Number(page.matchTotal || 0),
         };
       }
-      const [eventPage, matchPage] = await Promise.all([
+      if (assoc.kind === 'cup_only' || assoc.engineType === 'ranking_only') {
+        const collegePage = scoped.collegeEvents && typeof scoped.collegeEvents.listPage === 'function'
+          ? await scoped.collegeEvents.listPage({
+            statuses: [COLLEGE_EVENT_STATUS.SIGNUP, COLLEGE_EVENT_STATUS.READY, COLLEGE_EVENT_STATUS.ONGOING],
+            order: [
+              { field: 'pinned', direction: 'desc' },
+              { field: 'status', direction: 'asc' },
+              { field: 'startTime', direction: 'asc' },
+              { field: '_id', direction: 'asc' },
+            ],
+            limit: eventFetchLimit,
+            offset: 0,
+          })
+          : { rows: [], total: 0, totalAll: 0 };
+        const collegeDocs = (collegePage.rows || []).filter(isCollegeEventDoc);
+        const events = collegeDocs.map(doc => ({
+          _doc: doc,
+          eventId: doc._id,
+          eventKind: 'college',
+          association: assoc.id,
+          title: doc.title || '',
+          statusLabel: COLLEGE_EVENT_STATUS_LABEL[doc.status] || '',
+          isSignup: doc.status === COLLEGE_EVENT_STATUS.SIGNUP,
+          isOngoing: doc.status === COLLEGE_EVENT_STATUS.READY || doc.status === COLLEGE_EVENT_STATUS.ONGOING,
+          startTime: doc.startTime || null,
+          location: doc.location || '',
+          quotaText: '',
+          mySignup: null,
+        }));
+        return {
+          ok: true,
+          events,
+          eventTotal: Number(collegePage.totalAll ?? collegePage.total ?? 0),
+          matchTotal: 0,
+        };
+      }
+      const [eventPage, matchPage, collegePage] = await Promise.all([
         scoped.events.listPage({
           statuses: [EVENT_STATUS.SIGNUP, EVENT_STATUS.ONGOING],
           order: [
@@ -210,6 +266,19 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
           offset: 0,
         }),
         scoped.matches.listPage({ filter: {}, limit: 0 }),
+        assoc.enableCup !== false && scoped.collegeEvents && typeof scoped.collegeEvents.listPage === 'function'
+          ? scoped.collegeEvents.listPage({
+            statuses: [COLLEGE_EVENT_STATUS.SIGNUP, COLLEGE_EVENT_STATUS.READY, COLLEGE_EVENT_STATUS.ONGOING],
+            order: [
+              { field: 'pinned', direction: 'desc' },
+              { field: 'status', direction: 'asc' },
+              { field: 'startTime', direction: 'asc' },
+              { field: '_id', direction: 'asc' },
+            ],
+            limit: eventFetchLimit,
+            offset: 0,
+          })
+          : Promise.resolve({ rows: [] }),
       ]);
       const docs = (eventPage.rows || []).filter(isIndividualEventDoc);
       const events = docs.map(doc => ({
@@ -226,6 +295,24 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
         quotaText: quotaTextOf(doc),
         mySignup: null,
       }));
+      const rankingOnlyDocs = ((collegePage && collegePage.rows) || [])
+        .filter(doc => isCollegeEventDoc(doc) && doc.format === EVENT_FORMAT.RANKING_ONLY);
+      rankingOnlyDocs.forEach((doc) => {
+        events.push({
+          _doc: doc,
+          eventId: doc._id,
+          eventKind: 'college',
+          association: assoc.id,
+          title: doc.title || '',
+          statusLabel: COLLEGE_EVENT_STATUS_LABEL[doc.status] || '',
+          isSignup: doc.status === COLLEGE_EVENT_STATUS.SIGNUP,
+          isOngoing: doc.status === COLLEGE_EVENT_STATUS.READY || doc.status === COLLEGE_EVENT_STATUS.ONGOING,
+          startTime: doc.startTime || null,
+          location: doc.location || '',
+          quotaText: '',
+          mySignup: null,
+        });
+      });
       return {
         ok: true,
         events,
@@ -236,7 +323,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
       console.warn(`[home-bff] 读取 ${ctx.schoolId}/${assoc.id} 失败`, err && err.message);
       return { ok: false, events: [], eventTotal: 0, matchTotal: 0 };
     }
-  }));
+  });
 
   const readable = perAssoc.filter(item => item.ok);
   // 公告与各协会都失败时也不抛裸异常：前端已消费 announcementError 决定重试与缓存，
@@ -299,6 +386,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
     upcomingEvents,
     announcementError,
     summary,
+    associations: enabledAssociations.map(summaryOf),
     message: '',
   });
 }

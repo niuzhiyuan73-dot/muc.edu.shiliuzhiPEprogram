@@ -12,7 +12,8 @@ const { SCHOOL_IDENTITY_ACTIONS, pickActions } = require('../../lib/shared/utils
 const { createSchoolHandlers } = require('../../lib/server/services/school-membership-service.js');
 const personalSportsService = require('../../lib/server/services/personal-sports-service.js');
 const schoolHomeService = require('../../lib/server/services/school-home-service.js');
+const schoolAssociationService = require('../../lib/server/services/school-association-service.js');
 
 module.exports = Object.freeze(pickActions([createSchoolHandlers({
   claimKey: (schoolId, studentId) => `sid_${crypto.createHash('sha256').update(JSON.stringify([schoolId, studentId])).digest('hex')}`,
-}), personalSportsService, schoolHomeService], SCHOOL_IDENTITY_ACTIONS));
+}), personalSportsService, schoolHomeService, schoolAssociationService], SCHOOL_IDENTITY_ACTIONS));

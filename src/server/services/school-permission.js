@@ -1,5 +1,7 @@
 /** 校级能力独立于旧 ROLE.ADMIN 数值。资源归属校验始终先于局部角色。 */
 const { PLATFORM_STATUS, PLATFORM_ROLE, SCHOOL_MEMBER_STATUS, SCHOOL_ROLE } = require('../../shared/utils/school.js');
+const { COLLEGE_LEAD_SCOPE, hasCollegeLeadScope } = require('../../shared/utils/meet-scope.js');
+const { ASSOCIATION_KIND } = require('../../shared/associations/custom.js');
 
 /**
  * 可授予的校级权限。三档与三种角色一一对应：
@@ -119,6 +121,21 @@ function canGrantPermission(ctx, permission) {
   return grantablePermissions(ctx).includes(permission);
 }
 
+/**
+ * 校级「学院总领队」在无协会石榴籽杯（kind === 'cup_only'）下是否具备目标学院管理权。
+ * 常设协会项目绝不穿透借权；存量未显式授予 'cup' 范围的运动会部长不放行。
+ */
+function isActiveCupCollegeLead(ctx, collegeId = '') {
+  if (!ctx || !ctx.associationConfig || ctx.associationConfig.kind !== ASSOCIATION_KIND.CUP_ONLY) {
+    return false;
+  }
+  if (!isLocalActiveMember(ctx)) return false;
+  const lead = ctx.cupCollegeLead;
+  if (!lead || lead.schoolId !== ctx.schoolId || lead.userId !== ctx.actorId) return false;
+  if (!lead.collegeId || (collegeId && lead.collegeId !== collegeId)) return false;
+  return hasCollegeLeadScope(lead, COLLEGE_LEAD_SCOPE.CUP);
+}
+
 function canSchoolAction(ctx, action, resource) {
   if (!ctx || !ctx.actor || ctx.actor.platformStatus !== PLATFORM_STATUS.ACTIVE) return false;
   if (!resource || resource.schoolId !== ctx.schoolId) return false;
@@ -137,8 +154,9 @@ function canSchoolAction(ctx, action, resource) {
   if (action === 'readMembers') return true;
   if (action === 'reviewMembers' || action === 'manageSchool') return Boolean(schoolAdmin);
   if (action === 'manageAssociation') return Boolean(schoolAdmin || membership && membership.role === 'leader');
-  return Boolean(schoolAdmin || membership && (membership.role === 'leader' ||
-    membership.role === 'staff' && resource.collegeId && membership.collegeId === resource.collegeId));
+  return Boolean(schoolAdmin || (membership && (membership.role === 'leader' ||
+    membership.role === 'staff' && resource.collegeId && membership.collegeId === resource.collegeId))
+    || isActiveCupCollegeLead(ctx, resource.collegeId));
 }
 
 module.exports = {
@@ -147,6 +165,7 @@ module.exports = {
   schoolReadable,
   isPlatformAdminCtx,
   isLocalActiveMember,
+  isActiveCupCollegeLead,
   permissionOf,
   permissionLabelOf,
   grantablePermissions,

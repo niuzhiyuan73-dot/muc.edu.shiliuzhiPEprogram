@@ -24,7 +24,9 @@
  * ============================================================
  */
 
-const { allAssociations, getAssociation, isTeamSport } = require('../shared/utils/associations.js');
+const {
+  allAssociations, getAssociation, isTeamSport, syncSchoolAssociationCatalog,
+} = require('../shared/utils/associations.js');
 const { formatDate, formatDateTime } = require('../shared/utils/format.js');
 const { ANNOUNCEMENT_STATUS } = require('../shared/utils/constants.js');
 
@@ -177,12 +179,25 @@ async function loadSchoolHomeView(options = {}) {
           guest: !viewerId,
         });
         if (bff && bff.ok) {
+          if (Array.isArray(bff.associations)) {
+            syncSchoolAssociationCatalog(bff.associations, { schoolId });
+          }
           const annGroup = bff.announcements || {};
           const rawAnnouncements = Array.isArray(annGroup.announcements) ? annGroup.announcements : [];
           const announcementDocs = rawAnnouncements.map(item => announcementRow(item));
+          const resolveEventAssoc = (assocId) => {
+            try {
+              return getAssociation(assocId);
+            } catch (_err) {
+              const fromBff = Array.isArray(bff.associations)
+                ? bff.associations.find(item => item && (item.id === assocId || item.association === assocId))
+                : null;
+              return fromBff || { id: assocId || '', shortName: assocId || '项目', logoGlyph: '赛' };
+            }
+          };
           const upcomingEvents = viewerId
             ? (Array.isArray(bff.upcomingEvents) ? bff.upcomingEvents : [])
-              .map(event => eventRow(event, getAssociation(event.association)))
+              .map(event => eventRow(event, resolveEventAssoc(event.association)))
             : [];
           const summary = viewerId && bff.summary ? {
             memberCount: Number(bff.summary.memberCount || 0),

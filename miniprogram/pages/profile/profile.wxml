@@ -12,6 +12,7 @@
   <block wx:if="{{reviewEntry.visible || adminEntry.visible}}"><view class="experience-heading"><view class="experience-heading-title">管理工具</view><text class="experience-caption">按当前身份开放</text></view><view class="card profile-services">
     <view wx:if="{{reviewEntry.visible}}" class="profile-service" bindtap="onGoReview"><view><view class="profile-service-title">会员审核</view><view class="experience-caption">{{reviewEntry.hint}}</view></view><text>›</text></view>
     <view wx:if="{{adminEntry.visible}}" class="profile-service" bindtap="onGoAnnouncementsAdmin"><view><view class="profile-service-title">公告管理</view><view class="experience-caption">{{adminEntry.hint}}</view></view><text>›</text></view>
+    <view wx:if="{{adminEntry.visible}}" class="profile-service" bindtap="onGoProjectManage"><view><view class="profile-service-title">项目与协会管理</view><view class="experience-caption">自定义协会、杯赛项目与学院总领队授权</view></view><text>›</text></view>
   </view></block>
   <view class="legal-links"><text class="legal-link" bindtap="onOpenPrivacyContract">隐私保护指引</text><text class="legal-sep">·</text><text class="legal-link" bindtap="onGoAgreement">用户协议</text></view>
   <button wx:if="{{loggedIn}}" class="btn btn-danger btn-block logout-btn" bindtap="onLogout">退出登录</button>

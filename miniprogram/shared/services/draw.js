@@ -411,7 +411,9 @@ function normalizeAdvancePerGroup(value) {
 /** 赛事用的赛制，非法或缺省一律回落到单败淘汰（老数据无感） */
 function formatOf(event) {
   const value = event && event.format;
-  return Object.values(EVENT_FORMAT).includes(value) ? value : DEFAULT_EVENT_FORMAT;
+  return value !== EVENT_FORMAT.RANKING_ONLY && Object.values(EVENT_FORMAT).includes(value)
+    ? value
+    : DEFAULT_EVENT_FORMAT;
 }
 
 /**

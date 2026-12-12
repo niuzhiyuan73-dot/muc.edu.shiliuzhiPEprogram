@@ -39,6 +39,9 @@ const SCHOOL_WRITE_ACTIONS = [
   'applySchoolTransfer',
   'reviewSchoolTransfer',
   'cancelSchoolTransfer',
+  'createSchoolAssociation',
+  'updateSchoolAssociation',
+  'setSchoolAssociationStatus',
   // 协会空间：分组增删改、通知、训练、赛事 / 比赛 / 实时比分 / 学院赛的写入
   'createAssociationGroup',
   'updateAssociationGroup',

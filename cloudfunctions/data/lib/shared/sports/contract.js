@@ -67,6 +67,9 @@ function validateSportAdapter(adapter) {
       return { ok: false, message: `meta.${flag} 必须为布尔值` };
     }
   }
+  if (meta.isGeneric !== undefined && !isBool(meta.isGeneric)) {
+    return { ok: false, message: 'meta.isGeneric 必须为布尔值' };
+  }
   if (meta.schedulePeopleSource !== 'membership' && meta.schedulePeopleSource !== 'school') {
     return { ok: false, message: 'meta.schedulePeopleSource 必须为 membership 或 school' };
   }
@@ -149,11 +152,13 @@ function createSportAdapter(spec) {
   }
   const meta = Object.freeze({
     redrawRefuseMessage: '',
+    noDrawMessage: '当前赛制不允许平局，请决出胜负后再录',
     requiresStrictRulesOnEntry: false,
     requiresWinnerOnElimSettle: false,
     sharedEliminationRank: false,
     supportsRankingDecisions: false,
     strictEntryRosterCheck: false,
+    isGeneric: false,
     schedulePeopleSource: 'membership',
     defaultDurationMinutes: () => 90,
     ...(spec.meta || {}),

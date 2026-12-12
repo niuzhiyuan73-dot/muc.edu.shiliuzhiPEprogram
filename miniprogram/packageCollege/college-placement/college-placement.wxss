@@ -51,6 +51,17 @@
   font-size: var(--font-md);
 }
 
+.place-score-input {
+  width: 200rpx;
+  flex-shrink: 0;
+  margin-left: var(--space-sm);
+  padding: var(--space-xs) var(--space-sm);
+  box-sizing: border-box;
+  font-size: var(--font-sm);
+  background: var(--color-bg);
+  border-radius: var(--radius-sm);
+}
+
 /* 名次输入框：只占一小格，一眼能扫完一整列 */
 .place-input {
   width: 120rpx;

@@ -3,7 +3,7 @@
   数据形状见 services/college-view.js 的 loadCollegeEntryView。
   校验在 services/college-entry.js，这里只渲染，并把勾选交回去。
 -->
-<view class="page-container {{themeClass}}">
+<view class="page-container {{themeClass}}" style="{{themeStyle}}">
 
   <view wx:if="{{loading}}" class="loading">正在加载…</view>
 
@@ -40,7 +40,7 @@
     <view wx:if="{{view.entryStatus !== null}}" class="card">
       <view class="entry-state">
         <text class="entry-state-label">当前名单：{{view.entryStatusLabel}}</text>
-        <text wx:if="{{view.entryApproved}}" class="entry-state-note">已通过，等待管理员抽签锁定</text>
+        <text wx:if="{{view.entryApproved}}" class="entry-state-note">{{view.isRankingOnly ? '已通过，等待管理员开始赛事' : '已通过，等待管理员抽签锁定'}}</text>
         <text wx:elif="{{view.entryReturned}}" class="entry-state-note">被退回，请修改后重新提交</text>
         <text wx:else class="entry-state-note">等待管理员审核</text>
       </view>

@@ -1,5 +1,5 @@
 <!-- 组队：球队列表。搜索 / 我的球队 / 建队，点一行进详情 -->
-<view class="page-container {{themeClass}}">
+<view class="page-container {{themeClass}}" style="{{themeStyle}}">
   <view class="hero">
     <view class="hero-title">组队</view>
     <view class="hero-subtitle">球队成立需要协会负责人审核；入队申请由队长审批</view>

@@ -20,7 +20,7 @@
  * ============================================================
  */
 
-const { permissionOf, isPlatformAdminCtx, PERMISSION } = require('./school-permission.js');
+const { permissionOf, isPlatformAdminCtx, isActiveCupCollegeLead, PERMISSION } = require('./school-permission.js');
 const { loadColleges } = require('./college-directory.js');
 const { ROLE, USER_STATUS } = require('../../shared/utils/constants.js');
 const { PLATFORM_STATUS, collegeKey, schoolMemberKey } = require('../../shared/utils/school.js');
@@ -45,14 +45,18 @@ function legacyRoleOf(ctx) {
   if (isPlatformAdminCtx(ctx)) return ROLE.ADMIN;
   const permission = permissionOf(ctx && ctx.schoolRole, ctx && ctx.membership);
   if (permission === PERMISSION.SCHOOL_ADMIN || permission === PERMISSION.ASSOCIATION_LEADER) return ROLE.ADMIN;
-  if (permission === PERMISSION.COLLEGE_LEADER) return ROLE.STAFF;
+  if (permission === PERMISSION.COLLEGE_LEADER || isActiveCupCollegeLead(ctx)) return ROLE.STAFF;
   return ROLE.MEMBER;
 }
 
 // 管理范围来自授权；schoolMember.collegeId 只表示学籍所属学院。
 function managementCollegeId(ctx) {
-  return legacyRoleOf(ctx) === ROLE.STAFF ? ((ctx.membership && ctx.membership.collegeId) || '')
-    : ((ctx.schoolMember && ctx.schoolMember.collegeId) || '');
+  if (legacyRoleOf(ctx) === ROLE.STAFF) {
+    return (ctx.membership && ctx.membership.collegeId)
+      || (isActiveCupCollegeLead(ctx) && ctx.cupCollegeLead.collegeId)
+      || '';
+  }
+  return (ctx.schoolMember && ctx.schoolMember.collegeId) || '';
 }
 
 /**

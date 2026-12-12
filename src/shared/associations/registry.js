@@ -15,6 +15,11 @@ const {
   validateAssociationPlugin,
   buildThemeVars,
 } = require('./base.js');
+const {
+  ASSOCIATION_KIND,
+  isCustomAssociationId,
+  resolveAssociationConfig,
+} = require('./custom.js');
 
 const BUILTIN_ASSOCIATIONS = [
   require('./pkb.js'),
@@ -27,27 +32,106 @@ const BUILTIN_ASSOCIATIONS = [
 
 const BUILTIN_IDS = new Set(BUILTIN_ASSOCIATIONS.map(a => a.id));
 const ASSOCIATIONS = BUILTIN_ASSOCIATIONS.slice();
+/** 小程序端当前学校会话同步进来的项目目录（严禁云端服务端写入）。 */
+const CLIENT_CATALOG = new Map();
+let CLIENT_CATALOG_SYNCED = false;
+let CLIENT_CATALOG_SCHOOL_ID = '';
+
+function effectiveAssociations() {
+  if (!CLIENT_CATALOG_SYNCED && CLIENT_CATALOG.size === 0) return ASSOCIATIONS.slice();
+  const merged = ASSOCIATIONS.map((assoc) => {
+    const synced = CLIENT_CATALOG.get(assoc.id);
+    if (synced) return synced;
+    // 一旦已同步学校目录，服务端未下发的内置协会说明在本校被停用，不可补回成 active。
+    return CLIENT_CATALOG_SYNCED
+      ? { ...assoc, status: ASSOCIATION_STATUS.DISABLED }
+      : assoc;
+  });
+  for (const [id, entry] of CLIENT_CATALOG.entries()) {
+    if (!ASSOCIATIONS.some(assoc => assoc.id === id)) merged.push(entry);
+  }
+  return merged;
+}
+
+/** 仅进程内内置/动态插件表（不含客户端同步目录）。 */
+function builtinAssociations() {
+  return ASSOCIATIONS.slice();
+}
 
 /** 全部协会（含已停用），返回浅拷贝。 */
 function allAssociations() {
-  return ASSOCIATIONS.slice();
+  return effectiveAssociations();
 }
 
 /** 仅启用中的协会。选择页与默认值只认这些。 */
 function activeAssociations() {
-  return ASSOCIATIONS.filter(a => a.status === ASSOCIATION_STATUS.ACTIVE);
+  return effectiveAssociations().filter(a => a.status === ASSOCIATION_STATUS.ACTIVE);
+}
+
+/** 按形态与杯赛开关筛选当前目录（供协会页 / 石榴籽杯页使用）。 */
+function listAssociationsForView({ kind = '', enableCup = null, includeArchived = false } = {}) {
+  return activeAssociations()
+    .filter((assoc) => {
+      const assocKind = assoc.kind || ASSOCIATION_KIND.ASSOCIATION;
+      if (kind && assocKind !== kind) return false;
+      if (enableCup === true && assoc.enableCup === false) return false;
+      if (!includeArchived && assoc.archived === true) return false;
+      return true;
+    })
+    .sort((a, b) => (Number(a.sortOrder ?? 0) - Number(b.sortOrder ?? 0)));
 }
 
 /** 按 id 取一个协会；未知 id 抛错。 */
 function getAssociation(id) {
-  const found = ASSOCIATIONS.find(a => a.id === id);
+  const found = CLIENT_CATALOG.get(id) || ASSOCIATIONS.find(a => a.id === id);
   if (!found) throw new Error(`未知的协会 id：${id}`);
   return found;
 }
 
-/** id 是否登记在册（含已停用）。 */
+/** 仅查进程内内置/动态插件表（不含客户端目录）。 */
+function getBuiltinAssociation(id) {
+  return ASSOCIATIONS.find(a => a.id === id) || null;
+}
+
+/** id 是否登记在册（含已停用及客户端已同步的自定义项目）。 */
 function isKnownAssociation(id) {
-  return ASSOCIATIONS.some(a => a.id === id);
+  return CLIENT_CATALOG.has(id) || ASSOCIATIONS.some(a => a.id === id);
+}
+
+/** id 是否为合法协会/自定义项目标识（用于 scope 构造格式闸）。 */
+function isValidAssociationId(id) {
+  return isKnownAssociation(id) || isCustomAssociationId(id);
+}
+
+/** 小程序前端切校/刷新后同步当前学校项目目录（云端绝不调用）。 */
+function syncSchoolAssociationCatalog(items = [], options = {}) {
+  CLIENT_CATALOG.clear();
+  if (Array.isArray(items)) {
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const id = item.id || item.association;
+      if (!id) continue;
+      const doc = item.association === id ? item : { ...item, association: id };
+      const resolved = resolveAssociationConfig(id, doc, getBuiltinAssociation);
+      if (resolved) CLIENT_CATALOG.set(id, resolved);
+    }
+  }
+  if (options && options.complete !== false) {
+    CLIENT_CATALOG_SYNCED = true;
+    CLIENT_CATALOG_SCHOOL_ID = String((options && options.schoolId) || '');
+  }
+  return effectiveAssociations();
+}
+
+/** 清空客户端会话目录（切校或测试复位时用）。 */
+function clearDynamicAssociations() {
+  CLIENT_CATALOG.clear();
+  CLIENT_CATALOG_SYNCED = false;
+  CLIENT_CATALOG_SCHOOL_ID = '';
+}
+
+function getCatalogSchoolId() {
+  return CLIENT_CATALOG_SCHOOL_ID;
 }
 
 /** 兜底默认协会：首个启用中的协会。 */
@@ -173,10 +257,18 @@ function unregisterAssociationPlugin(id) {
 }
 
 module.exports = {
+  builtinAssociations,
   allAssociations,
   activeAssociations,
+  listAssociationsForView,
   getAssociation,
+  getBuiltinAssociation,
   isKnownAssociation,
+  isCustomAssociationId,
+  isValidAssociationId,
+  syncSchoolAssociationCatalog,
+  clearDynamicAssociations,
+  getCatalogSchoolId,
   defaultAssociationId,
   defaultFormatOf,
   sportTypeOf,

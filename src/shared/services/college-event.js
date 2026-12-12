@@ -73,6 +73,7 @@ const FIELD_ORDER = [
 const VALID_TIE_ALGOS = Object.values(TIE_ALGO);
 /** 合法的净胜口径集合 */
 const VALID_TIE_NET_MODES = Object.values(TIE_NET_MODE);
+const VALID_COLLEGE_FORMATS = [EVENT_FORMAT.SINGLE_ELIM, EVENT_FORMAT.RANKING_ONLY];
 
 /* ============================================================
  * 权限
@@ -122,7 +123,10 @@ function normalizeDraft(form) {
   // 小项序列：表单里是一串项目代码，逐项去空格；非数组一律当没填
   const list = (value) => (Array.isArray(value) ? value.map(text) : []);
 
+  const format = text(source.format) || EVENT_FORMAT.SINGLE_ELIM;
+
   return {
+    format,
     title: text(source.title),
     description: text(source.description),
     legPlan: list(source.legPlan),
@@ -160,6 +164,12 @@ function validateCollegeEvent(form = {}) {
   const draft = normalizeDraft(form);
   const errors = {};
 
+  const isRankingOnly = draft.format === EVENT_FORMAT.RANKING_ONLY;
+
+  if (!VALID_COLLEGE_FORMATS.includes(draft.format)) {
+    errors.format = '学院赛赛制无效';
+  }
+
   if (draft.title.length < TITLE_MIN || draft.title.length > TITLE_MAX) {
     errors.title = `赛事名称需为 ${TITLE_MIN}~${TITLE_MAX} 个字`;
   }
@@ -168,12 +178,14 @@ function validateCollegeEvent(form = {}) {
     errors.description = `赛事说明最多 ${DESCRIPTION_MAX} 个字`;
   }
 
-  if (draft.legPlan.length < LEG_PLAN_MIN) {
-    errors.legPlan = '请至少安排一个小项';
-  } else if (draft.legPlan.length > LEG_PLAN_MAX) {
-    errors.legPlan = `一场大场最多 ${LEG_PLAN_MAX} 个小项`;
-  } else if (draft.legPlan.some((item) => !ALL_LEG_DISCIPLINES.includes(item))) {
-    errors.legPlan = '小项只能从男单 / 女单 / 男双 / 女双 / 混双中选择';
+  if (!isRankingOnly) {
+    if (draft.legPlan.length < LEG_PLAN_MIN) {
+      errors.legPlan = '请至少安排一个小项';
+    } else if (draft.legPlan.length > LEG_PLAN_MAX) {
+      errors.legPlan = `一场大场最多 ${LEG_PLAN_MAX} 个小项`;
+    } else if (draft.legPlan.some((item) => !ALL_LEG_DISCIPLINES.includes(item))) {
+      errors.legPlan = '小项只能从男单 / 女单 / 男双 / 女双 / 混双中选择';
+    }
   }
 
   const minOk =
@@ -193,16 +205,18 @@ function validateCollegeEvent(form = {}) {
     errors.rosterMax = '最多人数不能小于最少人数';
   }
 
-  if (!VALID_TIE_ALGOS.includes(draft.tieAlgo)) {
-    errors.tieAlgo = '请选择大场胜负算法';
-  }
-  // 净胜口径只对「打满比净胜」有意义；选「先到 N 场胜」时忽略本项，
-  // 不因为没选而拦下整张表单
-  if (
-    draft.tieAlgo === TIE_ALGO.FULL_POINTS &&
-    !VALID_TIE_NET_MODES.includes(draft.tieNetMode)
-  ) {
-    errors.tieNetMode = '请选择净胜口径';
+  if (!isRankingOnly) {
+    if (!VALID_TIE_ALGOS.includes(draft.tieAlgo)) {
+      errors.tieAlgo = '请选择大场胜负算法';
+    }
+    // 净胜口径只对「打满比净胜」有意义；选「先到 N 场胜」时忽略本项，
+    // 不因为没选而拦下整张表单
+    if (
+      draft.tieAlgo === TIE_ALGO.FULL_POINTS &&
+      !VALID_TIE_NET_MODES.includes(draft.tieNetMode)
+    ) {
+      errors.tieNetMode = '请选择净胜口径';
+    }
   }
 
   if (!draft.startTime || Number.isNaN(draft.startTime.getTime())) {
@@ -213,16 +227,16 @@ function validateCollegeEvent(form = {}) {
     errors.location = `场地最多 ${LOCATION_MAX} 个字`;
   }
 
-  // 场地数必填：一个大场占一块场地，签表按它给每个大场排场号
-  if (
+  // 场地数必填：一个大场占一块场地，签表按它给每个大场排场号（名次公示型除外）
+  if (!isRankingOnly && (
     !Number.isFinite(draft.courtCount) ||
     draft.courtCount < COURT_LIMITS.MIN ||
     draft.courtCount > COURT_LIMITS.MAX
-  ) {
+  )) {
     errors.courtCount = `场地数需为 ${COURT_LIMITS.MIN}~${COURT_LIMITS.MAX} 的整数`;
   }
 
-  const firstFailed = FIELD_ORDER.find((field) => errors[field]);
+  const firstFailed = errors.format ? 'format' : FIELD_ORDER.find((field) => errors[field]);
 
   return {
     ok: !firstFailed,
@@ -254,30 +268,30 @@ function buildCollegeEventRecord(form, ctx = {}) {
   }
 
   const { draft } = validation;
+  const isRankingOnly = draft.format === EVENT_FORMAT.RANKING_ONLY;
   return {
     ok: true,
     record: {
       title: draft.title,
       description: draft.description,
-      // 赛制先行只做团体单败（D16）；写死而非让管理员选，避免出现排不出的组合
-      format: EVENT_FORMAT.SINGLE_ELIM,
-      legPlan: draft.legPlan.slice(),
+      format: draft.format,
+      legPlan: isRankingOnly ? [] : draft.legPlan.slice(),
       allowMultiEntry: draft.allowMultiEntry,
       rosterMin: draft.rosterMin,
       rosterMax: draft.rosterMax,
-      tieAlgo: draft.tieAlgo,
-      // 「先到 N 场胜」用不上净胜口径，留 null 表明「本场无此概念」
-      tieNetMode: draft.tieAlgo === TIE_ALGO.FULL_POINTS ? draft.tieNetMode : null,
+      tieAlgo: isRankingOnly ? null : draft.tieAlgo,
+      // 「先到 N 场胜」与名次公示型用不上净胜口径，留 null 表明「本场无此概念」
+      tieNetMode: !isRankingOnly && draft.tieAlgo === TIE_ALGO.FULL_POINTS ? draft.tieNetMode : null,
       status: DEFAULT_COLLEGE_EVENT_STATUS,
       // 抽签后才有轮次与种子；先占位
       currentRound: 0,
       seedColleges: [],
-      // 名次只记给学院：[{ college, placement }]
+      // 名次只记给学院：[{ college, placement, scoreText? }]
       results: [],
       location: draft.location,
       startTime: draft.startTime,
       // 可用场地总数：一个大场占一块场地，抽签时按它排场号，再下推到小场
-      courtCount: draft.courtCount,
+      courtCount: isRankingOnly ? 0 : draft.courtCount,
       publishTime: now,
       publisherId: actor ? actor._id : '',
       publisherName: actor ? actor.nickName || actor.realName || actor._id : '',
@@ -350,9 +364,19 @@ function validateCollegePlacements(results, options = {}) {
       const message = '只能给参赛学院记名次';
       return { ok: false, results: [], errors: { results: message }, firstError: message };
     }
+    const hasScoreText = item && item.scoreText !== undefined && item.scoreText !== null;
+    if (hasScoreText && typeof item.scoreText !== 'string') {
+      const message = '成绩说明需为文本';
+      return { ok: false, results: [], errors: { results: message }, firstError: message };
+    }
+    const scoreText = hasScoreText ? item.scoreText.trim() : '';
+    if (scoreText.length > 40) {
+      const message = '成绩说明最多 40 个字';
+      return { ok: false, results: [], errors: { results: message }, firstError: message };
+    }
 
     seen.add(college);
-    normalized.push({ college, placement });
+    normalized.push(scoreText ? { college, placement, scoreText } : { college, placement });
   }
 
   if (normalized.filter((row) => row.placement === 1).length !== 1) {
@@ -437,6 +461,7 @@ function buildCollegeResultRows(event) {
       college: row.college || '',
       placement: Number(row.placement),
       placementText: formatPlacement(row.placement),
+      scoreText: row.scoreText || '',
     }));
 }
 
@@ -452,10 +477,14 @@ function buildCollegeEventRow(event, ctx = {}) {
   const { actor = null } = ctx;
   const source = event || {};
   const status = source.status;
+  const format = source.format || EVENT_FORMAT.SINGLE_ELIM;
+  const isRankingOnly = format === EVENT_FORMAT.RANKING_ONLY;
 
   return {
     eventId: source._id || '',
     title: source.title || '',
+    format,
+    isRankingOnly,
     // 置顶标记：管理员把它放在列表最前，与个人赛、公告同一口径
     pinned: Boolean(source.pinned),
     status,
@@ -464,17 +493,18 @@ function buildCollegeEventRow(event, ctx = {}) {
     isReady: status === COLLEGE_EVENT_STATUS.READY,
     isOngoing: status === COLLEGE_EVENT_STATUS.ONGOING,
     isFinished: status === COLLEGE_EVENT_STATUS.FINISHED,
-    legPlanText: legPlanTextOf(source),
+    legPlanText: isRankingOnly ? '名次公示（无需小项排阵）' : legPlanTextOf(source),
     legCount: Array.isArray(source.legPlan) ? source.legPlan.length : 0,
     allowMultiEntry: source.allowMultiEntry !== false,
     rosterText: rosterRangeTextOf(source),
-    tieAlgoLabel: tieAlgoLabelOf(source),
-    tieNetModeLabel: tieNetModeLabelOf(source),
+    tieAlgoLabel: isRankingOnly ? '名次公示' : tieAlgoLabelOf(source),
+    tieNetModeLabel: isRankingOnly ? '' : tieNetModeLabelOf(source),
     startTimeText: formatDate(source.startTime),
+    publishTime: source.publishTime || null,
     location: source.location || '',
     // 可用场地数（如「3 块场地」）。老赛事没有这个字段，显示「未设置」
     courtCount: Number(source.courtCount) || 0,
-    courtCountText: courtCountTextOf(source.courtCount),
+    courtCountText: isRankingOnly ? '不限场地' : courtCountTextOf(source.courtCount),
     publisherName: source.publisherName || '',
     // 小组限制（受众范围，B6）：旧赛事缺字段按「不限」兼容
     audienceMode: readAudience(source).audienceMode,
@@ -494,6 +524,27 @@ function sortCollegeEvents(events) {
     priority(a) - priority(b) ||
     (Date.parse(a.startTime) || 0) - (Date.parse(b.startTime) || 0) ||
     ((a._id || '') < (b._id || '') ? -1 : (a._id || '') > (b._id || '') ? 1 : 0));
+}
+
+/** 从已有学院赛抽取可复用配置草稿，清空标题与开赛时间，方便一年一办快速复用。 */
+function cloneCollegeEventDraft(event = {}) {
+  const source = event || {};
+  return {
+    format: source.format || EVENT_FORMAT.SINGLE_ELIM,
+    title: '',
+    description: source.description || '',
+    legPlan: Array.isArray(source.legPlan) ? source.legPlan.slice() : [],
+    allowMultiEntry: source.allowMultiEntry !== false,
+    rosterMin: Number.isFinite(Number(source.rosterMin)) ? Number(source.rosterMin) : ROSTER_LIMITS.DEFAULT_MIN,
+    rosterMax: Number.isFinite(Number(source.rosterMax)) ? Number(source.rosterMax) : ROSTER_LIMITS.DEFAULT_MAX,
+    tieAlgo: source.tieAlgo || DEFAULT_TIE_ALGO,
+    tieNetMode: source.tieNetMode || DEFAULT_TIE_NET_MODE,
+    location: source.location || '',
+    courtCount: source.courtCount ? String(source.courtCount) : '',
+    date: '',
+    time: '',
+    startTime: null,
+  };
 }
 
 const EVENT_LIST_MAX = 50;
@@ -523,4 +574,5 @@ module.exports = {
   rosterRangeTextOf,
   buildCollegeResultRows,
   buildCollegeEventRow,
+  cloneCollegeEventDraft,
 };

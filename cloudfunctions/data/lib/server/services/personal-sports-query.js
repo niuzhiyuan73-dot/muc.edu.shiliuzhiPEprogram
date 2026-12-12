@@ -143,10 +143,19 @@ function queryPlan(source, auth, query = {}) {
     addEvent('collegeEvents', 'eventId', source === 'collegeExperience' ? [3] : source === 'collegeReturned' ? [0] : [0, 1]);
     time = source === 'collegeWaiting' ? '9999-12-31T23:59:59.999Z' : source === 'collegeExperience' ? fallback('$hubEvent.finishedAt', '$hubEvent.startTime') : '$updatedAt';
   } else if (source === 'teamReturned') {
-    key = 'teams'; stages.push(['match', { ...scope, captainId: uid, status: 'active' }]);
-    stages.push(...join('teamMembers', '_id', 'hubMembership', false, 'teamId'));
-    stages.push(['match', expr(and(eq('$hubMembership.schoolId', auth.schoolId), eq('$hubMembership.association', '$association'),
-      eq('$hubMembership.userId', uid), eq('$hubMembership.status', 'active')))]);
+    key = 'teams';
+    const collegeTeamOrs = (auth.collegeScopes || []).map(row => ({
+      type: 'college',
+      association: row.association,
+      collegeId: row.collegeId,
+    }));
+    stages.push(['match', { ...scope, status: 'active', $or: [{ captainId: uid }, ...collegeTeamOrs] }]);
+    stages.push(...join('teamMembers', '_id', 'hubMembership', true, 'teamId'));
+    stages.push(['match', expr(or(
+      eq('$type', 'college'),
+      and(eq('$hubMembership.schoolId', auth.schoolId), eq('$hubMembership.association', '$association'),
+        eq('$hubMembership.userId', uid), eq('$hubMembership.status', 'active')),
+    ))]);
     stages.push(...join('teamEventEntries', '_id', 'hubEntry', false, 'teamId'));
     stages.push(['match', expr(and(eq('$hubEntry.schoolId', auth.schoolId), eq('$hubEntry.association', '$association'), eq('$hubEntry.status', 'rejected')))]);
     addEvent('teamEvents', 'hubEntry.eventId', ['registration']);

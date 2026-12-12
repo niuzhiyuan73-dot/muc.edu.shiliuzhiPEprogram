@@ -15,7 +15,7 @@
 const space = require('../../services/association-space.js');
 const associationScope = require('../../services/association-scope.js');
 const schoolSession = require('../../services/school-session.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 const { getSportAdapter, getSportAdapterFor } = require('../../shared/sports/registry.js');
 const { teamSportStrategyFor } = require('../../shared/utils/team-sport-rules.js');
@@ -26,6 +26,7 @@ Page({
     loading: true,
     error: '',
     themeClass: '',
+    themeStyle: '',
     teamId: '',
     /** 球队视图（含 canManage / isCaptain / canApply / membershipLabel） */
     team: null,
@@ -59,6 +60,7 @@ Page({
     this.scope = { schoolId, association: associationScope.getAssociation() };
     this.setData({
       themeClass: currentThemeClass(),
+      themeStyle: currentThemeStyle(),
       teamId: safeRouteId(query.teamId),
     });
     return this.refresh();

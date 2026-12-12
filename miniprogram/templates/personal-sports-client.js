@@ -1,6 +1,7 @@
 const identity = require('../services/school-identity');
 const association = require('../services/association-scope');
-const { isKnownAssociation } = require('../shared/utils/associations');
+const { isKnownAssociation, isCustomAssociationId, getCatalogSchoolId } = require('../shared/utils/associations');
+const schoolSession = require('../services/school-session');
 const { getSportAdapter } = require('../shared/sports/registry.js');
 function loadPersonalSports(schoolId, payload) {
   return identity.forSchoolIdentity({ schoolId, association: association.getAssociation() }).getMySportsDashboard(payload);
@@ -82,6 +83,16 @@ function withPersonalActions(dashboard) {
 function openSportsTarget(target) {
   if (!target || typeof target.kind !== 'string') return false;
   if (target.association && target.association !== 'meet') {
+    const schoolId = schoolSession.getSchoolId() || 'muc';
+    if (isCustomAssociationId(target.association)
+      && (!isKnownAssociation(target.association) || getCatalogSchoolId() !== schoolId)) {
+      return identity.ensureSchoolProject({ schoolId, association: target.association })
+        .then(() => openSportsTarget(target))
+        .catch(error => {
+          if (typeof wx !== 'undefined' && wx.showToast) wx.showToast({ title: error.message || '项目加载失败', icon: 'none' });
+          return false;
+        });
+    }
     if (!isKnownAssociation(target.association)) return false;
     association.setAssociation(target.association);
   }

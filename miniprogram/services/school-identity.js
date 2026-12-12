@@ -7,13 +7,31 @@ const cloud = require('./school-cloud.js');
 // 演示仓储惰性加载：数据源为 cloud 时完全用不上，别让每次冷启动都付那 400ms
 // （见 school-mock-loader.js 与 2026-10-16 只读审计 H7）。
 const { loadSchoolMock } = require('./school-mock-loader.js');
+// 分享链接、待办可绕过首页。仅在当前学校还没有目标项目时补读目录。
+async function ensureSchoolProject(scope) {
+  const registry = require('../shared/utils/associations.js');
+  const session = require('./school-session.js');
+  const { schoolId, association } = scope;
+  if (!registry.isCustomAssociationId(association)) return;
+  if (registry.getCatalogSchoolId() === schoolId && registry.isKnownAssociation(association)) return;
+  const catalog = await module.exports.forSchoolIdentity(scope).listSchoolAssociations({ includeArchived: true });
+  if (session.getSchoolId() && session.getSchoolId() !== schoolId) throw new Error('学校已切换，请重新进入');
+  if (!catalog || !catalog.ok || !Array.isArray(catalog.associations)) {
+    throw new Error((catalog && catalog.message) || '读取项目目录失败，请重试');
+  }
+  registry.syncSchoolAssociationCatalog(catalog.associations, { schoolId });
+  if (!registry.isKnownAssociation(association)) throw new Error('该校尚未启用此项目');
+}
+
 module.exports = {
+  ensureSchoolProject,
   forSchoolIdentity: scope => (isMockNow() ? loadSchoolMock() : cloud).forSchoolIdentity(scope),
   /**
    * 协会空间门面：管理员评级调整（adjustMemberRating）属协会空间 action 组，
    * 身份门面不含它。身份页在保留原身份客户端的同时按需取这一个写接口。
    */
   forSpace: scope => (isMockNow() ? loadSchoolMock() : cloud).forAssociationSpace(scope),
+  forMeet: scope => (isMockNow() ? loadSchoolMock() : cloud).forMeet(scope),
   isMockNow,
   getDemoActors: () => isMockNow() ? loadSchoolMock().DEMO_ACTORS.map(actor => ({ ...actor })) : [],
   getDemoActor: () => isMockNow() ? loadSchoolMock().getDemoActor() : '',

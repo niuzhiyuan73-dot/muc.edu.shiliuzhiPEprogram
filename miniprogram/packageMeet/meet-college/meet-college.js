@@ -59,6 +59,9 @@ Page({
     /** 学院部长（管理员可见）：本校各学院的任命情况 + 当前学院的部长 */
     leads: [],
     currentLead: null,
+    /** 部长授权范围勾选：支持「运动会」与「石榴籽杯（无协会项目）」 */
+    leadScopeMeet: true,
+    leadScopeCup: true,
     /** 部长候选面板（可搜索）：actionSheet 最多 6 项，成员一多就选不到人 */
     leadOpen: false,
     leadKeyword: '',
@@ -113,6 +116,19 @@ Page({
         : { items: [] };
       const boardCollegeId = board.collegeId;
       const leadRows = leads.items || [];
+      const rawCurrent = leadRows.find((row) => row.collegeId === boardCollegeId) || null;
+      const scopeList = rawCurrent && Array.isArray(rawCurrent.scopes) && rawCurrent.scopes.length > 0
+        ? rawCurrent.scopes
+        : ['meet'];
+      const currentLead = rawCurrent
+        ? {
+          ...rawCurrent,
+          scopes: scopeList,
+          scopesText: scopeList.includes('meet') && scopeList.includes('cup')
+            ? '运动会 + 石榴籽杯'
+            : (scopeList.includes('cup') ? '仅石榴籽杯' : '仅运动会'),
+        }
+        : null;
       this.update({
         loading: false,
         needCollege: false,
@@ -126,7 +142,9 @@ Page({
         registrationClosed: Boolean(meetDetail.meet && meetDetail.meet.registration && !meetDetail.meet.registration.open
           && meetDetail.meet.status !== 'draft'),
         leads: leadRows,
-        currentLead: leadRows.find((row) => row.collegeId === boardCollegeId) || null,
+        currentLead,
+        leadScopeMeet: currentLead ? currentLead.scopes.includes('meet') : true,
+        leadScopeCup: currentLead ? currentLead.scopes.includes('cup') : true,
       });
     } catch (err) {
       // 仅在尚未选院且服务端明确要求指定学院时，才弹出学院选择页；
@@ -369,12 +387,37 @@ Page({
     if (userId) this.submitLead(userId);
   },
 
+  selectedLeadScopes() {
+    const scopes = [];
+    if (this.data.leadScopeMeet !== false) scopes.push('meet');
+    if (this.data.leadScopeCup === true) scopes.push('cup');
+    return scopes;
+  },
+
+  onToggleLeadScopeMeet() {
+    this.update({ leadScopeMeet: !this.data.leadScopeMeet });
+  },
+
+  onToggleLeadScopeCup() {
+    this.update({ leadScopeCup: !this.data.leadScopeCup });
+  },
+
+  async onSaveLeadScopes() {
+    if (this.data.busy || !this.data.canManage || !this.data.currentLead) return undefined;
+    return this.submitLead(this.data.currentLead.userId);
+  },
+
   async submitLead(userId) {
     if (this.data.busy) return undefined;
+    const scopes = this.selectedLeadScopes();
+    if (scopes.length === 0) {
+      this.update({ error: '请至少选择「运动会」或「石榴籽杯」之一' });
+      return undefined;
+    }
     this.update({ busy: true, error: '', notice: '' });
     try {
-      await this.client().grantMeetCollegeLead({ collegeId: this.data.collegeId, userId });
-      this.update({ busy: false, notice: '已任命学院部长' });
+      await this.client().grantMeetCollegeLead({ collegeId: this.data.collegeId, userId, scopes });
+      this.update({ busy: false, notice: '已保存学院总领队/部长授权' });
       return this.reload();
     } catch (err) {
       this.update({ busy: false, error: (err && err.message) || '任命失败' });

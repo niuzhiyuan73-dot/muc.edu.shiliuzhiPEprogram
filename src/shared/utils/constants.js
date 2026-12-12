@@ -419,6 +419,7 @@ const EVENT_FORMAT = {
   ROUND_ROBIN_KNOCKOUT: 'round_robin_knockout',
   DOUBLE_ELIM: 'double_elim',
   GROUP_DOUBLE_ELIM: 'group_double_elim',
+  RANKING_ONLY: 'ranking_only',
 };
 
 const EVENT_FORMAT_LABEL = {
@@ -428,6 +429,7 @@ const EVENT_FORMAT_LABEL = {
   [EVENT_FORMAT.ROUND_ROBIN_KNOCKOUT]: '循环赛+淘汰',
   [EVENT_FORMAT.DOUBLE_ELIM]: '双败淘汰',
   [EVENT_FORMAT.GROUP_DOUBLE_ELIM]: '小组赛+双败',
+  [EVENT_FORMAT.RANKING_ONLY]: '名次公示',
 };
 
 /** 历史赛事没有 format 字段，按单败淘汰处理——缺省即旧行为 */

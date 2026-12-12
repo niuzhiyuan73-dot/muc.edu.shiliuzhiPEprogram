@@ -17,7 +17,7 @@
  * ============================================================
  */
 
-const { activeAssociations } = require('../../shared/utils/associations.js');
+const { listAssociationsForView } = require('../../shared/utils/associations.js');
 
 Component({
   properties: {
@@ -58,7 +58,7 @@ Component({
   methods: {
     /** 按 id 取协会，刷新徽章上的项目名 */
     refreshLabel(id) {
-      const list = activeAssociations();
+      const list = listAssociationsForView({ kind: 'association' });
       const found = list.find((item) => item.id === id) || list[0] || null;
       this.setData({
         sportName: found ? found.sportName : '',
@@ -68,7 +68,7 @@ Component({
 
     /** 点了徽章：弹出协会清单，选中别的协会时把 id 抛给页面 */
     onTap() {
-      const list = activeAssociations();
+      const list = listAssociationsForView({ kind: 'association' });
       // 只有一个协会就没有可切的，点了也没意义
       if (list.length <= 1) return;
       if (typeof wx === 'undefined' || typeof wx.showActionSheet !== 'function') return;

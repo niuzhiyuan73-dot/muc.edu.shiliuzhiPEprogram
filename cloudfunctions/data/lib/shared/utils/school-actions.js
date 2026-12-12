@@ -27,7 +27,7 @@
  * ============================================================
  */
 
-/** 学校身份（`forSchoolIdentity` 声明，16 个）。 */
+/** 学校身份（`forSchoolIdentity` 声明，20 个）。 */
 const SCHOOL_IDENTITY_ACTIONS = Object.freeze([
   'registerSchoolAccount',    'applySchoolMembership',    'reviewSchoolMembership',
   'getMySchoolMembership',    'getSchoolApplications',    'getSchoolDirectory',
@@ -35,6 +35,8 @@ const SCHOOL_IDENTITY_ACTIONS = Object.freeze([
   'updateSchoolProfile',      'applySchoolTransfer',      'reviewSchoolTransfer',
   'cancelSchoolTransfer',     'getMySportsDashboard',     'getSchoolHomeSummary',
   'deactivateMySchoolAccount',
+  'listSchoolAssociations',   'createSchoolAssociation',  'updateSchoolAssociation',
+  'setSchoolAssociationStatus',
 ]);
 
 /** 协会空间（`forAssociationSpace` 声明，119 个）。 */

@@ -1,5 +1,5 @@
 <!-- 球队详情：队名 / 队长 / 状态 + 名单 + 按身份显示的动作 -->
-<view class="page-container {{themeClass}}">
+<view class="page-container {{themeClass}}" style="{{themeStyle}}">
   <view wx:if="{{loading}}" class="hint">加载中…</view>
   <view wx:elif="{{error}}" class="hint">{{error}}</view>
 

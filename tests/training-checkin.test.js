@@ -208,6 +208,42 @@ test('T11 签到窗口：开始前 30 分钟才可提交，结束即关闭', asy
   assert.equal(closed.message, '签到已结束');
 });
 
+test('签到详情和写入共用窗口，发布人未报名也能看到确认何时开放', async () => {
+  const repo = fixture();
+  const training = await publish(repo, 'window_contract');
+  const { trainingId } = training;
+  const payload = { trainingId };
+  const { checkInOpenAt, checkInCloseAt, ...legacyTraining } = await repo.associationTrainings.getById(trainingId);
+  await repo.associationTrainings.set(trainingId, legacyTraining);
+
+  const publisher = await call(repo, 'getTraining', payload);
+  assert.equal(publisher.myRegistration, null);
+  assert.match(publisher.checkInNote, /先报名/);
+  assert.equal(publisher.canReviewCheckIns, true);
+  assert.equal(publisher.canConfirmCheckIns, false);
+  assert.equal(publisher.training.checkInOpenAt, checkInOpenAt);
+  assert.equal(publisher.training.checkInCloseAt, checkInCloseAt);
+
+  const actor = 'demo_muc_member';
+  await call(repo, 'registerTraining', payload, { actor });
+  const opens = Date.parse(checkInOpenAt);
+  const before = await call(repo, 'getTraining', payload, { actor, now: new Date(opens - 1) });
+  assert.equal(before.canCheckIn, false);
+  assert.equal(before.refreshAfterMs, 1);
+  const openNow = new Date(opens);
+  const ready = await call(repo, 'getTraining', payload, { actor, now: openNow });
+  assert.equal(ready.canCheckIn, true);
+  assert.equal((await call(repo, 'requestTrainingCheckIn', payload, { actor, now: openNow })).ok, true);
+
+  const adminBefore = await call(repo, 'getTraining', payload, { now: openNow });
+  assert.equal(adminBefore.canConfirmCheckIns, false);
+  const confirming = { ...payload, userId: actor };
+  assert.equal((await call(repo, 'confirmTrainingCheckIn', confirming, { now: openNow })).ok, false);
+  const startNow = new Date(training.startAt);
+  assert.equal((await call(repo, 'getTraining', payload, { now: startNow })).canConfirmCheckIns, true);
+  assert.equal((await call(repo, 'confirmTrainingCheckIn', confirming, { now: startNow })).ok, true);
+});
+
 test('T12 训练结束后仍可处理原有 pending 确认', async () => {
   const repo = fixture();
   const t = await publish(repo, 'r1');

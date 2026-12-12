@@ -23,7 +23,7 @@
 
 const { loadCollegeMatchView } = require('../services/school-college-view.js');
 const { winnerOf, toScoreRows } = require('../../services/match-entry-view.js');
-const { currentThemeClass } = require('../../services/branding.js');
+const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const schoolSession = require('../../services/school-session.js');
 const associationScope = require('../../services/association-scope.js');
 const space = require('../../services/association-space.js');
@@ -40,6 +40,7 @@ Page({
     error: '',
     /** 当前协会的主题类，挂在页面根节点上 */
     themeClass: '',
+    themeStyle: '',
     /** 提交中，防止连点重复提交 */
     submitting: false,
     /** 正在处理的按钮标识，防止连点 */
@@ -120,13 +121,13 @@ Page({
         scoreB.push(view.scoreB[i] === undefined || view.scoreB[i] === null ? '' : view.scoreB[i]);
       }
       this.loaded = true;
-      this.setData({ loading: false, error: '', view, form: { scoreA, scoreB }, themeClass: currentThemeClass() }, () =>
+      this.setData({ loading: false, error: '', view, form: { scoreA, scoreB }, themeClass: currentThemeClass(), themeStyle: currentThemeStyle() }, () =>
         this.applyScores()
       );
     } catch (err) {
       console.error('[college-match] 加载失败', err);
       this.loaded = true;
-      this.setData({ loading: false, error: '小场录分页加载失败，请返回重试', themeClass: currentThemeClass() });
+      this.setData({ loading: false, error: '小场录分页加载失败，请返回重试', themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     }
   },
 

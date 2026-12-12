@@ -51,7 +51,11 @@ const NEUTRAL_BRAND = {
  */
 function brandOf(id) {
   if (!id || !isKnownAssociation(id)) {
-    return { ...NEUTRAL_BRAND, theme: { ...NEUTRAL_BRAND.theme } };
+    return {
+      ...NEUTRAL_BRAND,
+      theme: { ...NEUTRAL_BRAND.theme },
+      themeVars: buildThemeVars(NEUTRAL_BRAND.theme),
+    };
   }
   const assoc = lookup(id);
 
@@ -61,6 +65,7 @@ function brandOf(id) {
     shortName: assoc.shortName,
     logoGlyph: assoc.logoGlyph,
     theme: { ...assoc.theme },
+    themeVars: assoc.themeVars || buildThemeVars(assoc.theme),
     // 页面根节点挂这个类，app.wxss 的 .assoc-<id> 就会覆盖 --color-primary 等变量
     rootClass: `assoc-${assoc.id}`,
   };

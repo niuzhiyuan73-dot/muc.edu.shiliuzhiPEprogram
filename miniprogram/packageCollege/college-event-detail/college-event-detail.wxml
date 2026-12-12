@@ -4,7 +4,7 @@
   数据形状见 services/college-view.js 的 loadCollegeEventDetailView。
   权限布尔量与文案都在视图模型里算好，这里只渲染。
 -->
-<view class="page-container experience-safe-page {{themeClass}}">
+<view class="page-container experience-safe-page {{themeClass}}" style="{{themeStyle}}">
 
   <view wx:if="{{loading}}" class="loading">正在加载…</view>
 
@@ -31,9 +31,9 @@
       </view>
       <view class="event-meta">{{view.legPlanText}}</view>
       <view class="event-meta">名单 {{view.rosterText}} · {{view.startTimeText}}</view>
-      <view class="event-meta">场地数 {{view.courtCountText}}</view>
+      <view wx:if="{{!view.isRankingOnly}}" class="event-meta">场地数 {{view.courtCountText}}</view>
       <view wx:if="{{view.location}}" class="event-meta">{{view.location}}</view>
-      <view class="event-meta">大场胜负：{{view.tieAlgoLabel}}<text wx:if="{{view.tieNetModeLabel}}"> · {{view.tieNetModeLabel}}</text></view>
+      <view wx:if="{{!view.isRankingOnly}}" class="event-meta">大场胜负：{{view.tieAlgoLabel}}<text wx:if="{{view.tieNetModeLabel}}"> · {{view.tieNetModeLabel}}</text></view>
       <view wx:if="{{view.currentRound}}" class="field-hint">当前第 {{view.currentRound}} 轮</view>
     </view>
 
@@ -41,47 +41,59 @@
     <!-- ========== 报名中：学院负责人交名单 ========== -->
     <view wx:if="{{view.isSignup && view.canSubmitEntry}}" class="card">
       <view class="card-title">本学院名单</view>
-      <view class="card-subtitle">名单锁定在抽签那一刻，抽签前都可以修改重交。</view>
+      <view class="card-subtitle">{{view.isRankingOnly ? '开始赛事前均可修改重交本院名单。' : '名单锁定在抽签那一刻，抽签前都可以修改重交。'}}</view>
       <view class="btn btn-primary start-event-btn" bindtap="onOpenEntry">提交名单</view>
     </view>
 
-    <!-- ========== 报名中：管理员抽签 ========== -->
+    <!-- ========== 报名中：管理员抽签 / 名单审核 ========== -->
     <view wx:if="{{view.isSignup && view.canManage}}" class="card">
-      <view class="rank-head">
-        <view class="rank-head-title">抽签</view>
-        <view class="rank-head-count">已通过 {{view.approvedCount}} 个学院</view>
-      </view>
-
-      <view wx:if="{{!view.hasApprovedColleges}}" class="empty-note">
-        还没有学院通过名单审核，先审核名单再来抽签
-      </view>
-
-      <block wx:else>
-        <view class="card-subtitle">{{view.drawHint}}</view>
-        <view
-          wx:for="{{seedRows}}"
-          wx:key="college"
-          class="seed-row {{item.isSeed ? 'seed-row-on' : ''}}"
-          data-college="{{item.college}}"
-          bindtap="onToggleSeed"
-        >
-          <text class="seed-college">{{item.college}}</text>
-          <text wx:if="{{item.seedOrderText}}" class="tag tag-primary seed-tag">{{item.seedOrderText}}</text>
+      <block wx:if="{{view.isRankingOnly}}">
+        <view class="rank-head">
+          <view class="rank-head-title">名单审核</view>
+          <view class="rank-head-count">已通过 {{view.approvedCount}} 个学院</view>
         </view>
-        <view class="field-hint">不指定种子也可以直接抽签，种子留空即全部随机落位。</view>
+        <view class="card-subtitle">名次公示型赛事无需抽签与排阵，审核至少 1 个学院通过后即可开始赛事并录入名次。</view>
+        <view class="entry-actions">
+          <view class="btn btn-primary entry-btn" bindtap="onOpenReview">审核名单</view>
+        </view>
       </block>
+      <block wx:else>
+        <view class="rank-head">
+          <view class="rank-head-title">抽签</view>
+          <view class="rank-head-count">已通过 {{view.approvedCount}} 个学院</view>
+        </view>
 
-      <view class="entry-actions">
-        <view
-          class="btn btn-primary entry-btn {{acting === 'draw' ? 'btn-disabled' : ''}}"
-          bindtap="onDraw"
-        >{{view.hasDraw ? '重新抽签' : '抽签并锁定名单'}}</view>
-        <view class="btn btn-outline entry-btn" bindtap="onOpenReview">审核名单</view>
-      </view>
+        <view wx:if="{{!view.hasApprovedColleges}}" class="empty-note">
+          还没有学院通过名单审核，先审核名单再来抽签
+        </view>
+
+        <block wx:else>
+          <view class="card-subtitle">{{view.drawHint}}</view>
+          <view
+            wx:for="{{seedRows}}"
+            wx:key="college"
+            class="seed-row {{item.isSeed ? 'seed-row-on' : ''}}"
+            data-college="{{item.college}}"
+            bindtap="onToggleSeed"
+          >
+            <text class="seed-college">{{item.college}}</text>
+            <text wx:if="{{item.seedOrderText}}" class="tag tag-primary seed-tag">{{item.seedOrderText}}</text>
+          </view>
+          <view class="field-hint">不指定种子也可以直接抽签，种子留空即全部随机落位。</view>
+        </block>
+
+        <view class="entry-actions">
+          <view
+            class="btn btn-primary entry-btn {{acting === 'draw' ? 'btn-disabled' : ''}}"
+            bindtap="onDraw"
+          >{{view.hasDraw ? '重新抽签' : '抽签并锁定名单'}}</view>
+          <view class="btn btn-outline entry-btn" bindtap="onOpenReview">审核名单</view>
+        </view>
+      </block>
     </view>
 
     <!-- ========== 签表结果 ========== -->
-    <view wx:if="{{view.hasDraw}}" class="card">
+    <view wx:if="{{!view.isRankingOnly && view.hasDraw}}" class="card">
       <view class="rank-head">
         <view class="rank-head-title">签表</view>
       </view>
@@ -93,7 +105,7 @@
     <!-- ========== 待开赛：开始赛事 ========== -->
     <view wx:if="{{managementOpen && view.canStartEvent}}" class="card">
       <view class="card-title">开始赛事</view>
-      <view class="card-subtitle">开始后生成第一轮大场，各学院即可提交排阵。</view>
+      <view class="card-subtitle">{{view.isRankingOnly ? '开始后锁定学院名单，可直接录入学院名次并公示。' : '开始后生成第一轮大场，各学院即可提交排阵。'}}</view>
       <view
         class="btn btn-primary start-event-btn {{acting === 'startEvent' ? 'btn-disabled' : ''}}"
         bindtap="onStartEvent"
@@ -103,7 +115,7 @@
     <!-- ========== 进行中：录入名次并结束 ========== -->
     <view wx:if="{{managementOpen && view.canFinish}}" class="card">
       <view class="card-title">录入名次</view>
-      <view class="card-subtitle">大场打完后来这里填学院名次，提交即结束赛事。名次只记给学院，不产生个人积分。</view>
+      <view class="card-subtitle">{{view.isRankingOnly ? '直接录入各学院名次与可选成绩说明，提交即公示并结束赛事。名次只记给学院，不产生个人积分。' : '大场打完后来这里填学院名次，提交即结束赛事。名次只记给学院，不产生个人积分。'}}</view>
       <view class="btn btn-primary start-event-btn" bindtap="onOpenPlacement">录入名次并结束</view>
     </view>
 
@@ -116,9 +128,11 @@
       <view wx:for="{{view.resultRows}}" wx:key="college" class="result-row">
         <text class="result-place">{{item.placementText}}</text>
         <text class="result-college">{{item.college}}</text>
+        <text wx:if="{{item.scoreText}}" class="result-score"> · {{item.scoreText}}</text>
       </view>
     </view>
 
+    <block wx:if="{{!view.isRankingOnly}}">
     <view id="detail-schedule"></view>
     <!-- ========== 大场列表 ========== -->
     <view class="card">
@@ -203,6 +217,7 @@
         </view>
       </view>
     </view>
+    </block>
 
     <view wx:if="{{isMock}}" class="mock-note">
       当前为本地模拟数据，用于开发预览，并非真实成绩

@@ -72,6 +72,11 @@ function forSchoolIdentity(input) {
     applySchoolTransfer: payload => request('applySchoolTransfer', payload),
     reviewSchoolTransfer: payload => request('reviewSchoolTransfer', payload),
     cancelSchoolTransfer: payload => request('cancelSchoolTransfer', payload),
+    // 校级项目配置（常设协会与仅石榴籽杯项目）
+    listSchoolAssociations: payload => request('listSchoolAssociations', payload),
+    createSchoolAssociation: payload => request('createSchoolAssociation', payload),
+    updateSchoolAssociation: payload => request('updateSchoolAssociation', payload),
+    setSchoolAssociationStatus: payload => request('setSchoolAssociationStatus', payload),
   });
 }
 

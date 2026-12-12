@@ -1,2 +1,2 @@
 <import src="../../templates/team-profile-view.wxml"/>
-<view class="page-container {{themeClass}}"><template is="teamProfileView" data="{{loading,error,profile}}"/></view>
+<view class="page-container {{themeClass}}" style="{{themeStyle}}"><template is="teamProfileView" data="{{loading,error,profile}}"/></view>
