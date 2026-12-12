@@ -169,7 +169,9 @@ async function hydrate(items, ctx, auth) {
   const users = [...new Set(items.flatMap(item => [...(item.playersA || []), ...(item.playersB || [])]))];
   const teams = [...new Set(items.flatMap(item => [item.teamA, item.teamB]).filter(Boolean))];
   const historical = items.filter(item => item.historicalSchoolId);
-  const schoolIds = [...new Set(historical.map(item => item.historicalSchoolId))];
+  const schoolIds = [...new Set(historical
+    .filter(item => !item.schoolName && item.historicalSchoolId !== ctx.schoolId)
+    .map(item => item.historicalSchoolId))];
   const collegeKeys = [...new Set(historical.filter(item => item.historicalCollegeId)
     .map(item => meetCollegeKey(item.historicalMeetId, item.historicalCollegeId)))];
   const [accounts, teamDocs, schoolDocs, collegeDocs] = await Promise.all([
@@ -181,6 +183,7 @@ async function hydrate(items, ctx, auth) {
   const accountById = new Map(accounts.map(row => [row._id, row]));
   const teamNames = new Map(teamDocs.filter(row => row && row.schoolId === ctx.schoolId).map(row => [row._id, { name: row.name || '球队', association: row.association }]));
   const schoolById = new Map(schoolDocs.filter(Boolean).map(row => [row._id, row]));
+  if (ctx.school && ctx.schoolId) schoolById.set(ctx.schoolId, ctx.school);
   const collegeById = new Map(collegeDocs.filter(Boolean).map(row => [row._id, row]));
   return items.map(item => {
     const result = { ...item };

@@ -51,13 +51,12 @@ async function getMeetStandings(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
 
   const scoped = ctx.repo.forMeet(scopeOf(ctx));
-  const [meet, standings, scope, participantCounts, awardeeCounts, officialCount] = await Promise.all([
+  const [meet, standings, scope, participantCounts, awardeeCounts] = await Promise.all([
     ctx.repo.sportsMeets.getById(ctx.meetId),
     ctx.repo.forMeet(scopeOf(ctx)).sportsMeetStandings.list(),
     ctx.repo.forMeet(scopeOf(ctx)).sportsMeetColleges.list(),
     scoped.sportsMeetEntries.participantCountsByCollege(),
     scoped.sportsMeetPublications.awardeeCountsByCollege(),
-    scoped.sportsMeetPublications.countOfficial(),
   ]);
   const names = new Map();
   for (const row of scope) {
@@ -66,6 +65,8 @@ async function getMeetStandings(payload = {}, ctx) {
   if (!meet || meet.schoolId !== ctx.schoolId || meet.status === 'deleted') {
     return refused('运动会不存在或已删除');
   }
+  const hasAwardees = Object.keys(awardeeCounts || {}).length > 0;
+  const published = hasAwardees || (await scoped.sportsMeetPublications.countOfficial()) > 0;
 
   const offset = Math.max(0, Number(payload.offset) || 0);
   const limit = Math.min(PAGE_MAX, Math.max(1, Number(payload.limit) || 50));
@@ -122,9 +123,8 @@ async function getMeetStandings(payload = {}, ctx) {
   return ok({
     meetId: ctx.meetId,
     meetName: meet.name || '',
-    // 「有没有正式成绩」看正式发布记录，不看榜上行数：报了名还没发成绩时，
-    // 参与范围内的学院都以 0 分上榜，但页面要显示「总榜暂未生成」。
-    published: officialCount > 0,
+    // 「有没有正式成绩」看正式发布记录，不看榜上行数；已有获奖学院时无需再多跑一次计数聚合。
+    published,
     total: ranked.length,
     offset,
     limit,

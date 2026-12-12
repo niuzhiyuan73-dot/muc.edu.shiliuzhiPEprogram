@@ -884,8 +884,8 @@ async function getMeetBracket(payload = {}, ctx) {
   }
   const scope = scopeOf(ctx);
 
-  const event = await ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey);
-  const [entries, sessions] = await Promise.all([
+  const [event, entries, sessions] = await Promise.all([
+    ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey),
     ctx.repo.forMeet(scope).sportsMeetEntries.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
   ]);
