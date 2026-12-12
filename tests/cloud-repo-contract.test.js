@@ -51,7 +51,8 @@ function database(seed = {}) {
         limit: (next) => query(where, offset, next),
         get: async () => ({
           data: [...table.values()]
-            .filter(doc => Object.entries(where).every(([key, value]) => doc[key] === value))
+            .filter(doc => Object.entries(where).every(([key, value]) => value && value.inValues
+              ? value.inValues.includes(doc[key]) : doc[key] === value))
             .sort((a, b) => String(a._id).localeCompare(String(b._id)))
             .slice(offset, offset + limit),
         }),
@@ -67,7 +68,8 @@ function database(seed = {}) {
       };
     },
   });
-  return { ...surface(state), runTransaction: async (fn) => fn(surface(state)) };
+  return { ...surface(state), command: { in: inValues => ({ inValues }) },
+    runTransaction: async (fn) => fn(surface(state)) };
 }
 
 /** 内存仓储里「一个集合」的判定：三件套齐才认（users / events … 都符合）。 */
@@ -292,4 +294,20 @@ test('事务按读写总数检查上限，同一文档重复点读使用事务�
     first.value = 9;
     assert.equal((await tx.matches.getById('same')).value, 1);
   });
+});
+
+test('评级同步查询同时限定学校、本人和项目，云端与内存结果一致', async () => {
+  const rows = [
+    { _id: 'a', schoolId: 'muc', association: 'pkb', userId: 'u' },
+    { _id: 'b', schoolId: 'muc', association: 'custom_ball', userId: 'u' },
+    { _id: 'c', schoolId: 'muc', association: 'bk', userId: 'u' },
+    { _id: 'd', schoolId: 'muc', association: 'pkb', userId: 'v' },
+    { _id: 'e', schoolId: 'buaa', association: 'pkb', userId: 'u' },
+  ];
+  for (const repo of [createSchoolMemoryRepo({ memberRatings: rows }), createRepo(database({ [COLLECTIONS.memberRatings]: rows }))]) {
+    const list = repo.memberRatings.listForProfile;
+    assert.deepEqual((await list('muc', 'u', ['pkb', 'custom_ball'])).map(row => row._id).sort(), ['a', 'b']);
+    assert.deepEqual(await list('muc', 'u', []), []);
+    await assert.rejects(repo.transaction(tx => tx.memberRatings.listForProfile('muc', 'u', ['pkb'])), /事务内/);
+  }
 });

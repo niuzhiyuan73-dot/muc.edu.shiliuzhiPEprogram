@@ -241,6 +241,14 @@
         />
       </view>
       <scroll-view scroll-y class="stats-scroll">
+        <view wx:if="{{entryEditing.otherSelections.length}}" class="entry-other">
+          <view class="sheet-sub">当前列表外的已选队员，点姓名可移除</view>
+          <view class="entry-other-list">
+            <view wx:for="{{entryEditing.otherSelections}}" wx:key="userId"
+              class="entry-other-item" data-userid="{{item.userId}}" bindtap="onToggleEntryMember"
+              aria-role="button" aria-label="移除{{item.name}}">{{item.name}} {{item.noText}} ×</view>
+          </view>
+        </view>
         <view wx:for="{{entryEditing.members}}" wx:key="userId" class="pick-row">
           <view
             class="pick-check {{item.checked ? 'pick-check-on' : ''}}"

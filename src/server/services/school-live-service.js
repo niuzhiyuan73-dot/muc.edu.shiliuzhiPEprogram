@@ -25,7 +25,7 @@ const {
   LIVE_STATUS, SIDE, RALLY_KEEP, createLive, applyRally,
   undoRally: undoLiveRally, hasRally, isFinalized, liveScoreOf, toOfficialScores, foldedCount,
 } = require('../../shared/services/live-score.js');
-const { recordOptions, isMatchDoc, matchSummary, scheduledEventBlocker, matchTimeAtRecording } = require('./school-match-service.js');
+const { personalScoreBlocker, scoringModeBlocker, recordOptions, isMatchDoc, matchSummary, scheduledEventBlocker, matchTimeAtRecording } = require('./school-match-service.js');
 
 const ok = data => ({ ok: true, data });
 const refused = (message, extra = {}) => ({ ok: false, message, ...extra });
@@ -61,8 +61,16 @@ async function guard(payload, ctx) {
   if (typeof payload.matchId !== 'string' || !payload.matchId) return { error: '缺少比赛编号' };
   if (!canReadAssociationSpace(ctx)) return { error: '没有读取协会空间的权限' };
 
+  const blockedScore = personalScoreBlocker(ctx);
+  if (blockedScore) return { error: blockedScore };
+  if (payload && payload.scoring === 'tennis') {
+    const payloadModeBlock = scoringModeBlocker(ctx, payload);
+    if (payloadModeBlock) return { error: payloadModeBlock };
+  }
   const match = await ctx.repo.matches.getById(payload.matchId);
   if (!isMatchDoc(match) || !belongsToSchoolScope(match, ctx)) return { error: '找不到这场比赛' };
+  const modeBlock = scoringModeBlocker(ctx, match);
+  if (modeBlock) return { error: modeBlock };
   // 已生效 / 已作废的比赛不再开实时台：改历史要走撤销，重录要走录分页。
   if (match.status !== MATCH_STATUS.PENDING) {
     return { error: '这场比赛已生效或已作废，不能再计分' };

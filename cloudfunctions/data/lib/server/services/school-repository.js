@@ -1,5 +1,5 @@
 /** 统一受范围学校仓储内核（云端与内存端共用唯一源头）。 */
-const { schoolScope, SCHOOL_MEMBER_STATUS } = require('../../shared/utils/school.js');
+const { schoolScope, requireSchoolId, SCHOOL_MEMBER_STATUS } = require('../../shared/utils/school.js');
 const { MEET_COLLECTIONS, meetScope } = require('../../shared/utils/meet-scope.js');
 const { attachTeamReads, unique } = require('./scoped-team-reads.js');
 const { attachOverviewReads } = require('./school-overview-reads.js');
@@ -473,6 +473,14 @@ function attachSchoolRepository(repo, io, inTx) {
   for (const key of SCHOOL_ONLY) {
     repo[key].listBySchool = (schoolId) => io.query(key, { schoolId: String(schoolId || '') });
   }
+  // 学籍变更跨本校多个项目，复用 by_scope_user，按本人查询已有档案。
+  repo.memberRatings.listForProfile = (schoolId, userId, associations) => {
+    if (inTx) throw new Error('事务内不允许查询评级档案，请改用 getById');
+    requireSchoolId(schoolId);
+    if (typeof userId !== 'string' || !userId) throw new Error('评级档案查询缺少用户编号');
+    if (!associations.length) return Promise.resolve([]);
+    return io.query('memberRatings', { schoolId, association: io.cmd.in(associations), userId });
+  };
   if (repo.schoolAssociations) {
     repo.schoolAssociations.listBySchool = (schoolId) => {
       if (inTx) throw new Error('事务内不允许按校列举协会配置，请改用 getById');

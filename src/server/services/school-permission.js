@@ -140,7 +140,9 @@ function canSchoolAction(ctx, action, resource) {
   if (!ctx || !ctx.actor || ctx.actor.platformStatus !== PLATFORM_STATUS.ACTIVE) return false;
   if (!resource || resource.schoolId !== ctx.schoolId) return false;
   if (resource.association && resource.association !== ctx.association) return false;
-  if (!ctx.school || ctx.school.status !== 'active' || !ctx.schoolAssociation || ctx.schoolAssociation.status !== 'active') return false;
+  if (!ctx.school || ctx.school.status !== 'active') return false;
+  const schoolOnly = ctx.schoolIdentityAction && (action === 'reviewMembers' || action === 'manageSchool');
+  if (!schoolOnly && (!ctx.schoolAssociation || ctx.schoolAssociation.status !== 'active')) return false;
   const known = ['readMembers', 'participate', 'reviewMembers', 'manageSchool', 'manageAssociation', 'manageCollege'];
   if (!known.includes(action)) return false;
   const memberActive = ctx.schoolMember && ctx.schoolMember.status === SCHOOL_MEMBER_STATUS.ACTIVE &&

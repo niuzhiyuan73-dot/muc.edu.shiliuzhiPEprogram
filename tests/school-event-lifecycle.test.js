@@ -359,3 +359,23 @@ test('advanceSchoolEvent 被误当客户端 action 调用时不写入', async ()
   assert.deepEqual(result, { ok: true, inserted: 0 });
   assert.equal((await eventMatches(repo, event.eventId)).length, 0);
 });
+
+test('已录分后改判弃权，旧比分的确认请求不能被视为确认重试', async () => {
+  const repo = fixture();
+  const { eventId } = await publish(repo, 'confirm_forfeit');
+  const { matchIds: [matchId] } = await drawWith(repo, eventId, ['demo_muc_member', 'demo_muc_member_2']);
+  await call(repo, 'startSchoolEvent', { eventId });
+  const sent = await callMatch(repo, 'submitSchoolMatch', { matchId, scoreA: [11, 11], scoreB: [9, 9] });
+  assert.equal(sent.ok, true, sent.message);
+  const before = await repo.matches.getById(matchId);
+  const forfeited = await callMatch(repo, 'forfeitSchoolMatch', { matchId, forfeitBy: before.teamA[0] });
+  assert.equal(forfeited.ok, true, forfeited.message);
+  const final = await repo.matches.getById(matchId);
+  assert.equal(final.winner, 'B');
+  for (const payload of [{ matchId, expectedRevision: before.revision }, { matchId }]) {
+    const response = await callMatch(repo, 'confirmSchoolMatch', payload);
+    assert.equal(response.ok, false);
+    assert.match(response.message, /刷新/);
+  }
+  assert.deepEqual(await repo.matches.getById(matchId), final);
+});

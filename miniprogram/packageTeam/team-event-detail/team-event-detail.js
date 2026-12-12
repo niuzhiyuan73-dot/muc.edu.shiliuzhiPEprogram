@@ -379,6 +379,12 @@ Page(withDetailExperience({
     });
   },
 
+  // 已选快照可能跨页、被搜索过滤，或队员已转院而永远不再是候选人。
+  otherEntrySelections(members) {
+    const visible = new Set(members.map(row => row.userId));
+    return [...this.entrySelectedMap.values()].filter(row => !visible.has(row.userId));
+  },
+
   /** 队长为本队报名：先选人再提交（管理者也能替任何一队补报） */
   async onSubmitEntry(event) {
     const { teamid } = event.currentTarget.dataset;
@@ -423,6 +429,7 @@ Page(withDetailExperience({
           max: Number(result.event && result.event.entryMax) || 12,
           status: result.status,
           selectedCount: selectedMap.size,
+          otherSelections: this.otherEntrySelections(members),
           members,
         },
       });
@@ -456,6 +463,7 @@ Page(withDetailExperience({
       const merged = existing.concat(incoming.filter(row => !existing.some(e => e.userId === row.userId)));
       this.setData({
         'entryEditing.members': merged,
+        'entryEditing.otherSelections': this.otherEntrySelections(merged),
         'entryEditing.hasMore': Boolean(result.hasMore),
         'entryEditing.nextCursor': result.nextCursor || '',
         'entryEditing.loadingMore': false,
@@ -499,17 +507,16 @@ Page(withDetailExperience({
   },
 
   onToggleEntryMember(event) {
+    if (!this.data.entryEditing || this.data.busy) return;
     const { userid } = event.currentTarget.dataset;
     const selectedMap = this.entrySelectedMap || (this.entrySelectedMap = new Map());
     const target = (this.data.entryEditing.members || []).find(row => row.userId === userid);
     if (selectedMap.has(userid)) {
       selectedMap.delete(userid);
+    } else if (target) {
+      selectedMap.set(userid, { userId: userid, name: target.name, noText: target.noText });
     } else {
-      selectedMap.set(userid, {
-        userId: userid,
-        name: target ? target.name : userid,
-        noText: target ? target.noText : '',
-      });
+      return;
     }
     const members = (this.data.entryEditing.members || []).map(row => (
       row.userId === userid ? { ...row, checked: selectedMap.has(userid) } : row
@@ -517,6 +524,7 @@ Page(withDetailExperience({
     this.setData({
       'entryEditing.members': members,
       'entryEditing.selectedCount': selectedMap.size,
+      'entryEditing.otherSelections': this.otherEntrySelections(members),
     });
   },
 
@@ -536,7 +544,7 @@ Page(withDetailExperience({
   async onSaveEntry() {
     const editing = this.data.entryEditing;
     if (!editing || this.data.busy) return undefined;
-    const chosen = this.entrySelectedMap && this.entrySelectedMap.size > 0
+    const chosen = this.entrySelectedMap
       ? [...this.entrySelectedMap.values()]
       : editing.members.filter(row => row.checked);
     if (chosen.length < editing.min) {

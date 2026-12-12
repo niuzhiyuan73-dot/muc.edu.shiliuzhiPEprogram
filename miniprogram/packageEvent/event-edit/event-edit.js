@@ -241,7 +241,9 @@ Page(withFormExperience({
     }
 
     const allowed = Boolean(session && session.canManageAssociation);
-    this.setData({ blockReason: this.describeBlock(allowed, session), themeClass: currentThemeClass() });
+    const blockReason = (session && session.personalEventBlockReason) || this.describeBlock(allowed, session);
+    this.setData({ blockReason, themeClass: currentThemeClass() });
+    if (blockReason) return;
 
     // 小组清单：发布页用来勾选报名资格。读不到（未启用 / 无权限）就保持空清单，
     // 只有选了「仅限小组」却没有任何小组可选时，提交端会据服务端校验给出提示。

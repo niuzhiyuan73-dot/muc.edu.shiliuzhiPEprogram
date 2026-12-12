@@ -7,6 +7,15 @@ const { getBuiltinAssociation } = require('../../shared/associations/registry.js
 const { ASSOCIATION_KIND, resolveAssociationConfig } = require('../../shared/associations/custom.js');
 const contextCache = require('./context-cache.js');
 
+// 校级身份与全校公告流程可在默认项目停用时继续。启用项目仍返回原有的协会身份。
+const SCHOOL_ONLY_ALLOWED = new Set([
+  'getSchoolDirectory', 'getSchoolIdentitySession', 'registerSchoolAccount',
+  'applySchoolMembership', 'getMySchoolMembership', 'getSchoolApplications', 'reviewSchoolMembership',
+  'applySchoolTransfer', 'reviewSchoolTransfer', 'cancelSchoolTransfer',
+  'updateSchoolProfile', 'deactivateMySchoolAccount',
+  'listSchoolAnnouncements', 'publishSchoolAnnouncement', 'archiveSchoolAnnouncement',
+]);
+
 /**
  * actorId 仅供已认证的内部事务重读使用，网络入口只能传微信 OPENID。
  *
@@ -19,7 +28,7 @@ const contextCache = require('./context-cache.js');
  * `now` 不缓存：时间判定每次都要新鲜。
  */
 async function buildSchoolContext({
-  repo, openId = '', actorId = '', scope, now = new Date(), action = '', inTx = false,
+  repo, openId = '', actorId = '', scope, now = new Date(), action = '', identityAction = action, inTx = false,
 }) {
   const target = schoolScope(scope);
   const serial = Boolean(inTx || (repo && repo.inTx));
@@ -57,14 +66,10 @@ async function buildSchoolContext({
     err.code = 'SCHOOL_INACTIVE';
     throw err;
   }
-  if (!schoolAssociation || schoolAssociation.schoolId !== target.schoolId ||
-      schoolAssociation.association !== target.association || schoolAssociation.status !== 'active') {
-    const err = new Error('该校尚未启用此协会');
-    err.code = 'ASSOCIATION_DISABLED';
-    throw err;
-  }
-  const associationConfig = resolveAssociationConfig(target.association, schoolAssociation, getBuiltinAssociation);
-  if (!associationConfig) {
+  const associationConfig = schoolAssociation && schoolAssociation.schoolId === target.schoolId &&
+    schoolAssociation.association === target.association && schoolAssociation.status === 'active'
+    ? resolveAssociationConfig(target.association, schoolAssociation, getBuiltinAssociation) : null;
+  if (!associationConfig && !SCHOOL_ONLY_ALLOWED.has(identityAction)) {
     const err = new Error('该校尚未启用此协会');
     err.code = 'ASSOCIATION_DISABLED';
     throw err;
@@ -76,19 +81,19 @@ async function buildSchoolContext({
     if (serial) {
       member = await repo.schoolMembers.getById(schoolMemberKey(actor._id, target.schoolId));
       role = await repo.schoolRoles.getById(schoolRoleKey(actor._id, target.schoolId));
-      membership = await repo.memberships.get(schoolMembershipKey(actor._id, target));
+      if (associationConfig) membership = await repo.memberships.get(schoolMembershipKey(actor._id, target));
     } else {
       [member, role, membership] = await Promise.all([
         repo.schoolMembers.getById(schoolMemberKey(actor._id, target.schoolId)),
         repo.schoolRoles.getById(schoolRoleKey(actor._id, target.schoolId)),
-        repo.memberships.get(schoolMembershipKey(actor._id, target)),
+        associationConfig ? repo.memberships.get(schoolMembershipKey(actor._id, target)) : null,
       ]);
     }
   }
   const owned = (doc) => doc && doc.schoolId === target.schoolId && doc.userId === actor._id ? doc : null;
   const ownedMember = owned(member);
   let cupCollegeLead = null;
-  if (associationConfig.kind === ASSOCIATION_KIND.CUP_ONLY && actor && ownedMember
+  if (associationConfig && associationConfig.kind === ASSOCIATION_KIND.CUP_ONLY && actor && ownedMember
     && ownedMember.status === 'active' && ownedMember.collegeId && repo.sportsMeetCollegeLeads) {
     const rawLead = await repo.sportsMeetCollegeLeads.getById(
       meetCollegeLeadKey(target.schoolId, ownedMember.collegeId),
@@ -101,10 +106,12 @@ async function buildSchoolContext({
   // 云端按 OpenID 解析 actor；模拟端按 actorId 解析，回填该账号的 openId 以对齐语义。
   const resolvedOpenId = openId || (actor && actor.openId) || '';
   const docs = { actor, openId: resolvedOpenId, actorId: actor ? actor._id : '',
-    school, schoolAssociation, associationConfig, schoolMember: ownedMember, schoolRole: owned(role),
+    school, schoolAssociation: associationConfig ? schoolAssociation : null, associationConfig, schoolMember: ownedMember, schoolRole: owned(role),
     membership: owned(membership) && membership.association === target.association ? membership : null,
     cupCollegeLead };
-  if (cacheable) contextCache.set(cacheKey, docs, readStartedAt);
+  // 学校身份不能写进协会读缓存，也不能携带已停用项目的管理权。
+  if (!associationConfig) docs.schoolIdentityAction = identityAction;
+  if (cacheable && associationConfig) contextCache.set(cacheKey, docs, readStartedAt);
   return Object.freeze({ repo, ...target, now, ...docs });
 }
 

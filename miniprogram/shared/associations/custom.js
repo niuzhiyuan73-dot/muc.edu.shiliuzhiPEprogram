@@ -2,7 +2,7 @@
  * 自定义协会与校级石榴籽杯项目契约（共享纯模块）
  * ============================================================
  * 收拢双形态项目（常设协会 association / 仅石榴籽杯 cup_only）、
- * 四种通用引擎、预设色板与运行期配置解析。
+ * 三种通用引擎、预设色板与运行期配置解析。
  * 严禁裸写 `process` / `Buffer` / `__dirname` / `fs`。
  */
 
@@ -13,7 +13,6 @@ const {
   RACKET_CAPABILITIES,
   TEAM_CAPABILITIES,
   baseRules,
-  tennisRules,
   buildThemeVars,
 } = require('./base.js');
 const {
@@ -34,7 +33,6 @@ const CANDIDATE_SOURCE = Object.freeze({
 
 const ASSOCIATION_ENGINE = Object.freeze({
   RACKET_POINT: 'racket_point',
-  RACKET_TENNIS: 'racket_tennis',
   GENERIC_TEAM: 'generic_team',
   RANKING_ONLY: 'ranking_only',
 });
@@ -165,9 +163,20 @@ function validateTeamConfig(input, existing = null) {
   };
 }
 
-function defaultCapabilitiesFor(kind, sportType) {
+function defaultCapabilitiesFor(kind, sportType, engineType = '') {
   if (kind === ASSOCIATION_KIND.CUP_ONLY) return [CAPABILITY.EVENTS];
+  if (engineType === ASSOCIATION_ENGINE.RANKING_ONLY) {
+    return [CAPABILITY.SPACE, CAPABILITY.EVENTS];
+  }
   return sportType === SPORT_TYPE.TEAM ? TEAM_CAPABILITIES.slice() : RACKET_CAPABILITIES.slice();
+}
+
+function normalizeEngineCapabilities(engineType, kind, capabilities) {
+  if (engineType !== ASSOCIATION_ENGINE.RANKING_ONLY) return capabilities;
+  if (kind === ASSOCIATION_KIND.CUP_ONLY) return [CAPABILITY.EVENTS];
+  const filtered = (Array.isArray(capabilities) ? capabilities : [])
+    .filter(cap => cap !== CAPABILITY.RANK && cap !== CAPABILITY.MATCH);
+  return filtered.length > 0 ? filtered : [CAPABILITY.SPACE, CAPABILITY.EVENTS];
 }
 
 function sportTypeForEngine(engineType) {
@@ -236,6 +245,9 @@ function validateCustomAssociationInput(input = {}, options = {}) {
   const engineType = existing
     ? existing.engineType
     : (input.engineType || ASSOCIATION_ENGINE.GENERIC_TEAM);
+  if (engineType === 'racket_tennis') {
+    return { ok: false, message: '网球请使用内置网球协会，无需另建项目' };
+  }
   if (!VALID_ENGINES.has(engineType)) {
     return { ok: false, message: '赛制引擎类型无效' };
   }
@@ -293,8 +305,9 @@ function validateCustomAssociationInput(input = {}, options = {}) {
     && existing.kind === ASSOCIATION_KIND.ASSOCIATION) {
     capabilities = existing.capabilities.slice();
   } else {
-    capabilities = defaultCapabilitiesFor(kind, sportType);
+    capabilities = defaultCapabilitiesFor(kind, sportType, engineType);
   }
+  capabilities = normalizeEngineCapabilities(engineType, kind, capabilities);
 
   let teamConfig = null;
   if (engineType === ASSOCIATION_ENGINE.GENERIC_TEAM) {
@@ -383,7 +396,7 @@ function resolveAssociationConfig(associationId, schoolAssocDoc = null, builtinL
       candidateSource,
       engineType: builtin.sportType === SPORT_TYPE.TEAM
         ? (builtin.teamSportFormat || 'team')
-        : (builtin.format && builtin.format.scoring === 'tennis' ? ASSOCIATION_ENGINE.RACKET_TENNIS : ASSOCIATION_ENGINE.RACKET_POINT),
+        : (builtin.format && builtin.format.scoring === 'tennis' ? 'racket_tennis' : ASSOCIATION_ENGINE.RACKET_POINT),
       archived: Boolean(doc && doc.archived),
       sortOrder: Number((doc && doc.sortOrder) ?? 0),
       status: (doc && doc.status) || builtin.status,
@@ -422,11 +435,6 @@ function resolveAssociationConfig(associationId, schoolAssocDoc = null, builtinL
       genericTeamRules: normalizeGenericTeamRules({ presetKey }, teamConfig),
       teamConfig,
     };
-  } else if (engineType === ASSOCIATION_ENGINE.RACKET_TENNIS) {
-    engineFields = {
-      ...tennisRules(),
-      defaultCollegeFormat: 'single_elim',
-    };
   } else if (engineType === ASSOCIATION_ENGINE.RANKING_ONLY) {
     engineFields = {
       ...baseRules(),
@@ -439,11 +447,12 @@ function resolveAssociationConfig(associationId, schoolAssocDoc = null, builtinL
     };
   }
 
-  const capabilities = kind === ASSOCIATION_KIND.CUP_ONLY
+  const rawCapabilities = kind === ASSOCIATION_KIND.CUP_ONLY
     ? [CAPABILITY.EVENTS]
     : (Array.isArray(schoolAssocDoc.capabilities) && schoolAssocDoc.capabilities.length > 0
       ? schoolAssocDoc.capabilities.slice()
-      : defaultCapabilitiesFor(kind, engineFields.sportType));
+      : defaultCapabilitiesFor(kind, engineFields.sportType, engineType));
+  const capabilities = normalizeEngineCapabilities(engineType, kind, rawCapabilities);
 
   return {
     id: associationId,

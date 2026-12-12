@@ -28,7 +28,8 @@ async function authority(ctx) {
     && ctx.schoolMember.schoolId === ctx.schoolId && ctx.schoolMember.collegeId)
     ? ctx.schoolMember.collegeId
     : '';
-  const leadDoc = leadCollegeId && ctx.repo && ctx.repo.sportsMeetCollegeLeads
+  const hasCupProject = activeConfigs.some(assoc => assoc.kind === ASSOCIATION_KIND.CUP_ONLY);
+  const leadDoc = hasCupProject && leadCollegeId && ctx.repo.sportsMeetCollegeLeads
     ? await ctx.repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(ctx.schoolId, leadCollegeId))
     : null;
   const activeCupLead = Boolean(

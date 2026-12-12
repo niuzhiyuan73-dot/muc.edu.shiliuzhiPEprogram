@@ -44,7 +44,6 @@ const {
   memberRatingKey, ratingSeqKey, belongsToSchoolScope, schoolScope, schoolMemberKey, schoolKey,
   PLATFORM_STATUS, SCHOOL_MEMBER_STATUS,
 } = require('../../shared/utils/school.js');
-const { allAssociations } = require('../../shared/utils/associations.js');
 const { isDoublesDiscipline } = require('../../shared/services/college-tie.js');
 const { materializeSortKeys } = require('../../shared/utils/rating-sort.js');
 
@@ -566,53 +565,30 @@ async function settleMatchInTransaction(tx, ctx, match, options = {}) {
  * 不跟上的后果是榜单把已转出的人算进排名、或把项目筛错。所以会籍的每条写入
  * 路径都要调一次这里。
  *
- * 【为什么不是一个一个池地算键】
- * 评级的键是「学校 + 协会 + 用户 + 池」，一个人在同一所学校最多 6 协会 × 4 池
- * = 24 条。调用方通常只知道「这个人在这所学校」，不知道他在哪几个协会有评级
- * 文档，因此默认扫全部协会、只写**已经存在**的文档——缺失的池不补建档，因为
- * 建档是结算的职责（惰性初始化，起点分要按当时的性别算）。
- *
- * 【事务预算】
- * 最坏 24 读；只有字段真的变了才写（首次回填后通常 0 写）。转校是低频路径，
- * 原校满配时约 48 个操作，加上转校自身的约 31 个仍在 100 以内。
- *
- * @param {Object} tx 事务内仓储
- * @param {Object} params
- * @param {string} params.userId
- * @param {string} params.schoolId
- * @param {string[]|null} [params.associations] 只同步这些协会；null = 全部协会
- * @param {string} [params.gender] 不传则保留原值（只改状态时用）
- * @param {string} params.memberStatus 目标在册状态
- * @param {Date|string|number} [params.now]
- * @returns {Promise<{scanned:number, updated:number, missing:number, changed:string[]}>}
+ * 事务外按学校、项目和本人查询已有档案。事务内按主键重读，只改档案字段，
+ * 避免覆盖同时结算的等级分。空列表不补建档，也不扫描未参赛的项目。
  */
 async function syncRatingProfileInTransaction(tx, {
-  userId, schoolId, associations = null, gender, memberStatus, now = null,
+  userId, schoolId, ratingIds, gender, memberStatus, now = null,
 }) {
   if (!userId || typeof userId !== 'string') throw new Error('评级档案同步缺少用户编号');
   if (!Object.values(SCHOOL_MEMBER_STATUS).includes(memberStatus)) {
     throw new Error(`未知的在册状态：${String(memberStatus)}`);
   }
-  const list = Array.isArray(associations) && associations.length
-    ? associations
-    : allAssociations().map(sport => sport.id);
   const syncedAt = now === null || now === undefined ? null : new Date(now).toISOString();
   const changed = [];
   let scanned = 0;
   let missing = 0;
   const pending = [];
-  for (const association of list) {
-    const scope = { schoolId, association };
-    for (const pool of ALL_RATING_POOLS) {
-      const id = memberRatingKey(userId, pool, scope);
-      scanned += 1;
-      // 顺序点读而非整表扫：转校/入会都是低频路径，且这里只关心这一个人。
-      const doc = await tx.memberRatings.getById(id);
-      if (!doc) { missing += 1; continue; }
-      const nextGender = gender === undefined ? (doc.gender || '') : String(gender || '');
-      if (doc.gender === nextGender && doc.memberStatus === memberStatus) continue;
-      pending.push({ id, doc, nextGender });
-    }
+  for (const id of ratingIds) {
+    scanned += 1;
+    // 顺序点读而非整表扫：转校/入会都是低频路径，且这里只关心这一个人。
+    const doc = await tx.memberRatings.getById(id);
+    if (!doc) { missing += 1; continue; }
+    if (doc.schoolId !== schoolId || doc.userId !== userId) continue;
+    const nextGender = gender === undefined ? (doc.gender || '') : String(gender || '');
+    if (doc.gender === nextGender && doc.memberStatus === memberStatus) continue;
+    pending.push({ id, doc, nextGender });
   }
   for (const { id, doc, nextGender } of pending) {
     await tx.memberRatings.set(id, {
@@ -622,6 +598,16 @@ async function syncRatingProfileInTransaction(tx, {
     changed.push(id);
   }
   return { scanned, updated: changed.length, missing, changed };
+}
+
+// 主事务最多同步 12 条（24 次读写）。超出的档案和转入校档案每批最多 80 次读写。
+const PROFILE_TX_LIMIT = 12;
+async function syncSchoolRatingsInBatches(repo, { ratingIds, ...profile }) {
+  for (let i = 0; i < ratingIds.length; i += 40) {
+    await repo.transaction(tx => syncRatingProfileInTransaction(tx, {
+      ...profile, ratingIds: ratingIds.slice(i, i + 40),
+    }));
+  }
 }
 
 /* ------------------------------------- 管理员评级调整（Elo 交接 §5.3） */
@@ -790,5 +776,6 @@ module.exports = {
   // 事务读写
   settleMatchInTransaction,
   syncRatingProfileInTransaction,
+  syncSchoolRatingsInBatches, PROFILE_TX_LIMIT,
   adjustMemberRating,
 };

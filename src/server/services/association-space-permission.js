@@ -19,6 +19,9 @@
  */
 
 const { canSchoolAction, isPlatformAdminCtx, isLocalActiveMember, schoolReadable } = require('./school-permission.js');
+const { SPORT_TYPE, isTeamSport } = require('../../shared/utils/associations.js');
+const { getBuiltinAssociation } = require('../../shared/associations/registry.js');
+const { ASSOCIATION_ENGINE } = require('../../shared/associations/custom.js');
 
 /**
  * 能不能管理本协会空间（建组、选人、发通知、发训练、确认签到）。
@@ -50,8 +53,56 @@ function canReadAssociationSpace(ctx) {
   return isPlatformAdminCtx(ctx) || isLocalActiveMember(ctx);
 }
 
+function supportsPersonalMatches(config) {
+  return Boolean(config && config.sportType !== SPORT_TYPE.TEAM
+    && config.engineType !== ASSOCIATION_ENGINE.RANKING_ONLY);
+}
+
+/** 团队项目或名次公示项目不得走个人比赛录分 / 结算入口。 */
+function personalScoreBlocker(ctx) {
+  // 云端只在本次请求中解析自定义项目，不能只查进程内的内置注册表。
+  const config = ctx && ctx.associationConfig;
+  if (config ? config.sportType === SPORT_TYPE.TEAM : isTeamSport(ctx && ctx.association)) {
+    return '该协会为团队项目，比赛成绩请在球队赛事中录入';
+  }
+  if (config && config.engineType === ASSOCIATION_ENGINE.RANKING_ONLY) {
+    return '名次公示项目不能录入个人比分';
+  }
+  return '';
+}
+
+/** 团队项目或名次公示项目不得发布 / 报名 / 抽签 / 开赛个人赛事。 */
+function personalEventBlocker(ctx) {
+  const config = ctx && ctx.associationConfig;
+  if (config && config.engineType === ASSOCIATION_ENGINE.RANKING_ONLY) {
+    return '名次公示项目仅支持学院名次公示，不支持个人赛事与个人比分录入';
+  }
+  if (config ? config.sportType === SPORT_TYPE.TEAM : isTeamSport(ctx && ctx.association)) {
+    return '该协会为团队项目，请使用球队赛事流程';
+  }
+  return '';
+}
+
+/** 服务端按项目配置校验计分方式，防止网球计分写入普通项目或反向错写。 */
+function scoringModeBlocker(ctx, record) {
+  const config = (ctx && ctx.associationConfig) || getBuiltinAssociation(ctx && ctx.association);
+  const expected = config && config.format && config.format.scoring === 'tennis' ? 'tennis' : 'point';
+  const actual = record && record.scoring === 'tennis' ? 'tennis' : 'point';
+  if (actual === 'tennis' && expected !== 'tennis') {
+    return '当前项目不支持网球计分方式，网球比赛请在网球协会中录入';
+  }
+  if (expected === 'tennis' && actual !== 'tennis') {
+    return '网球项目请使用网球计分方式录入比分';
+  }
+  return '';
+}
+
 module.exports = {
   canManageAssociationSpace,
   canParticipateInAssociation,
   canReadAssociationSpace,
+  supportsPersonalMatches,
+  personalScoreBlocker,
+  personalEventBlocker,
+  scoringModeBlocker,
 };

@@ -9,15 +9,16 @@ const { buildSchoolApplication, buildSchoolAccount } = require('./school-member.
 const { buildProfilePatch } = require('../../shared/services/profile.js');
 const { POINTS_MAP_FIELD, ANCHOR_MAP_FIELD, VERSION_FIELD, UPDATED_FIELD } = require('./season-points.js');
 const { accountDirectoryFields } = require('./account-directory.js');
-const { allAssociations } = require('../../shared/utils/associations.js');
 const { detachUserFromTeams } = require('./team-service.js');
-const { syncRatingProfileInTransaction } = require('./school-rating-service.js');
+const { loadSchoolAssociations } = require('./school-association-service.js');
+const { personalEventBlocker } = require('./association-space-permission.js');
+const { syncRatingProfileInTransaction, syncSchoolRatingsInBatches, PROFILE_TX_LIMIT } = require('./school-rating-service.js');
 const {
   isPrivacyMaskEnabled, maskRealName, maskDisplayName, maskPublicNickName,
 } = require('../../shared/utils/privacy-mask.js');
 const { checkUgcContent } = require('./ugc-safety.js');
 const {
-  schoolMemberKey, schoolRoleKey, schoolMembershipKey, collegeKey,
+  schoolMemberKey, schoolRoleKey, schoolMembershipKey, collegeKey, schoolKey, requireSchoolId,
   PLATFORM_ROLE, PLATFORM_STATUS, SCHOOL_MEMBER_STATUS, SCHOOL_ROLE,
 } = require('../../shared/utils/school.js');
 const {
@@ -116,10 +117,44 @@ function retainSeasonPoints(application, previous) {
   }
 }
 
+// 退校按本人实际授权清理，覆盖停用、归档和已下线的项目。事务不能条件查询，
+// 先读账号版本再列授权，事务内重读账号。授撤权与退校共用该账号版本作并发锁，
+// 版本一致时可直接按自然键撤销快照中的授权，无需在事务里逐项目扫描。
+const membershipVersion = user => Number(user && user.membershipRevision || 0);
+async function activeMemberships(repo, userId, schoolId) {
+  if (!schoolId) return [];
+  const safeSchoolId = requireSchoolId(schoolId);
+  const rows = await repo.memberships.listByUser(userId);
+  return rows.filter(row => row
+    && row.schoolId === safeSchoolId
+    && row.userId === userId
+    && row.status === 'active'
+    && typeof row.association === 'string'
+    && row.association.length > 0
+    && row._id === schoolKey('mb', safeSchoolId, row.association, userId));
+}
+
+// 学籍变更只查本人已有的评级。退队与评级共用本次读取的目录，停用和归档项目仍在其中。
+async function loadProfileScope(repo, schoolId, userId) {
+  const { configs, docsById } = await loadSchoolAssociations(repo, schoolId);
+  // 旧项目可能已有评级，包括今天不再开放个人赛的项目。按已有行更新，不为缺失的池单独发请求。
+  const associations = [...new Set([...configs.map(config => config.id), ...docsById.keys()])];
+  const ratings = await repo.memberRatings.listForProfile(schoolId, userId, associations);
+  return { configs, ratingIds: ratings.map(row => row._id) };
+}
+
+async function revokeMemberships(tx, rows, actorId, now) {
+  for (const row of rows) {
+    await tx.memberships.set(row._id, {
+      ...row, role: 'member', collegeId: '', status: 'revoked', updatedBy: actorId, updatedAt: now,
+    });
+  }
+}
+
 function createSchoolHandlers({ claimKey }) {
   const refused = (message) => ({ ok: false, account: null, message });
   const freshContext = (tx, ctx) => buildSchoolContext({ repo: tx, actorId: ctx.actorId,
-    scope: { schoolId: ctx.schoolId, association: ctx.association }, now: ctx.now });
+    scope: { schoolId: ctx.schoolId, association: ctx.association }, now: ctx.now, identityAction: ctx.schoolIdentityAction });
   // 只下发展示字段，不下发 openId 等账号隐私。
   const publicAccountOf = user => ({ userId: user._id, nickName: user.nickName || '',
     realName: user.realName || '', gender: user.gender || '' });
@@ -229,6 +264,9 @@ function createSchoolHandlers({ claimKey }) {
       ? await ctx.repo.forScope(ctx).schoolMembers.getById(reviewTargetId) : null;
     const priorMembers = reviewTarget && reviewTarget.studentId
       ? await ctx.repo.forScope(ctx).schoolMembers.listByStudentId(reviewTarget.studentId) : [];
+    const { ratingIds } = reviewTarget
+      ? await loadProfileScope(ctx.repo, ctx.schoolId, payload.userId) : { ratingIds: [] };
+    let approvedUserGender;
     const result = await ctx.repo.transaction(async tx => {
       const fresh = await freshContext(tx, ctx);
       if (!canSchoolAction(fresh, 'reviewMembers', fresh)) return refused('没有本校审核权限');
@@ -241,6 +279,7 @@ function createSchoolHandlers({ claimKey }) {
       if (!user || user.platformStatus !== 'active') return refused('申请人账号不可用');
       const approved = payload.decision === 'approve';
       if (approved) {
+        approvedUserGender = user.gender;
         if (user.primarySchoolId && user.primarySchoolId !== fresh.schoolId) return refused('申请人已有其他学校身份');
         // transferred 也算「已占用」：转走者的学号仍留在原校学籍行上，不能让
         // 另一个账号拿它重新审批（同一账号 row.userId === user._id 不受影响）。
@@ -259,13 +298,10 @@ function createSchoolHandlers({ claimKey }) {
       const next = { ...application, status: approved ? 'active' : 'rejected', reviewedBy: fresh.actorId,
         reviewedAt: fresh.now, reviewReason: reason, revision: application.revision + 1 };
       await tx.schoolMembers.set(id, next);
-      // 入会通过：评级表里的 gender / memberStatus 是物化副本（方案 A），
-      // 重入校的人可能还留着上一次的评级文档（status 停在 transferred/left），
-      // 这里一并恢复为 active，否则榜单仍会把他排除在外。
-      // 新会员通常一条评级都没有，24 次点读全是 missing——低频路径，可接受。
+      // 重入校时恢复旧评级，首次入校无档案时不产生评级点读或写入。
       if (approved) {
         await syncRatingProfileInTransaction(tx, {
-          userId: user._id, schoolId: fresh.schoolId,
+          userId: user._id, schoolId: fresh.schoolId, ratingIds: ratingIds.slice(0, PROFILE_TX_LIMIT),
           gender: user.gender, memberStatus: SCHOOL_MEMBER_STATUS.ACTIVE, now: fresh.now,
         });
       }
@@ -274,6 +310,17 @@ function createSchoolHandlers({ claimKey }) {
         revision: next.revision, at: fresh.now });
       return { ok: true, account: next, message: '' };
     });
+    if (result.ok && ratingIds.length > PROFILE_TX_LIMIT) {
+      try {
+        await syncSchoolRatingsInBatches(ctx.repo, {
+          userId: payload.userId, schoolId: ctx.schoolId,
+          gender: approvedUserGender, memberStatus: SCHOOL_MEMBER_STATUS.ACTIVE,
+          now: ctx.now, ratingIds: ratingIds.slice(PROFILE_TX_LIMIT),
+        });
+      } catch (err) {
+        console.error('[reviewSchoolMembership] 剩余评级恢复失败，榜单可能暂缺该会员', err && err.message);
+      }
+    }
     return ok(result);
   }
 
@@ -387,9 +434,15 @@ function createSchoolHandlers({ claimKey }) {
       ? schoolMemberKey(payload.userId, ctx.schoolId) : '';
     const transferTarget = transferTargetId
       ? await ctx.repo.forScope(ctx).schoolMembers.getById(transferTargetId) : null;
+    const source = transferTarget && transferTarget.transferFrom;
+    const snapshot = source ? await ctx.repo.users.getById(payload.userId) : null;
+    const oldRoles = await activeMemberships(ctx.repo, payload.userId, source);
+    const { configs, ratingIds } = source
+      ? await loadProfileScope(ctx.repo, source, payload.userId) : { ratingIds: [] };
     const priorMembers = transferTarget && transferTarget.studentId
       ? await ctx.repo.forScope(ctx).schoolMembers.listByStudentId(transferTarget.studentId) : [];
 
+    let movedUserGender;
     const result = await ctx.repo.transaction(async tx => {
       const fresh = await freshContext(tx, ctx);
       if (!canSchoolAction(fresh, 'reviewMembers', fresh)) return refused('没有本校审核权限');
@@ -408,6 +461,7 @@ function createSchoolHandlers({ claimKey }) {
       let moved = null;
 
       if (approved) {
+        movedUserGender = user.gender;
         const fromSchoolId = application.transferFrom;
         if (fromSchoolId === fresh.schoolId) return refused('申请人已经属于本校');
         // 【陈旧申请必须挡住】（2026-10-26 只读审查 P2-4）
@@ -431,6 +485,9 @@ function createSchoolHandlers({ claimKey }) {
         if (Number.isInteger(application.identityVersion) &&
             Number(user.schoolIdentityVersion || 0) !== application.identityVersion) {
           return refused('申请人的学校身份已变化，请让申请人重新提交转校申请');
+        }
+        if (!snapshot || source !== fromSchoolId || membershipVersion(snapshot) !== membershipVersion(user)) {
+          return refused('申请人的项目授权已变化，请刷新后重新审核');
         }
         // 目标学校这一侧：学号占用与学院复核，与首次入会同一把尺子
         if (priorMembers.some(row => row.userId !== user._id && row.studentId === application.studentId &&
@@ -461,26 +518,18 @@ function createSchoolHandlers({ claimKey }) {
           await tx.schoolRoles.set(fromRoleKey, { ...fromRole, status: 'disabled',
             updatedBy: fresh.actorId, updatedAt: fresh.now });
         }
-        const revokedAssociations = [];
-        for (const sport of allAssociations()) {
-          const key = schoolMembershipKey(user._id, { schoolId: fromSchoolId, association: sport.id });
-          const row = await tx.memberships.get(key);
-          if (!row || row.status !== 'active') continue;
-          await tx.memberships.set(key, { ...row, status: 'revoked',
-            updatedBy: fresh.actorId, updatedAt: fresh.now });
-          revokedAssociations.push(sport.id);
-        }
+        const revokedAssociations = oldRoles.map(row => row.association);
+        await revokeMemberships(tx, oldRoles, fresh.actorId, fresh.now);
         await tx.users.set(user._id, { ...user, primarySchoolId: fresh.schoolId,
+          membershipRevision: membershipVersion(user) + 1,
           schoolIdentityVersion: Number(user.schoolIdentityVersion || 0) + 1 });
         // 评级副本跟着转出：本人在原校各协会的评级文档要标成 transferred，
         // 否则原校榜单仍把转走的人算进排名（榜单按 memberStatus 过滤，方案 A）。
         //
-        // 目标学校那一侧**不扫**：转校进来的人在新校还没有评级文档（惰性建档），
-        // 扫一遍要多 24 次读，而转校事务本身已约 31 个操作、满配时加原校这一侧
-        // 就到 79，再翻一倍就撞 100 的预算了。真有残留（转出后又转回），由回填
-        // 脚本按 school_members 的权威值纠正。
+        // 本事务最多 36 条授权写入、24 次评级读写及约 20 次身份与审计操作。
+        // 目标学校的既有评级在提交后另开事务恢复。
         await syncRatingProfileInTransaction(tx, {
-          userId: user._id, schoolId: fromSchoolId,
+          userId: user._id, schoolId: fromSchoolId, ratingIds: ratingIds.slice(0, PROFILE_TX_LIMIT),
           gender: user.gender, memberStatus: SCHOOL_MEMBER_STATUS.TRANSFERRED, now: fresh.now,
         });
         // 原学校备案：不需要它同意，但「谁在什么时候转走、停了哪些身份」要留痕
@@ -513,15 +562,25 @@ function createSchoolHandlers({ claimKey }) {
     // 撤销都会多读几份集合，塞进上面那个事务会把一次转校放大到撞 100 次操作上限；
     // 而且它们失败也不该把已经通过的转校回滚——转校是主事实，残留可以再清一次。
     if (result && result.ok && result.moved) {
+      try {
+        await syncSchoolRatingsInBatches(ctx.repo, {
+          userId: payload.userId, schoolId: result.moved.fromSchoolId,
+          gender: movedUserGender, memberStatus: SCHOOL_MEMBER_STATUS.TRANSFERRED,
+          now: ctx.now, ratingIds: ratingIds.slice(PROFILE_TX_LIMIT),
+        });
+      } catch (err) {
+        console.error('[reviewSchoolTransfer] 原校剩余评级同步失败', err && err.message);
+      }
       // 【转校转回：恢复目标校评级副本】目标校此前可能留有该用户的评级文档
       // （上次转出时被置为 transferred）。school_members 这里是 active，但评级
       // 不 active 会让榜单继续把他排除在外。只写**已存在**的文档、不建新档；
-      // 独立事务、失败仅记日志（下次结算/回填纠正）。
+      // 按真实存在文档分批事务，失败仅记日志，可通过回填纠正。
       try {
-        await ctx.repo.transaction(tx => syncRatingProfileInTransaction(tx, {
+        const target = await loadProfileScope(ctx.repo, ctx.schoolId, payload.userId);
+        await syncSchoolRatingsInBatches(ctx.repo, {
           userId: payload.userId, schoolId: ctx.schoolId,
-          memberStatus: SCHOOL_MEMBER_STATUS.ACTIVE, now: ctx.now,
-        }));
+          memberStatus: SCHOOL_MEMBER_STATUS.ACTIVE, now: ctx.now, ratingIds: target.ratingIds,
+        });
       } catch (err) {
         console.error('[reviewSchoolTransfer] 目标校评级副本恢复失败，榜单可能暂缺该会员', err && err.message);
       }
@@ -538,6 +597,7 @@ function createSchoolHandlers({ claimKey }) {
       }
       try {
         result.teams = await detachUserFromTeams(ctx.repo, {
+          configs,
           schoolId: result.moved.fromSchoolId,
           userId: payload.userId,
           now: ctx.now,
@@ -684,6 +744,8 @@ function createSchoolHandlers({ claimKey }) {
       platformStatus: ctx.actor.platformStatus || '',
     } : null,
       account: active ? ctx.schoolMember : null,
+      associationEnabled: Boolean(ctx.associationConfig),
+      personalEventBlockReason: ctx.associationConfig ? personalEventBlocker(ctx) : '',
       // 本人权限档位：校级 / 协会 / 学院，普通会员为空串（展示标签退回「会员」）。
       permission: manageable ? permissionOf(ctx.schoolRole, ctx.membership) : '',
       permissionLabel: manageable ? permissionLabelOf(ctx.schoolRole, ctx.membership) : '',
@@ -898,6 +960,9 @@ function createSchoolHandlers({ claimKey }) {
         });
       }
 
+      if (payload.permission !== PERMISSION.SCHOOL_ADMIN) {
+        await tx.users.set(user._id, { ...user, membershipRevision: membershipVersion(user) + 1 });
+      }
       await tx.audit.append({
         _id: `grant_${payload.permission}_${user._id}_${make ? 'grant' : 'revoke'}`,
         action: 'grantSchoolPermission', schoolId: fresh.schoolId, association: fresh.association,
@@ -965,7 +1030,7 @@ function createSchoolHandlers({ claimKey }) {
      * 另一位成员，或由平台管理员处理，不允许自助注销。将来若产品要求放开，
      * 触发条件是「上线后出现校级管理员交接流程」，届时再补计数文档。
      */
-    const snapshot = await ctx.repo.users.getById(ctx.actorId);
+    const snapshot = ctx.actor;
     if (!snapshot || snapshot.platformStatus !== PLATFORM_STATUS.ACTIVE) {
       return ok({ ok: false, deactivated: false, message: '账号已注销或不可用' });
     }
@@ -973,20 +1038,15 @@ function createSchoolHandlers({ claimKey }) {
       return ok({ ok: false, deactivated: false, message: '平台管理员账号不可自助注销，请先交接权限' });
     }
     const targetSchoolId = snapshot.primarySchoolId || ctx.schoolId || '';
-    const initialRole = targetSchoolId
-      ? await ctx.repo.schoolRoles.getById(schoolRoleKey(ctx.actorId, targetSchoolId))
-      : null;
-    if (initialRole && initialRole.status === 'active' && initialRole.role === SCHOOL_ROLE.ADMIN) {
-      return ok({
-        ok: false, deactivated: false,
-        message: '校级管理员账号不可自助注销，请先完成权限交接或联系平台管理员',
-      });
+    if (ctx.schoolId === targetSchoolId && ctx.schoolRole?.status === 'active' && ctx.schoolRole.role === SCHOOL_ROLE.ADMIN) {
+      return ok({ ok: false, deactivated: false, message: '校级管理员账号不可自助注销，请先完成权限交接或联系平台管理员' });
     }
 
     // 先把「要撤销的运动会授权」读出来；事务内不能查询集合，只能按主键点读。
-    const [leadRows, meetRows] = await Promise.all([
+    const [leadRows, meetRows, memberships] = await Promise.all([
       targetSchoolId ? ctx.repo.sportsMeetCollegeLeads.listBySchool(targetSchoolId) : [],
       targetSchoolId ? ctx.repo.sportsMeets.listBySchool(targetSchoolId) : [],
+      activeMemberships(ctx.repo, ctx.actorId, targetSchoolId),
     ]);
     const activeLeads = (leadRows || []).filter(doc => doc
       && doc.schoolId === targetSchoolId
@@ -997,24 +1057,37 @@ function createSchoolHandlers({ claimKey }) {
       && doc.chiefJudge
       && doc.chiefJudge.userId === ctx.actorId
       && doc.chiefJudge.status === 'active');
-    // 每撤销一条授权是「读 + 写」2 次操作；与 6 个协会会籍、账号/学籍/角色
-    // 同处一个事务，必须留出预算。超过 25 条在任授权的账号先要求人工交接，
-    // 不要让注销在云端撞 100 次事务上限、变成一句“服务异常”。
-    const MAX_MEET_ROLE_CLEANUP = 25;
-    if (activeLeads.length + activeChiefMeets.length > MAX_MEET_ROLE_CLEANUP) {
+    // 运动会每项 2 次读写，协会每项 1 次写入。预留 24 次评级读写、10 次账号与审计操作。
+    const meetRoles = activeLeads.length + activeChiefMeets.length;
+    if (meetRoles > 25 || 2 * meetRoles + memberships.length > 65) {
       return ok({
         ok: false, deactivated: false,
-        message: '在任运动会授权过多，请先联系管理员完成交接后再注销',
+        message: '在任项目或运动会授权过多，请先联系管理员完成交接后再注销',
       });
     }
 
-    // 【退队放在注销事务之前】账号一旦停用，再退队失败就没有「本人可重试」的
-    // 入口；先退队、失败即中止，账号仍可用，用户可稍后重试。退队成功后再注销，
-    // 极端情况下注销事务因并发状态变化失败，用户只是退出球队，仍可重新加入。
+    // 不写持久化注销锁。退队前核对授权快照，最终事务再按最新身份决定是否注销。
+    const changed = current => (current.primarySchoolId || ctx.schoolId || '') !== targetSchoolId
+      || membershipVersion(current) !== membershipVersion(snapshot)
+      || Number(current.meetRoleRevision || 0) !== Number(snapshot.meetRoleRevision || 0);
     let teamCleanup = { detached: 0, captainMoved: 0, archived: 0 };
+    let ratingIds = [];
     if (targetSchoolId) {
       try {
+        const profile = await loadProfileScope(ctx.repo, targetSchoolId, ctx.actorId);
+        ratingIds = profile.ratingIds;
+        const [current, role] = await Promise.all([
+          ctx.repo.users.getById(ctx.actorId),
+          ctx.repo.schoolRoles.getById(schoolRoleKey(ctx.actorId, targetSchoolId)),
+        ]);
+        if (!current || current.platformStatus !== PLATFORM_STATUS.ACTIVE || changed(current)) {
+          return ok({ ok: false, deactivated: false, message: '学校归属或项目、运动会授权已变化，请刷新后重试注销' });
+        }
+        if (current.platformRole === PLATFORM_ROLE.ADMIN || (role?.status === 'active' && role.role === SCHOOL_ROLE.ADMIN)) {
+          return ok({ ok: false, deactivated: false, message: '管理员账号不可自助注销，请先完成权限交接' });
+        }
         teamCleanup = await detachUserFromTeams(ctx.repo, {
+          configs: profile.configs,
           schoolId: targetSchoolId,
           userId: ctx.actorId,
           now: new Date(ctx.now || Date.now()).toISOString(),
@@ -1038,9 +1111,8 @@ function createSchoolHandlers({ claimKey }) {
       }
 
       const schoolId = current.primarySchoolId || ctx.schoolId || '';
-      if (schoolId !== targetSchoolId
-        || Number(current.meetRoleRevision || 0) !== Number(snapshot.meetRoleRevision || 0)) {
-        return { ok: false, deactivated: false, message: '学校归属或运动会授权已变化，请刷新后重试注销' };
+      if (changed(current)) {
+        return { ok: false, deactivated: false, message: '学校归属或项目、运动会授权已变化，请刷新后重试注销' };
       }
       const memberKey = schoolId ? schoolMemberKey(ctx.actorId, schoolId) : '';
       const roleKey = schoolId ? schoolRoleKey(ctx.actorId, schoolId) : '';
@@ -1058,15 +1130,6 @@ function createSchoolHandlers({ claimKey }) {
         ? claimKey(schoolId, member.studentId)
         : '';
       const claimDoc = claimId ? await tx.studentIdClaims.getById(claimId) : null;
-
-      const memberships = [];
-      if (schoolId) {
-        for (const assoc of allAssociations()) {
-          const mbKey = schoolMembershipKey(ctx.actorId, { schoolId, association: assoc.id });
-          const mb = await tx.memberships.getById(mbKey);
-          if (mb && mb.status === 'active') memberships.push(mb);
-        }
-      }
 
       // 同一集合的所有点读必须先于该集合首次写入。
       const leadsToRevoke = [];
@@ -1102,6 +1165,7 @@ function createSchoolHandlers({ claimKey }) {
         // directoryRealName / directoryNickName 与对应的排序键；只清 realName
         // 会留下可检索的实名副本，注销响应就不能再说「个人资料已脱敏清除」。
         ...directoryFields,
+        membershipRevision: membershipVersion(current) + 1,
         platformStatus: PLATFORM_STATUS.DISABLED,
         deleted: true,
         deactivatedAt: nowIso,
@@ -1120,7 +1184,7 @@ function createSchoolHandlers({ claimKey }) {
       }
       if (schoolId) {
         await syncRatingProfileInTransaction(tx, {
-          userId: ctx.actorId, schoolId,
+          userId: ctx.actorId, schoolId, ratingIds: ratingIds.slice(0, PROFILE_TX_LIMIT),
           gender: current.gender, memberStatus: SCHOOL_MEMBER_STATUS.LEFT, now: nowIso,
         });
       }
@@ -1141,11 +1205,7 @@ function createSchoolHandlers({ claimKey }) {
         });
       }
 
-      for (const mb of memberships) {
-        await tx.memberships.set(mb._id, {
-          ...mb, role: 'member', collegeId: '', status: 'revoked', updatedBy: ctx.actorId, updatedAt: nowIso,
-        });
-      }
+      await revokeMemberships(tx, memberships, ctx.actorId, nowIso);
 
       // 保留已撤销的运动会授权记录，供管理端查阅。
       for (const { key, doc } of leadsToRevoke) {
@@ -1187,6 +1247,17 @@ function createSchoolHandlers({ claimKey }) {
         message: '账号已注销，个人资料已脱敏清除',
       };
     });
+    if (result.deactivated && ratingIds.length > PROFILE_TX_LIMIT) {
+      try {
+        await syncSchoolRatingsInBatches(ctx.repo, {
+          userId: ctx.actorId, schoolId: targetSchoolId,
+          gender: snapshot.gender, memberStatus: SCHOOL_MEMBER_STATUS.LEFT,
+          now: ctx.now, ratingIds: ratingIds.slice(PROFILE_TX_LIMIT),
+        });
+      } catch (err) {
+        console.error('[deactivateMySchoolAccount] 剩余评级注销同步失败', err && err.message);
+      }
+    }
     return ok(result);
   }
 

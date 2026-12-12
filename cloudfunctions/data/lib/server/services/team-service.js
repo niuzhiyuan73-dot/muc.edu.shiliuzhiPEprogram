@@ -35,7 +35,7 @@ const {
   TEAM_STATUS, TEAM_STATUS_LABEL, TEAM_TYPE, TEAM_TYPE_LABEL,
   TEAM_MEMBER_STATUS, TEAM_MEMBER_STATUS_LABEL,
 } = require('../../shared/utils/constants.js');
-const { sportTypeOf, sportKeyOf, allAssociations, SPORT_TYPE } = require('../../shared/utils/associations.js');
+const { sportTypeOf, sportKeyOf, SPORT_TYPE } = require('../../shared/utils/associations.js');
 const { ASSOCIATION_KIND, CANDIDATE_SOURCE } = require('../../shared/associations/custom.js');
 const { loadSchoolAssociations } = require('./school-association-service.js');
 const { teamSportStrategyFor } = require('../../shared/utils/team-sport-rules.js');
@@ -1041,25 +1041,10 @@ async function removeCollegeTeamMember(payload = {}, ctx) {
 /* ---------------- 会员离开学校时的球队清理 ---------------- */
 
 /** 有球队的协会 id（内置 + 本校所有自定义团队项目，确保停用/归档项目也清理到位）。 */
-async function teamAssociationIdsForSchool(repo, schoolId) {
-  const ids = new Set(
-    allAssociations()
-      .filter(item => item.sportType === SPORT_TYPE.TEAM)
-      .map(item => item.id),
-  );
-  if (repo && schoolId) {
-    try {
-      const { configs } = await loadSchoolAssociations(repo, schoolId);
-      for (const cfg of configs || []) {
-        if (cfg && cfg.id && cfg.sportType === SPORT_TYPE.TEAM) {
-          ids.add(cfg.id);
-        }
-      }
-    } catch (_err) {
-      // 最小测试桩缺少 schoolAssociations 时保留内置团队协会清单
-    }
-  }
-  return [...ids];
+async function teamAssociationIdsForSchool(repo, schoolId, configs) {
+  // 目录读取失败必须让调用方中止注销或报告转校清理失败。
+  const projects = configs || (await loadSchoolAssociations(repo, schoolId)).configs;
+  return projects.filter(item => item.sportType === SPORT_TYPE.TEAM).map(item => item.id);
 }
 
 /**
@@ -1085,12 +1070,13 @@ async function teamAssociationIdsForSchool(repo, schoolId) {
  * @param {string} params.userId
  * @param {string} [params.now]
  * @param {string} [params.actorId]
+ * @param {Object[]} [params.configs] 同一请求已读取的本校完整项目目录
  * @returns {Promise<{detached:number, captainMoved:number, archived:number}>}
  */
-async function detachUserFromTeams(repo, { schoolId, userId, now, actorId } = {}) {
+async function detachUserFromTeams(repo, { schoolId, userId, now, actorId, configs } = {}) {
   const summary = { detached: 0, captainMoved: 0, archived: 0 };
   if (!repo || !schoolId || !userId) return summary;
-  const associationIds = await teamAssociationIdsForSchool(repo, schoolId);
+  const associationIds = await teamAssociationIdsForSchool(repo, schoolId, configs);
   for (const association of associationIds) {
     const scoped = repo.forScope({ schoolId, association });
     const mine = (await scoped.teamMembers.listByUser(userId)).filter(row => row.status === TEAM_MEMBER_STATUS.ACTIVE);

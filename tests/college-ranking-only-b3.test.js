@@ -134,6 +134,12 @@ test('ranking_only 全链路：发布（免小项/场地）→ 总领队报名 �
   assert.equal(started.ok, true, started.message);
   assert.equal(started.event.isOngoing, true);
   assert.deepEqual(started.ties, []);
+  const forScope = repo.forScope;
+  repo.forScope = scope => {
+    const scoped = forScope(scope);
+    scoped.ties.listByEvent = async () => assert.fail('公示赛没有大场，结赛不应查询');
+    return scoped;
+  };
 
   // 6. 录入名次 + scoreText 结赛
   const col1 = sub1.entry.college;

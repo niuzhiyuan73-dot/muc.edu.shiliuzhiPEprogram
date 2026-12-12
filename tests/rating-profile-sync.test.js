@@ -132,22 +132,30 @@ describe('结算落库带上冗余档案字段', () => {
 /* --------------------------------------- 3. 同步函数本身（幂等与只写变化） */
 
 describe('syncRatingProfileInTransaction', () => {
-  test('只写字段真的变了的文档；扫描数覆盖全部协会 × 全部池', async () => {
+  test('只点读已有的本人评级，重复同步不写，空清单不扫池', async () => {
     const repoRef = createSchoolMemoryRepo({ users: [{ _id: 'u1', gender: 'M' }] });
-    // 只有 pkb 有两条评级，其余协会没有文档——不补建档，只计入 missing
+    // 只有 pkb 有两条评级，其余项目不产生点读，也不补建档。
     for (const pool of [RATING_POOL.SINGLES, RATING_POOL.DOUBLES]) {
       const doc = buildRatingDoc({ userId: 'u1', pool, scope: SCOPE, startElo: 1450, gender: 'M', now: NOW });
       await repoRef.memberRatings.set(doc._id, doc);
     }
+    const rows = await repoRef.memberRatings.listForProfile('muc', 'u1', ['pkb', 'tt', 'bd', 'tn']);
+    const ratingIds = rows.map(row => row._id);
     const first = await repoRef.transaction(async (tx) => syncRatingProfileInTransaction(tx, {
+      ratingIds,
       userId: 'u1', schoolId: 'muc', gender: 'M',
       memberStatus: SCHOOL_MEMBER_STATUS.TRANSFERRED, now: NOW,
     }));
-    assert.equal(first.scanned, 12, '6 协会 × 2 池都要看过一眼');
+    assert.equal(first.scanned, 2);
     assert.equal(first.updated, 2, '只有 pkb 的两条存在');
-    assert.equal(first.missing, 10);
+    assert.equal(first.missing, 0);
+    const empty = await repoRef.transaction(tx => syncRatingProfileInTransaction(tx, {
+      userId: 'u1', schoolId: 'muc', ratingIds: [], memberStatus: SCHOOL_MEMBER_STATUS.LEFT,
+    }));
+    assert.equal(empty.scanned, 0);
 
     const second = await repoRef.transaction(async (tx) => syncRatingProfileInTransaction(tx, {
+      ratingIds,
       userId: 'u1', schoolId: 'muc', gender: 'M',
       memberStatus: SCHOOL_MEMBER_STATUS.TRANSFERRED, now: NOW,
     }));

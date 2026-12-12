@@ -1043,7 +1043,8 @@ async function finishCollegeEvent(payload = {}, ctx) {
   // 只能给「已通过审核」的学院记名次，挡住手滑写进来的学院名。
   const scoped = ctx.repo.forScope(ctx);
   const [allEntries, ties] = await Promise.all([
-    scoped.collegeEntries.listByEvent(event._id), scoped.ties.listByEvent(event._id),
+    scoped.collegeEntries.listByEvent(event._id),
+    event.format === EVENT_FORMAT.RANKING_ONLY ? [] : scoped.ties.listByEvent(event._id),
   ]);
   const entries = allEntries.filter(row => row.eventId === event._id && row.status === COLLEGE_ENTRY_STATUS.APPROVED);
   const unfinishedCount = ties.filter(tie => tie.status !== TIE_STATUS.FINISHED).length;

@@ -277,7 +277,7 @@ function forSchoolIdentity(input) {
     ].includes(name);
     const ctx = isSchoolOnlyHome
       ? { ...await buildMeetContext({ repo: boundRepo, ...binding, scope: { schoolId: scope.schoolId } }), isMock: true }
-      : await buildSchoolContext({ repo: boundRepo, ...binding, scope });
+      : await buildSchoolContext({ repo: boundRepo, ...binding, scope, identityAction: name });
     const result = await handler(payload || {}, ctx);
     // 失败按值返回（{ok:false, message}），与云端 school-request 的 acceptResult 同形。
     // 从前这里 throw，于是同一个「没权限」在四组门面里表现不一：页面得同时写
@@ -303,7 +303,7 @@ function forAssociationSpace(input) {
   const binding = actorBinding();
   const boundRepo = repo;
   return Object.freeze(Object.fromEntries(Object.entries(spaceHandlers).map(([name, handler]) => [name, async payload => {
-    const ctx = await buildSchoolContext({ repo: boundRepo, ...binding, scope: target });
+    const ctx = await buildSchoolContext({ repo: boundRepo, ...binding, scope: target, identityAction: name });
     // isMock 供比赛「对手确认」等口径在本地演示时放宽（见 school-match-service）。
     const result = await handler(payload || {}, Object.freeze({ ...ctx, isMock: true }));
     return result.ok ? result.data : result;

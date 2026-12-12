@@ -3,6 +3,9 @@ const { buildSchoolContext } = require('./school-context.js');
 const { canSchoolAction } = require('./school-permission.js');
 const { schoolKey, schoolAssociationKey, schoolMemberKey, PLATFORM_ROLE, PLATFORM_STATUS, SCHOOL_MEMBER_STATUS } = require('../../shared/utils/school.js');
 const { maskPublicNickName, isPrivacyMaskEnabled } = require('../../shared/utils/privacy-mask.js');
+const { supportsPersonalMatches } = require('./association-space-permission.js');
+const { getBuiltinAssociation } = require('../../shared/associations/registry.js');
+const { resolveAssociationConfig } = require('../../shared/associations/custom.js');
 const { planExchangeDraw, planExchangeMatches, changedExchangeMatches, placementsFromExchange } = require('./exchange-plan.js');
 const { formatOf, normalizeGroupCount, normalizeAdvancePerGroup } = require('../../shared/services/draw.js');
 const {
@@ -149,6 +152,9 @@ async function createExchangeEvent(payload = {}, ctx) {
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
     if (!manages(fresh)) return refused('只有本校管理员或协会负责人可以发起邀请赛');
+    if (!supportsPersonalMatches(fresh.associationConfig)) {
+      return refused('该项目不支持发起跨校邀请赛');
+    }
     const id = schoolKey('xe', fresh.schoolId, fresh.association, fresh.actorId, token);
     const existing = await tx.exchangeEvents.getById(id);
     if (existing) return existing.fingerprint === fingerprint
@@ -157,8 +163,13 @@ async function createExchangeEvent(payload = {}, ctx) {
     for (const schoolId of schoolIds) {
       const school = await tx.schools.getById(schoolId);
       const association = await tx.schoolAssociations.getById(schoolAssociationKey({ schoolId, association: fresh.association }));
-      if (!school || school.schoolId !== schoolId || school.status !== 'active' || !association || association.status !== 'active' ||
-          association.schoolId !== schoolId || association.association !== fresh.association) return refused('参与学校或项目未启用');
+      const assocCfg = association && association.schoolId === schoolId
+        && association.association === fresh.association && association.status === 'active'
+        ? resolveAssociationConfig(fresh.association, association, getBuiltinAssociation)
+        : null;
+      if (!school || school.schoolId !== schoolId || school.status !== 'active' || !supportsPersonalMatches(assocCfg)) {
+        return refused('参与学校或项目未启用');
+      }
       schoolNames[schoolId] = school.name;
     }
     const event = { _id: id, schoolId: fresh.schoolId, association: fresh.association, title, location,

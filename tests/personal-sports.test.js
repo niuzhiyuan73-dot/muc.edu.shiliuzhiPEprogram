@@ -361,3 +361,9 @@ test('meetSchedule 对非数组 entryKeys 脏数据不崩溃，游标前置与�
   const groupIdx = planWithCursor.stages.findIndex(([k]) => k === 'group');
   assert.ok(cursorMatchIdx > 0 && cursorMatchIdx < groupIdx, '游标应在 $group 去重前先过滤');
 });
+
+test('未开设仅杯赛项目时，个人体育中心不读取学院总领队', async () => {
+  const { repo, call } = fixture();
+  repo.sportsMeetCollegeLeads.getById = async () => assert.fail('无需读取杯赛总领队');
+  assert.equal((await call({ section: 'overview' })).ok, true);
+});

@@ -25,7 +25,7 @@
  * 传空即视作访客，任何一行都不高亮「我」。
  *
  * 【列表行为什么只给 canPin】
- * 列表读端（listSchoolEvents）刻意保持精简，只回 `canManage` 一个总闸门。
+ * 列表读端（listSchoolEvents）分别给出管理权和个人赛事发布权。
  * 列表页只用它决定置顶入口；报名 / 抽签 / 开赛等按钮都在详情页，那里才下发
  * 逐项能力。于是列表行只注入 `canPin`，其余能力旗标保持默认（不被使用）。
  *
@@ -557,7 +557,7 @@ async function loadSchoolEventListView(options = {}) {
     eventTotalAll: Number.isFinite(overallTotal) && overallTotal >= 0 ? overallTotal : events.length,
     nextOffset: Number(dto && dto.nextOffset) || (offset + events.length),
     hasMoreEvents: Boolean(dto && dto.hasMore),
-    canPublish: canManage,
+    canPublish: canManage && dto.canPublish !== false,
     canManage,
   };
 }

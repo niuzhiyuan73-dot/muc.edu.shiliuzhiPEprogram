@@ -45,6 +45,7 @@ const { checkUgcContent } = require('./ugc-safety.js');
 const { maskRealName, maskPublicNickName } = require('../../shared/utils/privacy-mask.js');
 const {
   canReadAssociationSpace, canManageAssociationSpace, canParticipateInAssociation,
+  personalEventBlocker,
 } = require('./association-space-permission.js');
 // 角色 / 名单的推导收在 school-actor，两套栈只有一份口径。
 const { buildDirectory, legacyActorOf, actorCollegeNameOf, actorDirectory, userDirectory } = require('./school-actor.js');
@@ -109,7 +110,7 @@ async function freshActorGate(tx, ctx, dir) {
   if (!canReadAssociationSpace(fresh)) {
     return { ok: false, message: '账号已停用，或没有本协会的访问权限', actor: null };
   }
-  return { ok: true, message: '', actor: legacyActorOf(fresh, dir) };
+  return { ok: true, message: '', actor: legacyActorOf(fresh, dir), fresh };
 }
 
 const eventAuditKey = (eventId, action, revision) =>
@@ -318,6 +319,7 @@ async function listSchoolEvents(payload = {}, ctx) {
     return ok({ ok: false, events: [], canManage: false, total: 0, totalAll: 0, message: '没有读取协会空间的权限' });
   }
   const canManage = canManageAssociationSpace(ctx);
+  const canPublish = canManage && !personalEventBlocker(ctx);
   // status 支持单个值或一组值：首页要同时取「报名中 + 进行中」两种状态。
   // 只接受数字，别把字符串拼进 includes 里——那会静默筛出空列表。
   const wanted = Array.isArray(payload.status)
@@ -370,7 +372,7 @@ async function listSchoolEvents(payload = {}, ctx) {
     });
     const docs = page.rows.filter(isEventDoc);
     return ok({
-      ok: true, canManage,
+      ok: true, canManage, canPublish,
       hasMore: page.hasMore,
       nextOffset: offset + page.rows.length,
       // total 是「过滤后」的条数（分页基准）；totalAll 是过滤前的总量，
@@ -412,7 +414,7 @@ async function listSchoolEvents(payload = {}, ctx) {
   });
   const page = sorted.slice(offset, offset + limit);
   return ok({
-    ok: true, canManage,
+    ok: true, canManage, canPublish,
     hasMore: sorted.length > offset + page.length,
     nextOffset: offset + page.length,
     total: sorted.length,
@@ -447,7 +449,8 @@ async function getSchoolEvent(payload = {}, ctx) {
   if (!isEventDoc(doc) || !belongsToSchoolScope(doc, ctx)) return ok(refused('赛事不存在'));
 
   const canManage = canManageAssociationSpace(ctx);
-  const canParticipate = canParticipateInAssociation(ctx);
+  const eventBlock = personalEventBlocker(ctx);
+  const canParticipate = !eventBlock && canParticipateInAssociation(ctx);
   const mySignup = ctx.actorId
     ? await ctx.repo.eventSignups.getById(schoolEventSignupKey(doc._id, ctx.actorId, ctx))
     : null;
@@ -473,7 +476,8 @@ async function getSchoolEvent(payload = {}, ctx) {
   const groupOk = audienceAllows(doc, myGroupIds);
 
   let signupNote = '';
-  if (!canParticipate) signupNote = '只有本协会有效会员可以报名';
+  if (eventBlock) signupNote = eventBlock;
+  else if (!canParticipate) signupNote = '只有本协会有效会员可以报名';
   else if (doc.status !== EVENT_STATUS.SIGNUP) signupNote = '报名已截止';
   else if (doc.draw) signupNote = '已抽签，报名名单已定';
   else if (Date.parse(doc.startTime) <= ctx.now.getTime()) signupNote = '已到计划开赛时间，报名已截止';
@@ -511,8 +515,8 @@ async function getSchoolEvent(payload = {}, ctx) {
     capabilities: {
       canSignUp,
       canCancelSignup,
-      canStart: canStartEvent(doc, actor),
-      canDraw: canDrawEvent(doc, actor),
+      canStart: !eventBlock && canStartEvent(doc, actor),
+      canDraw: !eventBlock && canDrawEvent(doc, actor),
       canFinish: canFinishEvent(doc, actor),
     },
     signupNote, message: '',
@@ -595,6 +599,8 @@ async function listSchoolEventSignups(payload = {}, ctx) {
 
 async function publishSchoolEvent(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  const eventBlock = personalEventBlocker(ctx);
+  if (eventBlock) return ok(refused(eventBlock));
   const token = payload.requestId;
   if (typeof token !== 'string' || !REQUEST_ID_PATTERN.test(token)) return ok(refused('发布请求编号无效'));
 
@@ -619,6 +625,8 @@ async function publishSchoolEvent(payload = {}, ctx) {
 
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
+    const freshBlock = personalEventBlocker(fresh);
+    if (freshBlock) return refused(freshBlock);
     if (!canManageAssociationSpace(fresh)) return refused('只有协会负责人及以上可以发布赛事');
     const eventId = schoolEventKey(schoolKey('e', fresh.actorId, token), fresh);
     const doc = eventDocFromRecord(built.record, eventId, fresh, fingerprintOf(built.record));
@@ -644,6 +652,8 @@ async function publishSchoolEvent(payload = {}, ctx) {
 async function signUpSchoolEvent(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少赛事编号'));
+  const eventBlock = personalEventBlocker(ctx);
+  if (eventBlock) return ok(refused(eventBlock));
   const userId = ctx.actorId;
 
   // 本场赛事的报名台账快照：事务内不能列集合，而名额判断必须把「计数与台账分叉」
@@ -653,6 +663,8 @@ async function signUpSchoolEvent(payload = {}, ctx) {
 
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
+    const freshBlock = personalEventBlocker(fresh);
+    if (freshBlock) return refused(freshBlock);
     if (!canParticipateInAssociation(fresh)) return refused('只有本协会有效会员可以报名');
     const doc = await tx.events.getById(payload.eventId);
     if (!isEventDoc(doc) || !belongsToSchoolScope(doc, fresh)) return refused('赛事不存在');
@@ -780,6 +792,8 @@ async function startSchoolEvent(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少赛事编号'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
+  const eventBlock = personalEventBlocker(ctx);
+  if (eventBlock) return ok(refused(eventBlock));
 
   // 【2026-10-26 第六轮 D】目录只进身份闸，而 legacyActorOf 从目录里唯一取的就是
   // actorCollege。原来为此读全校名册 + 全量账号（2000 人的学校 40 次 RPC），
@@ -788,6 +802,8 @@ async function startSchoolEvent(payload = {}, ctx) {
   const result = await ctx.repo.transaction(async tx => {
     const gate = await freshActorGate(tx, ctx, dir);
     if (!gate.ok) return refused(gate.message);
+    const freshBlock = personalEventBlocker(gate.fresh);
+    if (freshBlock) return refused(freshBlock);
     const actor = gate.actor;
     const doc = await tx.events.getById(payload.eventId);
     if (!isEventDoc(doc) || !belongsToSchoolScope(doc, ctx)) return refused('赛事不存在');
@@ -820,6 +836,8 @@ async function drawSchoolEvent(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少赛事编号'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
+  const eventBlock = personalEventBlocker(ctx);
+  if (eventBlock) return ok(refused(eventBlock));
 
   const drawSignups = await ctx.repo.forScope(ctx).eventSignups.listByEvent(payload.eventId);
   const dir = await buildDirectory(ctx, drawSignups.map(row => row.userId));
@@ -869,6 +887,8 @@ async function drawSchoolEvent(payload = {}, ctx) {
   const result = await ctx.repo.transaction(async tx => {
     const gate = await freshActorGate(tx, ctx, dir);
     if (!gate.ok) return refused(gate.message);
+    const freshBlock = personalEventBlocker(gate.fresh);
+    if (freshBlock) return refused(freshBlock);
     const fresh = await tx.events.getById(payload.eventId);
     if (!isEventDoc(fresh) || !belongsToSchoolScope(fresh, ctx)) return refused('赛事不存在');
     if (!canDrawEvent(fresh, gate.actor)) return refused('只能在报名阶段抽签');

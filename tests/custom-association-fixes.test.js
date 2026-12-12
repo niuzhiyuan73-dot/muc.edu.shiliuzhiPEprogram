@@ -11,9 +11,10 @@ const { createSchoolDemoSeed } = require('../src/mock/school-seed.js');
 const { createSchoolMemoryRepo } = require('../src/mock/school-memory-repo.js');
 const { handleSchoolRequest } = require('../cloudfunctions/data/src/core/school-request.js');
 const {
-  schoolMemberKey, schoolRoleKey, collegeTeamKey, collegeEntryKey,
+  schoolMemberKey, schoolRoleKey, schoolMembershipKey, schoolAssociationKey, collegeTeamKey, collegeEntryKey,
 } = require('../src/shared/utils/school.js');
-const { EVENT_FORMAT } = require('../src/shared/utils/constants.js');
+const { EVENT_FORMAT, MATCH_TYPE } = require('../src/shared/utils/constants.js');
+const { pagePathOf, pageFileOf } = require('./helpers/page-registry.js');
 const { validateEvent } = require('../src/shared/services/event.js');
 const { formatOf } = require('../src/shared/services/draw.js');
 const { createExchangeEvent } = require('../src/server/services/exchange-service.js');
@@ -1286,4 +1287,851 @@ test('team-event-list 与 association-home 冷启动自定义项目自动同步�
       assert.match(wxml, /style="\{\{themeStyle\}\}"/, `${wxmlRel} 应绑定 themeStyle`);
     }
   });
+});
+
+test('网球只走内置 tn，自定义入口、旧请求和旧项目均不再提供网球赛制', async () => {
+  const { repo } = setupRepo();
+  const page = instantiate(loadMpModule(pagePathOf('project-manage', '.js')));
+  assert.equal(page.data.engineOptions.some(item => item.value === 'racket_tennis'), false);
+  const payload = {
+    requestId: 'old_tennis', slug: 'old_tennis', kind: 'cup_only', engineType: 'racket_tennis',
+    name: '测试网球', sportName: '网球', shortName: '网球',
+  };
+  const created = await req(repo, { action: 'createSchoolAssociation', payload });
+  assert.equal(created.ok, false);
+  assert.match(created.message, /内置网球协会/);
+  const scope = { schoolId: 'muc', association: 'custom_old_tennis' };
+  const id = schoolAssociationKey(scope);
+  assert.equal(await repo.schoolAssociations.getById(id), null);
+  await repo.schoolAssociations.set(id, { ...scope, ...payload, origin: 'custom', status: 'active' });
+  const catalog = await req(repo, { action: 'listSchoolAssociations', payload: { includeDisabled: true } });
+  assert.equal(catalog.associations.some(item => item.id === scope.association), false);
+  assert.equal((await req(repo, { action: 'setSchoolAssociationStatus',
+    payload: { id: scope.association, status: 'active' } })).ok, false);
+  assert.equal((await req(repo, { ...scope, action: 'listSchoolMatches' })).ok, false);
+  assert.equal((await repo.schoolAssociations.getById(id)).engineType, 'racket_tennis');
+  const tn = await buildSchoolContext({ repo, scope: { schoolId: 'muc', association: 'tn' } });
+  assert.equal(tn.associationConfig.format.scoring, 'tennis');
+});
+
+test('停用默认项目后仍可读学校目录、开户、申请、审批并恢复会话，协会接口保持关闭', async () => {
+  const { repo } = setupRepo();
+  const openId = 'oid_school_only_new';
+  const admin = (action, payload) => req(repo, { action, payload });
+  const request = (action, payload) => req(repo, { openId, action, payload });
+  assert.equal((await admin('setSchoolAssociationStatus', { id: 'pkb', status: 'disabled' })).ok, true);
+  assert.ok((await request('getSchoolDirectory')).colleges.length);
+  const session = await admin('getSchoolIdentitySession');
+  assert.equal(session.user.userId, 'muc_admin');
+  assert.equal(session.canManageSchool, true);
+  assert.equal(session.canManageAssociation, false);
+  assert.deepEqual(session.grants, []);
+  assert.equal((await admin('listSchoolMatches')).ok, false);
+  assert.equal((await admin('grantSchoolPermission', {
+    userId: 'muc_p1', permission: 'associationLeader', make: true,
+  })).ok, false);
+  const registered = await request('registerSchoolAccount', { profile: { realName: '张三', gender: 'M' } });
+  assert.equal(registered.ok, true, registered.firstError);
+  const application = await request('applySchoolMembership', { collegeId: 'c01', studentId: '2026131177' });
+  assert.equal(application.ok, true, application.message);
+  const reviewed = await admin('reviewSchoolMembership', {
+    userId: registered.account.userId, decision: 'approve', revision: application.account.revision,
+  });
+  assert.equal(reviewed.ok, true, reviewed.message);
+  assert.equal((await request('getSchoolIdentitySession')).account.status, 'active');
+  assert.equal((await admin('setSchoolAssociationStatus', { id: 'pkb', status: 'active' })).ok, true);
+  assert.equal((await admin('getSchoolIdentitySession')).canManageAssociation, true);
+});
+
+test('自定义团队项目拒绝个人录分，历史待确认成绩也不能结算', async () => {
+  const { repo } = setupRepo();
+  const association = await createCupSetsProject(repo, 'team_score');
+  const payload = {
+    requestId: 'single_team', matchType: MATCH_TYPE.SINGLES, teamA: ['muc_p1'], teamB: ['muc_p2'],
+    scoreA: [11], scoreB: [9], gamePoints: 11, bestOf: 1, matchTime: '2026-10-25T09:00:00Z',
+  };
+  const result = await req(repo, { association, action: 'submitSchoolMatch', payload });
+  assert.equal(result.ok, false);
+  assert.match(result.message, /团队项目/);
+  assert.equal((await repo.matches.list()).some(m => m.association === association), false);
+  const old = await req(repo, { action: 'submitSchoolMatch', payload });
+  assert.equal(old.ok, true, old.message);
+  const matchId = old.match.matchId;
+  const row = await repo.matches.getById(matchId);
+  await repo.matches.set(matchId, { ...row, association });
+  const confirm = await req(repo, { association, action: 'confirmSchoolMatch', payload: { matchId } });
+  assert.equal(confirm.ok, false);
+  assert.match(confirm.message, /团队项目/);
+  assert.equal((await repo.memberRatings.list()).some(r => r.association === association), false);
+});
+
+test('负责人转出时撤销已归档项目授权，转回后仍是普通会员', async () => {
+  const { repo } = setupRepo();
+  const association = await createCupSetsProject(repo, 'move_role');
+  const userId = 'muc_p1';
+  const openId = 'oid_muc_p1';
+  const grant = await req(repo, { association, action: 'grantSchoolPermission',
+    payload: { userId, permission: 'associationLeader', make: true } });
+  assert.equal(grant.ok, true);
+  assert.equal((await req(repo, { action: 'setSchoolAssociationStatus',
+    payload: { id: association, status: 'disabled', archived: true } })).ok, true);
+  for (const schoolId of ['buaa', 'muc']) {
+    const applied = await req(repo, { schoolId, openId, action: 'applySchoolTransfer',
+      payload: { collegeId: 'c01', studentId: '2026000123' } });
+    assert.equal(applied.ok, true, applied.message);
+    const reviewed = await req(repo, { schoolId, action: 'reviewSchoolTransfer',
+      openId: schoolId === 'muc' ? 'oid_muc_admin' : 'mock_openid_buaa_admin',
+      payload: { userId, decision: 'approve', revision: applied.account.revision } });
+    assert.equal(reviewed.ok, true, reviewed.message);
+    if (schoolId === 'buaa') assert.deepEqual(reviewed.moved.revokedAssociations, [association]);
+  }
+  const key = schoolMembershipKey(userId, { schoolId: 'muc', association });
+  assert.equal((await repo.memberships.get(key)).status, 'revoked');
+  await req(repo, { action: 'setSchoolAssociationStatus', payload: { id: association, status: 'active', archived: false } });
+  assert.equal((await req(repo, { association, openId, action: 'getSchoolIdentitySession' })).canManageAssociation, false);
+  assert.equal((await req(repo, { association, openId, action: 'createTeamEvent',
+    payload: { name: '权限检查', format: 'single_elim', presetKey: 'sets', requestId: 'after_move' } })).ok, false);
+});
+
+test('注销期间并发授予项目权限时拒绝旧快照，重试后完整撤销', async () => {
+  const { repo } = setupRepo();
+  const association = await createCupSetsProject(repo, 'grant_race');
+  const userId = 'muc_p1';
+  const deactivate = () => req(repo, { openId: 'oid_muc_p1', action: 'deactivateMySchoolAccount', payload: { confirm: true } });
+  const list = repo.memberships.listByUser;
+  repo.memberships.listByUser = async id => {
+    const rows = await list(id);
+    repo.memberships.listByUser = list;
+    const grant = await req(repo, { association, action: 'grantSchoolPermission',
+      payload: { userId, permission: 'collegeLeader', collegeId: 'c01', make: true } });
+    assert.equal(grant.ok, true);
+    return rows;
+  };
+  const first = await deactivate();
+  assert.equal(first.ok, false);
+  assert.match(first.message, /授权已变化/);
+  assert.equal((await repo.users.getById(userId)).platformStatus, 'active');
+  assert.equal((await deactivate()).deactivated, true);
+  const key = schoolMembershipKey(userId, { schoolId: 'muc', association });
+  assert.equal((await repo.memberships.get(key)).status, 'revoked');
+});
+
+async function savedCollegeEntry(repo, slug) {
+  const association = await createCupSetsProject(repo, slug);
+  const lead = (action, payload) => req(repo, { association, action, payload, openId: 'oid_muc_lead1' });
+  const { eventId } = await req(repo, { association, action: 'createTeamEvent',
+    payload: { name: '院队报名测试', format: 'single_elim', presetKey: 'sets', requestId: slug } });
+  const teamId = collegeTeamKey('c01', { schoolId: 'muc', association });
+  const saved = await lead('submitTeamEntry', { eventId, teamId, roster: ['muc_mover', 'muc_p1'] });
+  assert.equal(saved.ok, true, saved.message);
+  return { eventId, teamId, lead };
+}
+
+test('编辑报名时能移除转院人员，跨搜索保留号码并成功提交替补', async (t) => {
+  const { repo } = setupRepo();
+  const { eventId, teamId, lead } = await savedCollegeEntry(repo, 'replace_player');
+  const key = schoolMemberKey('muc_mover', 'muc');
+  await repo.schoolMembers.set(key, { ...await repo.schoolMembers.getById(key), collegeId: 'c02' });
+  const page = instantiate(loadMpModule(pagePathOf('team-event-detail', '.js')));
+  const space = require('../miniprogram/services/association-space.js');
+  t.mock.method(space, 'forScope', () => ({ getTeamEntryRoster: payload => lead('getTeamEntryRoster', payload) }));
+  page.data.eventId = eventId;
+  page.run = lead;
+  await page.onSubmitEntry({ currentTarget: { dataset: { teamid: teamId } } });
+  const visible = () => page.data.entryEditing.members.map(item => item.userId);
+  const others = () => page.data.entryEditing.otherSelections.map(item => item.userId);
+  assert.equal(visible().includes('muc_mover'), false);
+  assert.deepEqual(others(), ['muc_mover']);
+  assert.match(fs.readFileSync(pageFileOf('team-event-detail', '.wxml'), 'utf8'),
+    /wx:for="\{\{entryEditing.otherSelections\}\}"[^>]*bindtap="onToggleEntryMember"/);
+  const tap = userid => ({ currentTarget: { dataset: { userid } } });
+  page.onToggleEntryMember(tap('muc_mover'));
+  page.onToggleEntryMember(tap('muc_p2'));
+  page.onInputJersey({ ...tap('muc_p2'), detail: { value: '9' } });
+  await page.fetchEntryCandidates({ keyword: '没有匹配的姓名' });
+  assert.deepEqual(others().sort(), ['muc_p1', 'muc_p2']);
+  await page.fetchEntryCandidates();
+  assert.deepEqual(others(), []);
+  assert.equal(page.data.entryEditing.members.find(row => row.userId === 'muc_p2').noText, '9');
+  const result = await page.onSaveEntry();
+  assert.equal(result.ok, true, result.message);
+  const saved = await lead('getTeamEntryRoster', { eventId, teamId });
+  assert.deepEqual(saved.selectedMembers.map(row => row.userId).sort(), ['muc_p1', 'muc_p2']);
+});
+
+test('项目目录读取失败阻止注销，重试后退队并扣减人数', async () => {
+  const { repo } = setupRepo();
+  const { teamId } = await savedCollegeEntry(repo, 'cleanup_error');
+  const list = repo.schoolAssociations.listBySchool;
+  repo.schoolAssociations.listBySchool = async () => { throw new Error('项目目录读取失败'); };
+  const deactivate = () => req(repo, { openId: 'oid_muc_p1', action: 'deactivateMySchoolAccount', payload: { confirm: true } });
+  assert.equal((await deactivate()).deactivated, false);
+  assert.equal((await repo.users.getById('muc_p1')).platformStatus, 'active');
+  assert.equal((await repo.teams.getById(teamId)).memberCount, 2);
+  repo.schoolAssociations.listBySchool = list;
+  assert.equal((await deactivate()).deactivated, true);
+  assert.equal((await repo.teams.getById(teamId)).memberCount, 1);
+});
+
+test('复用前八名排位赛，列表、表单和重建后的赛事都保留 top8', async (t) => {
+  const { repo } = setupRepo();
+  const association = await createCupSetsProject(repo, 'reuse_top');
+  const createTeamEvent = payload => req(repo, { association, action: 'createTeamEvent', payload });
+  const listTeamEvents = payload => req(repo, { association, action: 'listTeamEvents', payload });
+  const created = await createTeamEvent({ name: '前八名第一届', format: 'single_elim',
+    presetKey: 'sets', requestId: 'first_top8', placementMode: 'top8' });
+  assert.equal(created.ok, true, created.message);
+  const page = instantiate(loadMpModule(pagePathOf('team-event-list', '.js')));
+  const space = require('../miniprogram/services/association-space.js');
+  t.mock.method(space, 'forScope', () => ({ createTeamEvent, listTeamEvents }));
+  page.reuseEventId = created.eventId;
+  page.data.presetOptions = [{ key: 'sets' }];
+  await page.refresh();
+  assert.equal(page.data.placementTop8, true);
+  page.data.newName = '前八名第二届';
+  await page.onSubmitCreate();
+  const second = page.data.events.find(event => event.name === '前八名第二届');
+  assert.ok(second, page.data.notice);
+  assert.equal(second.placementMode, 'top8');
+  assert.equal((await repo.teamEvents.getById(second.eventId)).placementMode, 'top8');
+});
+
+test('满负荷注销在 99 次操作内完成，授权再多一条会提前拒绝', async () => {
+  const { builtinAssociations } = require('../src/shared/utils/associations.js');
+  const { memberRatingKey } = require('../src/shared/utils/school.js');
+  const { ALL_RATING_POOLS } = require('../src/shared/utils/constants.js');
+  const { seed } = setupRepo();
+  const userId = 'muc_p1';
+  const schoolId = 'muc';
+  const builtins = builtinAssociations().map(item => item.id);
+  const associations = builtins.concat(Array.from({ length: 29 }, (_, i) => 'custom_role_' + i));
+  seed.memberships = associations.map(association => ({
+    _id: schoolMembershipKey(userId, { schoolId, association }),
+    userId, schoolId, association, status: 'active', role: 'leader',
+  }));
+  seed.memberRatings = builtins.flatMap(association => ALL_RATING_POOLS.map(pool => ({
+    _id: memberRatingKey(userId, pool, { schoolId, association }),
+    userId, schoolId, association, pool, memberStatus: 'active', elo: 1450,
+  })));
+  seed.sportsMeets = Array.from({ length: 15 }, (_, i) => ({
+    _id: 'meet_' + i, schoolId, chiefJudge: { userId, status: 'active' },
+  }));
+  const run = async () => {
+    const repo = createSchoolMemoryRepo(seed, { strict: true, txBudget: 99 });
+    const result = await req(repo, { openId: 'oid_muc_p1', action: 'deactivateMySchoolAccount', payload: { confirm: true } });
+    return { repo, result };
+  };
+  const { repo, result } = await run();
+  assert.equal(result.deactivated, true, result.message);
+  assert.ok((await repo.memberships.listByUser(userId)).every(row => row.status === 'revoked'));
+  assert.ok((await repo.sportsMeets.list()).every(row => row.chiefJudge.status === 'revoked'));
+  const extra = 'custom_last';
+  seed.memberships.push({ _id: schoolMembershipKey(userId, { schoolId, association: extra }),
+    userId, schoolId, association: extra, status: 'active', role: 'staff' });
+  const over = await run();
+  assert.equal(over.result.deactivated, false);
+  assert.match(over.result.message, /授权过多/);
+  assert.equal((await over.repo.users.getById(userId)).platformStatus, 'active');
+});
+
+test('注销在退队前核对授权，保留唯一队长的球队，重试不额外写入账号锁', async () => {
+  const { repo } = setupRepo();
+  const association = await createCupSetsProject(repo, 'team_lock_guard');
+  const userId = 'muc_p1';
+  const createdTeam = await req(repo, {
+    openId: 'oid_muc_p1',
+    association: 'bk',
+    action: 'createTeamApplication',
+    payload: { name: '孤勇者战队', requestId: 'solo_team_1' },
+  });
+  assert.equal(createdTeam.ok, true, createdTeam.message);
+  const teamId = createdTeam.teamId;
+  const approvedTeam = await req(repo, {
+    association: 'bk',
+    action: 'reviewTeamApplication',
+    payload: { teamId, approve: true },
+  });
+  assert.equal(approvedTeam.ok, true, approvedTeam.message);
+
+  // (a) 快照后、进退队前发生并发授权：注销直接拒绝，球队仍 active、队长与人数保持 1
+  const origListByUser = repo.memberships.listByUser;
+  repo.memberships.listByUser = async (id) => {
+    const rows = await origListByUser(id);
+    repo.memberships.listByUser = origListByUser;
+    const grant = await req(repo, {
+      association,
+      action: 'grantSchoolPermission',
+      payload: { userId, permission: 'collegeLeader', collegeId: 'c01', make: true },
+    });
+    assert.equal(grant.ok, true);
+    return rows;
+  };
+  const firstAttempt = await req(repo, {
+    openId: 'oid_muc_p1',
+    action: 'deactivateMySchoolAccount',
+    payload: { confirm: true },
+  });
+  assert.equal(firstAttempt.ok, false);
+  assert.match(firstAttempt.message, /授权已变化/);
+  const teamAfterFail = await repo.teams.getById(teamId);
+  assert.equal(teamAfterFail.status, 'active');
+  assert.equal(teamAfterFail.captainId, userId);
+  assert.equal(teamAfterFail.memberCount, 1);
+
+  // 账号只在注销成功时写一次，不再另开加锁、解锁事务。
+  const transact = repo.transaction;
+  const accountWrites = [];
+  repo.transaction = fn => transact(async tx => {
+    const save = tx.users.set;
+    tx.users.set = (id, doc) => {
+      if (id === userId) accountWrites.push(doc);
+      return save(id, doc);
+    };
+    return fn(tx);
+  });
+  const retried = await req(repo, {
+    openId: 'oid_muc_p1',
+    action: 'deactivateMySchoolAccount',
+    payload: { confirm: true },
+  });
+  assert.equal(retried.deactivated, true, retried.message);
+  assert.equal(accountWrites.length, 1);
+  assert.equal(accountWrites[0].platformStatus, 'disabled');
+  assert.equal('deactivating' in accountWrites[0], false);
+  assert.equal((await repo.teams.getById(teamId)).status, 'archived');
+  assert.equal((await repo.users.getById(userId)).platformStatus, 'disabled');
+});
+
+test('修复 2：常设协会型 ranking_only 项目统一拦下个人建赛、报名、抽签、开赛、录分、弃权与实时计分，保留学院名次公示', async () => {
+  const { repo } = setupRepo();
+  const created = await req(repo, {
+    action: 'createSchoolAssociation',
+    payload: {
+      requestId: 'rank_only_assoc',
+      slug: 'jump_rank',
+      kind: ASSOCIATION_KIND.ASSOCIATION,
+      engineType: ASSOCIATION_ENGINE.RANKING_ONLY,
+      name: '民族跳绳名次协会',
+      sportName: '跳绳',
+      shortName: '跳绳协会',
+    },
+  });
+  assert.equal(created.ok, true, created.message);
+  const association = created.association.id;
+  assert.equal(created.association.capabilities.includes('rank'), false);
+  assert.equal(created.association.capabilities.includes('match'), false);
+
+  const { loadSchoolEventListView } = require('../miniprogram/services/school-event-view.js');
+  await withCupPages(repo, 'oid_muc_admin', async () => {
+    syncSchoolAssociationCatalog([created.association], { schoolId: 'muc' });
+    associationScope.setAssociation(association);
+    const view = await loadSchoolEventListView({ schoolId: 'muc', association });
+    assert.equal(view.canManage, true);
+    assert.equal(view.canPublish, false);
+    const edit = instantiate(loadMpModule(pagePathOf('event-edit', '.js')));
+    await edit.onLoad();
+    assert.match(edit.data.blockReason, /名次公示/);
+  });
+
+  const entryCtx = await req(repo, {
+    association,
+    openId: 'oid_muc_p1',
+    action: 'getSchoolMatchEntryContext',
+  });
+  assert.equal(entryCtx.canRecord, false);
+  assert.match(entryCtx.message, /名次公示/);
+
+  const pub = await req(repo, {
+    association,
+    action: 'publishSchoolEvent',
+    payload: {
+      requestId: 'pub_rank_only',
+      title: '不应创建的个人赛',
+      matchType: MATCH_TYPE.SINGLES,
+      format: EVENT_FORMAT.SINGLE_ELIM,
+      quota: 8,
+      courtCount: 2,
+      startTime: futureIso(3),
+    },
+  });
+  assert.equal(pub.ok, false);
+  assert.match(pub.message, /名次公示/);
+
+  // 预埋一条个人赛事及待确认比赛，验证报名 / 抽签 / 开赛 / 录分 / 弃权 / 实时计分全部拒绝
+  const { schoolEventKey, schoolMatchKey } = require('../src/shared/utils/school.js');
+  const eventId = schoolEventKey('legacy_ev', { schoolId: 'muc', association });
+  await repo.events.set(eventId, {
+    _id: eventId,
+    schoolId: 'muc',
+    association,
+    title: '遗留个人赛',
+    matchType: MATCH_TYPE.SINGLES,
+    format: EVENT_FORMAT.SINGLE_ELIM,
+    quota: 8,
+    courtCount: 1,
+    status: 0,
+    startTime: futureIso(4),
+    draw: { size: 4, slots: ['muc_p1', 'muc_p2', 'muc_p3', 'muc_p4'] },
+    revision: 1,
+  });
+  assert.equal((await req(repo, { association, openId: 'oid_muc_p1', action: 'signUpSchoolEvent', payload: { eventId } })).ok, false);
+  assert.equal((await req(repo, { association, action: 'drawSchoolEvent', payload: { eventId } })).ok, false);
+  assert.equal((await req(repo, { association, action: 'startSchoolEvent', payload: { eventId } })).ok, false);
+
+  const matchId = schoolMatchKey('legacy_m1', { schoolId: 'muc', association });
+  await repo.matches.set(matchId, {
+    _id: matchId,
+    schoolId: 'muc',
+    association,
+    matchType: MATCH_TYPE.SINGLES,
+    pool: 'singles',
+    teamA: ['muc_p1'],
+    teamB: ['muc_p2'],
+    scoreA: [],
+    scoreB: [],
+    gamePoints: 11,
+    bestOf: 1,
+    status: 0,
+    matchTime: new Date().toISOString(),
+    revision: 1,
+  });
+  assert.equal((await req(repo, {
+    association,
+    openId: 'oid_muc_p1',
+    action: 'submitSchoolMatch',
+    payload: { matchId, scoreA: [11], scoreB: [6] },
+  })).ok, false);
+  assert.equal((await req(repo, {
+    association,
+    action: 'forfeitSchoolMatch',
+    payload: { matchId, forfeitBy: 'muc_p2' },
+  })).ok, false);
+  assert.equal((await req(repo, {
+    association,
+    openId: 'oid_muc_p1',
+    action: 'startSchoolLiveScore',
+    payload: { matchId },
+  })).ok, false);
+
+  // 正常学院名次公示流程仍可发布
+  const collegePub = await req(repo, {
+    association,
+    action: 'publishCollegeEvent',
+    payload: { requestId: 'col_rank_ok', title: '学院跳绳公示赛', startTime: futureIso(5) },
+  });
+  assert.equal(collegePub.ok, true, collegePub.message);
+});
+
+test('修复 3：自定义球拍项目的评级状态随转出、转回与注销分批同步', async () => {
+  const { memberRatingKey } = require('../src/shared/utils/school.js');
+  const { repo } = setupRepo();
+  const created = await req(repo, {
+    action: 'createSchoolAssociation',
+    payload: {
+      requestId: 'custom_padel_sync',
+      slug: 'padel_sync',
+      kind: ASSOCIATION_KIND.ASSOCIATION,
+      engineType: ASSOCIATION_ENGINE.RACKET_POINT,
+      name: '板式网球协会',
+      sportName: '板式网球',
+      shortName: '板网球',
+    },
+  });
+  assert.equal(created.ok, true, created.message);
+  const association = created.association.id;
+
+  const sub = await req(repo, {
+    association,
+    openId: 'oid_muc_p1',
+    action: 'submitSchoolMatch',
+    payload: {
+      requestId: 'padel_m1',
+      matchType: MATCH_TYPE.SINGLES,
+      teamA: ['muc_p1'],
+      teamB: ['muc_p2'],
+      scoreA: [11],
+      scoreB: [8],
+      gamePoints: 11,
+      bestOf: 1,
+      matchTime: '2026-10-25T09:00:00Z',
+    },
+  });
+  assert.equal(sub.ok, true, sub.message);
+  const conf = await req(repo, {
+    association,
+    openId: 'oid_muc_p2',
+    action: 'confirmSchoolMatch',
+    payload: { matchId: sub.match.matchId },
+  });
+  assert.equal(conf.ok, true, conf.message);
+
+  const ratingKey = memberRatingKey('muc_p1', 'singles', { schoolId: 'muc', association });
+  assert.equal((await repo.memberRatings.getById(ratingKey)).memberStatus, 'active');
+
+  const catalogs = [];
+  const list = repo.schoolAssociations.listBySchool;
+  repo.schoolAssociations.listBySchool = id => { catalogs.push(id); return list(id); };
+  // 转出到 buaa → 原校自定义项目评级变为 transferred
+  const toBuaa = await req(repo, {
+    schoolId: 'buaa',
+    openId: 'oid_muc_p1',
+    action: 'applySchoolTransfer',
+    payload: { collegeId: 'c01', studentId: '2026990001' },
+  });
+  assert.equal(toBuaa.ok, true, toBuaa.message);
+  const approveBuaa = await req(repo, {
+    schoolId: 'buaa',
+    openId: 'mock_openid_buaa_admin',
+    action: 'reviewSchoolTransfer',
+    payload: { userId: 'muc_p1', decision: 'approve', revision: toBuaa.account.revision },
+  });
+  assert.equal(approveBuaa.ok, true, approveBuaa.message);
+  assert.equal((await repo.memberRatings.getById(ratingKey)).memberStatus, 'transferred');
+
+  // 转回 muc → 自定义项目评级恢复为 active
+  const toMuc = await req(repo, {
+    schoolId: 'muc',
+    openId: 'oid_muc_p1',
+    action: 'applySchoolTransfer',
+    payload: { collegeId: 'c01', studentId: 'stu_muc_p1' },
+  });
+  assert.equal(toMuc.ok, true, toMuc.message);
+  const approveMuc = await req(repo, {
+    schoolId: 'muc',
+    action: 'reviewSchoolTransfer',
+    payload: { userId: 'muc_p1', decision: 'approve', revision: toMuc.account.revision },
+  });
+  assert.equal(approveMuc.ok, true, approveMuc.message);
+  assert.equal((await repo.memberRatings.getById(ratingKey)).memberStatus, 'active');
+
+  // 注销 → 自定义项目评级变为 left
+  const deactivated = await req(repo, {
+    openId: 'oid_muc_p1',
+    action: 'deactivateMySchoolAccount',
+    payload: { confirm: true },
+  });
+  assert.equal(deactivated.deactivated, true, deactivated.message);
+  assert.equal((await repo.memberRatings.getById(ratingKey)).memberStatus, 'left');
+  assert.deepEqual(catalogs, ['muc', 'buaa', 'buaa', 'muc', 'muc'], '每次操作在每所学校只读一遍目录');
+});
+
+test('修复 4：非网球项目在提交与确认阶段均拒绝网球计分，不影响网球协会 tn 正常录入结算', async () => {
+  const { memberRatingKey, schoolMatchKey } = require('../src/shared/utils/school.js');
+  const { repo } = setupRepo();
+  const created = await req(repo, {
+    action: 'createSchoolAssociation',
+    payload: {
+      requestId: 'racket_pt_only',
+      slug: 'squash_pt',
+      kind: ASSOCIATION_KIND.ASSOCIATION,
+      engineType: ASSOCIATION_ENGINE.RACKET_POINT,
+      name: '壁球协会',
+      sportName: '壁球',
+      shortName: '壁球',
+    },
+  });
+  assert.equal(created.ok, true, created.message);
+  const customRacket = created.association.id;
+
+  const tennisPayload = {
+    requestId: 'forged_tn_score',
+    matchType: MATCH_TYPE.SINGLES,
+    teamA: ['muc_p1'],
+    teamB: ['muc_p2'],
+    scoring: 'tennis',
+    bestOf: 1,
+    setGames: 6,
+    tiebreakAt: 6,
+    tiebreakPoints: 7,
+    noAd: false,
+    scoreA: [6],
+    scoreB: [4],
+    matchTime: '2026-10-25T09:00:00Z',
+  };
+
+  for (const association of ['pkb', customRacket]) {
+    const sub = await req(repo, {
+      association,
+      openId: 'oid_muc_p1',
+      action: 'submitSchoolMatch',
+      payload: tennisPayload,
+    });
+    assert.equal(sub.ok, false);
+    assert.match(sub.message, /网球计分/);
+
+    const forgedId = schoolMatchKey(`forged_${association}`, { schoolId: 'muc', association });
+    await repo.matches.set(forgedId, {
+      _id: forgedId,
+      schoolId: 'muc',
+      association,
+      matchType: MATCH_TYPE.SINGLES,
+      pool: 'singles',
+      teamA: ['muc_p1'],
+      teamB: ['muc_p2'],
+      scoring: 'tennis',
+      bestOf: 1,
+      setGames: 6,
+      tiebreakAt: 6,
+      tiebreakPoints: 7,
+      scoreA: [6],
+      scoreB: [4],
+      winner: 'A',
+      status: 0,
+      matchTime: '2026-10-25T09:00:00Z',
+      revision: 1,
+    });
+    const conf = await req(repo, {
+      association,
+      openId: 'oid_muc_p2',
+      action: 'confirmSchoolMatch',
+      payload: { matchId: forgedId },
+    });
+    assert.equal(conf.ok, false);
+    assert.match(conf.message, /网球计分/);
+    assert.equal(await repo.memberRatings.getById(memberRatingKey('muc_p1', 'singles', { schoolId: 'muc', association })), null);
+  }
+
+  // 网球内置协会 tn 正常提交与确认
+  const tnSub = await req(repo, {
+    association: 'tn',
+    openId: 'oid_muc_p1',
+    action: 'submitSchoolMatch',
+    payload: { ...tennisPayload, requestId: 'valid_tn_1' },
+  });
+  assert.equal(tnSub.ok, true, tnSub.message);
+  const tnConf = await req(repo, {
+    association: 'tn',
+    openId: 'oid_muc_p2',
+    action: 'confirmSchoolMatch',
+    payload: { matchId: tnSub.match.matchId },
+  });
+  assert.equal(tnConf.ok, true, tnConf.message);
+});
+
+test('修复 5：停用默认 pkb 协会后，本校校级管理员可发布/列表/下架公告，跨校用户仍被拒', async () => {
+  const { repo } = setupRepo();
+  assert.equal((await req(repo, { action: 'setSchoolAssociationStatus', payload: { id: 'pkb', status: 'disabled' } })).ok, true);
+  assert.equal((await req(repo, { action: 'getSchoolIdentitySession' })).canManageSchool, true);
+
+  const pub = await req(repo, {
+    action: 'publishSchoolAnnouncement',
+    payload: { requestId: 'ann_disabled_pkb', title: '全校通知', content: '默认协会停用期间公告照常发布' },
+  });
+  assert.equal(pub.ok, true, pub.message);
+
+  const adminList = await req(repo, { action: 'listSchoolAnnouncements' });
+  assert.equal(adminList.ok, true, adminList.message);
+  assert.equal(adminList.canManage, true);
+  assert.equal(adminList.announcements.length, 1);
+
+  const memberList = await req(repo, { openId: 'oid_muc_p1', action: 'listSchoolAnnouncements' });
+  assert.equal(memberList.ok, true, memberList.message);
+  assert.equal(memberList.canManage, false);
+  assert.equal(memberList.announcements.length, 1);
+
+  const crossSchool = await req(repo, { openId: 'mock_openid_buaa_admin', action: 'listSchoolAnnouncements' });
+  assert.equal(crossSchool.ok, false);
+  assert.match(crossSchool.message, /没有读取协会空间的权限/);
+
+  const archived = await req(repo, {
+    action: 'archiveSchoolAnnouncement',
+    payload: { announcementId: pub.announcement.announcementId },
+  });
+  assert.equal(archived.ok, true, archived.message);
+});
+
+test('修复 6：动态协会插件移除后，转校审批与账号注销仍可正常清理历史授权', async () => {
+  const cloudRegistry = require('../cloudfunctions/data/lib/shared/associations/registry.js');
+  const srcRegistry = require('../src/shared/associations/registry.js');
+  const { baseRules } = require('../cloudfunctions/data/lib/shared/associations/base.js');
+  const plugin = {
+    id: 'hx',
+    name: '民大冰球俱乐部',
+    shortName: '民大冰球',
+    sportName: '冰球',
+    sportKey: 'hockey_temp',
+    logoGlyph: '冰',
+    logoIcon: '/assets/assoc/pkb.png',
+    theme: { primary: '#1565C0', primaryDark: '#0D47A1', primaryLight: '#E3F0FB', accent: '#FF7A45' },
+    ...baseRules(),
+    status: 'active',
+  };
+  cloudRegistry.registerAssociationPlugin(plugin);
+  srcRegistry.registerAssociationPlugin(plugin);
+  try {
+    const { repo } = setupRepo();
+    const hxAssocKey = schoolAssociationKey({ schoolId: 'muc', association: 'hx' });
+    const p1Key = schoolMembershipKey('muc_p1', { schoolId: 'muc', association: 'hx' });
+    const p2Key = schoolMembershipKey('muc_p2', { schoolId: 'muc', association: 'hx' });
+    await repo.schoolAssociations.set(
+      hxAssocKey,
+      { schoolId: 'muc', association: 'hx', origin: 'builtin', status: 'active' },
+    );
+    assert.equal((await req(repo, {
+      association: 'hx',
+      action: 'grantSchoolPermission',
+      payload: { userId: 'muc_p1', permission: 'associationLeader', make: true },
+    })).ok, true);
+    assert.equal((await req(repo, {
+      association: 'hx',
+      action: 'grantSchoolPermission',
+      payload: { userId: 'muc_p2', permission: 'collegeLeader', collegeId: 'c01', make: true },
+    })).ok, true);
+
+    cloudRegistry.unregisterAssociationPlugin('hx');
+    srcRegistry.unregisterAssociationPlugin('hx');
+
+    // 转校审批清理已移除插件的历史授权
+    const applied = await req(repo, {
+      schoolId: 'buaa',
+      openId: 'oid_muc_p2',
+      action: 'applySchoolTransfer',
+      payload: { collegeId: 'c01', studentId: '2026990002' },
+    });
+    assert.equal(applied.ok, true, applied.message);
+    const approved = await req(repo, {
+      schoolId: 'buaa',
+      openId: 'mock_openid_buaa_admin',
+      action: 'reviewSchoolTransfer',
+      payload: { userId: 'muc_p2', decision: 'approve', revision: applied.account.revision },
+    });
+    assert.equal(approved.ok, true, approved.message);
+    assert.equal((await repo.memberships.get(p2Key)).status, 'revoked');
+
+    // 注销清理已移除插件的历史授权
+    const deactivated = await req(repo, {
+      openId: 'oid_muc_p1',
+      action: 'deactivateMySchoolAccount',
+      payload: { confirm: true },
+    });
+    assert.equal(deactivated.deactivated, true, deactivated.message);
+    assert.equal((await repo.memberships.get(p1Key)).status, 'revoked');
+  } finally {
+    try { cloudRegistry.unregisterAssociationPlugin('hx'); } catch (_err) { /* already removed */ }
+    try { srcRegistry.unregisterAssociationPlugin('hx'); } catch (_err) { /* already removed */ }
+  }
+});
+
+test('修复 7：已下线旧网球项目不可发起跨校邀请，但管理员可停用（不可重新启用）', async () => {
+  const { repo } = setupRepo();
+  const assoc = 'custom_old_ten';
+  for (const schoolId of ['muc', 'buaa']) {
+    await repo.schoolAssociations.set(schoolAssociationKey({ schoolId, association: assoc }), {
+      schoolId,
+      association: assoc,
+      origin: 'custom',
+      engineType: 'racket_tennis',
+      kind: 'association',
+      name: '旧网球项目',
+      status: 'active',
+    });
+  }
+  await assert.rejects(
+    () => buildSchoolContext({ repo, openId: 'oid_muc_admin', scope: { schoolId: 'muc', association: assoc } }),
+    { code: 'ASSOCIATION_DISABLED' },
+  );
+  const hostCtx = await buildSchoolContext({
+    repo,
+    openId: 'oid_muc_admin',
+    scope: { schoolId: 'muc', association: assoc },
+    identityAction: 'getSchoolIdentitySession',
+  });
+  assert.equal(hostCtx.associationConfig, null);
+
+  // 两校均有相同标识时：即便本端有效而对方学校是已下线旧网球记录（仍带 status:'active'），发起跨校邀请也被拒
+  const { buildSchoolContext: _, ...unused } = { buildSchoolContext };
+  void unused;
+  const { schoolMembershipKey: _k, ...mem } = { schoolMembershipKey };
+  void mem;
+  const validMucAssoc = {
+    schoolId: 'muc',
+    association: assoc,
+    origin: 'custom',
+    engineType: ASSOCIATION_ENGINE.RACKET_POINT,
+    kind: 'association',
+    name: '同标识合法球拍项目',
+    shortName: '合法球拍',
+    sportName: '球拍',
+    status: 'active',
+  };
+  await repo.schoolAssociations.set(schoolAssociationKey({ schoolId: 'muc', association: assoc }), validMucAssoc);
+  const validHostCtx = await buildSchoolContext({
+    repo,
+    openId: 'oid_muc_admin',
+    scope: { schoolId: 'muc', association: assoc },
+    now: new Date(Date.UTC(2026, 9, 25, 10, 0, 0)),
+  });
+  const invite = await createExchangeEvent({
+    requestId: 'old_tennis_invite',
+    title: '旧网球邀请赛',
+    location: '网球场',
+    startTime: futureIso(5),
+    participantSchoolIds: ['muc', 'buaa'],
+    quota: 8,
+    schoolQuotas: { muc: 4, buaa: 4 },
+  }, validHostCtx);
+  const inviteData = invite && invite.ok ? invite.data : invite;
+  assert.equal(inviteData.ok, false);
+  assert.match(inviteData.message, /未启用/);
+
+  // 恢复 muc 为已下线旧网球记录，验证管理员可停用但仍禁止重新启用
+  await repo.schoolAssociations.set(schoolAssociationKey({ schoolId: 'muc', association: assoc }), {
+    schoolId: 'muc',
+    association: assoc,
+    origin: 'custom',
+    engineType: 'racket_tennis',
+    kind: 'association',
+    name: '旧网球项目',
+    status: 'active',
+  });
+  const disabled = await req(repo, {
+    action: 'setSchoolAssociationStatus',
+    payload: { id: assoc, status: 'disabled', archived: true },
+  });
+  assert.equal(disabled.ok, true, disabled.message);
+  assert.equal((await repo.schoolAssociations.getById(schoolAssociationKey({ schoolId: 'muc', association: assoc }))).status, 'disabled');
+  const reenable = await req(repo, {
+    action: 'setSchoolAssociationStatus',
+    payload: { id: assoc, status: 'active' },
+  });
+  assert.equal(reenable.ok, false);
+});
+
+test('30 个自定义项目无评级时只按本人批查，满档时分批同步且保留等级分', async () => {
+  const { memberRatingKey } = require('../src/shared/utils/school.js');
+  const { ALL_RATING_POOLS } = require('../src/shared/utils/constants.js');
+  const { seed } = setupRepo();
+  const schoolId = 'muc';
+  const userId = 'muc_p1';
+  const projects = Array.from({ length: 30 }, (_, i) => 'custom_ball_' + i);
+  for (const association of projects) {
+    const scope = { association, schoolId };
+    seed.schoolAssociations.push({ _id: schoolAssociationKey(scope), ...scope,
+      origin: 'custom', kind: 'association', engineType: 'racket_point', name: association, status: 'active' });
+  }
+  for (const filled of [false, true]) {
+    seed.memberRatings = filled ? projects.flatMap(association => ALL_RATING_POOLS.map(pool => ({
+      _id: memberRatingKey(userId, pool, { schoolId, association }),
+      schoolId, association, userId, pool, elo: 1510, memberStatus: 'active',
+    }))) : [];
+    const repo = createSchoolMemoryRepo(seed, { strict: true, txBudget: 99 });
+    let queries = 0;
+    const lookup = repo.memberRatings.listForProfile;
+    repo.memberRatings.listForProfile = (...args) => { queries++; return lookup(...args); };
+    repo.memberRatings.getById = () => assert.fail('事务外不逐个试读评级');
+    let reads = 0;
+    const transaction = repo.transaction;
+    repo.transaction = fn => transaction(tx => {
+      const get = tx.memberRatings.getById;
+      tx.memberRatings.getById = id => { reads++; return get(id); };
+      return fn(tx);
+    });
+    const result = await req(repo, { action: 'deactivateMySchoolAccount', openId: 'oid_muc_p1', payload: { confirm: true } });
+    assert.equal(result.deactivated, true, result.message);
+    assert.equal(queries, 1);
+    assert.equal(reads, seed.memberRatings.length);
+    const rows = await repo.memberRatings.list();
+    assert.equal(rows.length, seed.memberRatings.length);
+    assert.ok(rows.every(row => row.memberStatus === 'left' && row.elo === 1510));
+  }
 });

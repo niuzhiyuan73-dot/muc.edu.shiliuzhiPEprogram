@@ -60,7 +60,18 @@ const iso = value => new Date(value).toISOString();
 const freshContext = (tx, ctx) => buildSchoolContext({
   repo: tx, actorId: ctx.actorId,
   scope: { schoolId: ctx.schoolId, association: ctx.association }, now: ctx.now,
+  identityAction: ctx.schoolIdentityAction || '', inTx: true,
 });
+
+function canReadSchoolAnnouncements(ctx) {
+  if (canReadAssociationSpace(ctx)) return true;
+  if (!ctx || !ctx.school || ctx.school.status !== 'active') return false;
+  if (!ctx.actorId) return true;
+  if (!ctx.actor || ctx.actor.platformStatus !== 'active') return false;
+  if (ctx.actor.platformRole === 'admin') return true;
+  return Boolean(ctx.actor.primarySchoolId === ctx.schoolId
+    && ctx.schoolMember && ctx.schoolMember.status === 'active');
+}
 
 /** 审计键：同一次操作同一版本只留一条，重试不堆记录 */
 const auditKey = (announcementId, action, revision) =>
@@ -108,13 +119,9 @@ function announcementSummary(doc, canManage) {
 
 async function listSchoolAnnouncements(payload = {}, ctx) {
   const canManage = canPublishAnnouncement(ctx);
-  // 【游客公开读】公告是全校公开内容：游客（无账号）与首页 BFF 的游客分支同一口径，
-  // 可读本校**已发布**公告（下架/草稿仍只对有管理权的人可见）。已登录但非本校在册
-  // 的跨校浏览者**仍拒绝**——跨校隔离由既有用例钉住，不能借公告列表绕过。缺了这条
-  // 游客分支，游客在首页点进公告页会直接「公告读取失败」，与首页能看公告自相矛盾。
-  const isGuest = !ctx.actorId;
-  const publicRead = isGuest && Boolean(ctx.school && ctx.school.status === 'active');
-  if (!canReadAssociationSpace(ctx) && !publicRead) {
+  // 【校级公告】公告是全校内容：游客、本校在册会员、平台管理员均可在默认项目停用时读取，
+  // 已登录但非本校在册的跨校浏览者仍拒绝。
+  if (!canReadSchoolAnnouncements(ctx)) {
     return ok({ ok: false, code: 'FORBIDDEN', announcements: [], canManage: false, categories: [],
       message: '没有读取协会空间的权限' });
   }
@@ -145,7 +152,7 @@ async function listSchoolAnnouncements(payload = {}, ctx) {
 
 async function publishSchoolAnnouncement(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
-  if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
+  if (!canReadSchoolAnnouncements(ctx)) return ok(refused('没有读取协会空间的权限'));
   const token = payload.requestId;
   if (typeof token !== 'string' || !REQUEST_ID_PATTERN.test(token)) return ok(refused('发布请求编号无效'));
 

@@ -27,7 +27,6 @@ const ENGINE_OPTIONS = [
   { value: ASSOCIATION_ENGINE.GENERIC_TEAM, label: '通用团队赛制（排球/飞盘/拔河/3v3）' },
   { value: ASSOCIATION_ENGINE.RANKING_ONLY, label: '名次公示赛制（田径趣味/接力/体测）' },
   { value: ASSOCIATION_ENGINE.RACKET_POINT, label: '球拍局分制（匹克球/乒乓/羽毛球口径）' },
-  { value: ASSOCIATION_ENGINE.RACKET_TENNIS, label: '网球三层盘局制' },
 ];
 
 const SCORING_OPTIONS = [

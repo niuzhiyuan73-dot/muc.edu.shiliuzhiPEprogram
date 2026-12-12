@@ -177,6 +177,7 @@ function eventView(event, ctx, { manage, entryCount }) {
     rules: event.rules,
     draw: event.draw || null,
     bronzeMode: event.bronzeMode || EVENT_BRONZE_MODE.PLAYOFF,
+    placementMode: event.placementMode || EVENT_PLACEMENT_MODE.NONE,
     statPolicy: event.statPolicy || STAT_MODE.BASIC,
     entryCount: Number(entryCount) || 0,
     canManage: manage,

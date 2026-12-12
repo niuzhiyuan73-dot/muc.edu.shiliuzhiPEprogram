@@ -34,6 +34,7 @@
 const { buildSchoolContext } = require('./school-context.js');
 const {
   canReadAssociationSpace, canManageAssociationSpace, canParticipateInAssociation,
+  personalScoreBlocker, scoringModeBlocker,
 } = require('./association-space-permission.js');
 // 角色 / 名单的推导收在 school-actor，两套栈只有一份口径。
 const {
@@ -61,7 +62,6 @@ const {
 const { loadSeason } = require('./school-rank-service.js');
 const { RATED_PAIR_LIMIT } = require('../../shared/utils/constants.js');
 // 团队运动不得走个人录分：这是后端闸门，见 submitSchoolMatch 顶部。
-const { isTeamSport } = require('../../shared/utils/associations.js');
 const { liveScoreOf } = require('../../shared/services/live-score.js');
 const { advanceSchoolEvent } = require('./school-event-service.js');
 // 学院赛小场生效后的收尾：把结果写回大场、必要时排出下一轮（M2-c2）。
@@ -218,6 +218,8 @@ function matchSummary(doc, ctx, dir) {
   const options = recordOptions(ctx, dir);
   const self = ctx.actorId;
   const pending = doc.status === MATCH_STATUS.PENDING;
+  const supportsScores = !personalScoreBlocker(ctx);
+  const canScore = supportsScores && !scoringModeBlocker(ctx, doc);
   return {
     matchId: doc._id,
     matchType: doc.matchType,
@@ -268,13 +270,13 @@ function matchSummary(doc, ctx, dir) {
     hasReferee: Boolean(String(doc.referee || '').trim()),
     isMine: Boolean(self && isParticipant(doc, self)),
     needsScore: needsScore(doc),
-    canRecord: (needsScore(doc) || isRejectedSchedule(doc)) && canRecordScore(doc, self, options),
-    canSubmitScore: (pending || isRejectedSchedule(doc)) && canRecordScore(doc, self, options),
-    confirmRelaxed: ctx.isMock === true && canConfirm(doc, self, { isMock: true, role: options.role }) &&
+    canRecord: canScore && (needsScore(doc) || isRejectedSchedule(doc)) && canRecordScore(doc, self, options),
+    canSubmitScore: canScore && (pending || isRejectedSchedule(doc)) && canRecordScore(doc, self, options),
+    confirmRelaxed: canScore && ctx.isMock === true && canConfirm(doc, self, { isMock: true, role: options.role }) &&
       !canConfirm(doc, self, { isMock: false, role: options.role }),
-    canConfirm: canConfirm(doc, self, { isMock: ctx.isMock === true, role: options.role }),
+    canConfirm: canScore && canConfirm(doc, self, { isMock: ctx.isMock === true, role: options.role }),
     // 撤销已随 Elo 逐场结算改造取消：比赛一经确认即为最终结算，无撤销入口
-    canForfeit: canForfeit(doc, self, self, { role: options.role }),
+    canForfeit: supportsScores && canForfeit(doc, self, self, { role: options.role }),
     canAssignReferee: canManageAssociationSpace(ctx) && canAssignReferee(doc),
     // 结算快照（已结算的计分/不计分比赛才有）：前端「已计分/不计分原因」展示用
     settlement: doc.settlement || null,
@@ -416,6 +418,11 @@ async function getSchoolMatchEntryContext(payload = {}, ctx) {
     ? { userId: ctx.actorId, nickName: ctx.actor.nickName || '' } : null;
   if (!canReadAssociationSpace(ctx)) return ok({ ok: true, viewer, canRecord: false,
     members: [], pairInfo: null, seasonStart: null, message: viewer ? '当前账号没有本协会有效身份，暂时不能录入成绩' : '请先登录后再录入比赛成绩' });
+  const scoreBlock = personalScoreBlocker(ctx);
+  if (scoreBlock) {
+    return ok({ ok: true, viewer, canRecord: false,
+      members: [], pairInfo: null, seasonStart: null, message: scoreBlock });
+  }
   const [dir, season] = await Promise.all([buildDirectory(ctx, { page: payload }), loadSeason(ctx)]);
   // 只取「本赛季 + 含本人」的场次：名额口径本来就按 resetTime 过滤，而下面的
   // seasonPairCounts 只对含本人的场次敏感——两件事一起下推，一个练了三年的协会
@@ -524,9 +531,8 @@ async function submitSchoolMatch(payload = {}, ctx) {
   // 团队运动（篮球/足球/排球）没有「个人录分」这条路：一场 5v5 既不是单打也
   // 不是双打，写进 matches 会污染个人 Elo 与评级表。后端在这里硬拒，不靠前端
   // 藏入口——藏按钮挡不住直接调接口（见 docs/篮球协会-需求与实施规划.md §7）。
-  if (isTeamSport(ctx.association)) {
-    return ok(refused('该协会为团队项目，比赛成绩请在球队赛事中录入'));
-  }
+  const blocked = personalScoreBlocker(ctx);
+  if (blocked) return ok(refused(blocked));
 
   const scheduled = payload.matchId ? await ctx.repo.forScope(ctx).matches.getById(payload.matchId) : null;
   const selected = scheduled || payload;
@@ -547,6 +553,8 @@ async function submitSchoolMatch(payload = {}, ctx) {
     { members: roster, now: ctx.now }
   );
   if (!built.ok) return ok(refused(built.firstError, { errors: built.errors, scoreErrors: built.scoreErrors }));
+  const modeBlock = scoringModeBlocker(ctx, built.record);
+  if (modeBlock) return ok(refused(modeBlock));
 
   const nameOf = nameResolverOf(dir);
   // 事务外的预判只为了「明显不行就别进事务」；真正管用的是事务内那一遍（见下）
@@ -569,6 +577,10 @@ async function submitSchoolMatch(payload = {}, ctx) {
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
     if (!canReadAssociationSpace(fresh)) return refused('没有读取协会空间的权限');
+    const scoreBlock = personalScoreBlocker(fresh);
+    if (scoreBlock) return refused(scoreBlock);
+    const modeBlock = scoringModeBlocker(fresh, built.record);
+    if (modeBlock) return refused(modeBlock);
     // 【录分资格必须在事务内按最新身份重判】2026-10-16 独立验收 F2：
     // 预检查用的是请求进入时的上下文，管理员在这之后被撤权，这一笔仍会写进去。
     // 角色、学院都取事务内重读到的身份（见 recordOptions）。
@@ -626,9 +638,17 @@ async function submitSchoolMatch(payload = {}, ctx) {
 async function submitScheduledMatch(payload, ctx, dir) {
   return ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
+    const scoreBlock = personalScoreBlocker(fresh);
+    if (scoreBlock) return refused(scoreBlock);
     if (!canReadAssociationSpace(fresh)) return refused('没有读取协会空间的权限');
     const doc = await tx.matches.getById(payload.matchId);
     if (!isMatchDoc(doc) || !belongsToSchoolScope(doc, fresh)) return refused('找不到这场比赛');
+    if (payload && payload.scoring === 'tennis') {
+      const payloadModeBlock = scoringModeBlocker(fresh, payload);
+      if (payloadModeBlock) return refused(payloadModeBlock);
+    }
+    const modeBlock = scoringModeBlocker(fresh, doc);
+    if (modeBlock) return refused(modeBlock);
     const finishedReason = await scheduledEventBlocker(tx, doc);
     if (finishedReason) return refused(finishedReason);
     if (!canRecordScore(doc, fresh.actorId, recordOptions(fresh, dir))) {
@@ -796,8 +816,13 @@ async function transition(payload, ctx, spec) {
     // mock 放宽只影响演示：isMock 由 mock 端打在 ctx 上，这里原样带进事务
     const allowOptions = { isMock: ctx.isMock === true, ...recordOptions(fresh, dir) };
     if (!spec.allow(doc, allowOptions)) return refused(spec.message);
-    // 已有最终结算：有权限的重试返回既有结果（资格已在上一步核过），不加分
+    const scoreBlock = spec.settle && personalScoreBlocker(fresh);
+    if (scoreBlock) return refused(scoreBlock);
+    const modeBlock = spec.settle && scoringModeBlocker(fresh, doc);
+    if (modeBlock) return refused(modeBlock);
+    // 只有相同动作才能重放结果。弃权也会结算并递增版本，不能当作确认成功。
     if (spec.settle && doc.settlement && doc.settlement.id) {
+      if (doc.action !== spec.action) return refused('比赛已按其他方式结算，请刷新查看');
       if (payload.expectedRevision !== undefined && payload.expectedRevision !== Number(doc.revision || 1) - 1) {
         return refused('该场已经按另一版比分结算，请刷新查看');
       }
@@ -855,6 +880,8 @@ async function forfeitSchoolMatch(payload = {}, ctx) {
     const fresh = await freshContext(tx, ctx);
     // 与 confirm / revoke 同一道闸：停用账号、失效学籍都不能借弃权改成绩（F1 同类）
     if (!canReadAssociationSpace(fresh)) return refused('账号已停用，或没有本协会的访问权限');
+    const scoreBlock = personalScoreBlocker(fresh);
+    if (scoreBlock) return refused(scoreBlock);
     const doc = await tx.matches.getById(payload.matchId);
     if (!isMatchDoc(doc) || !belongsToSchoolScope(doc, fresh)) return refused('找不到这场比赛');
     if (!canForfeit(doc, forfeitBy, fresh.actorId, { role: recordOptions(fresh, dir).role })) {
@@ -953,7 +980,7 @@ const fingerprintOf = record => JSON.stringify([
 ]);
 
 module.exports = {
-  MATCH_LIST_LIMIT, legacyRoleOf, isMatchDoc, matchSummary,
+  MATCH_LIST_LIMIT, legacyRoleOf, isMatchDoc, matchSummary, personalScoreBlocker, scoringModeBlocker,
   buildDirectory, recordOptions, scheduledEventBlocker, matchTimeAtRecording,
   listSchoolMatches, getSchoolMatch, getSchoolMatchEntryContext, submitSchoolMatch,
   // 撤销（revokeSchoolMatch）已随 Elo 逐场结算改造取消：确认即最终结算

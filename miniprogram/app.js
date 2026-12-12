@@ -10,7 +10,7 @@
 
 const { STORAGE_KEY, DATA_SOURCE } = require('./shared/utils/constants.js');
 const { CLOUD_ENV_ID } = require('./config.js');
-const { defaultAssociationId } = require('./shared/utils/associations.js');
+const { defaultAssociationId, LEGACY_ASSOCIATION_ID } = require('./shared/utils/associations.js');
 const { LEGACY_SCHOOL_ID } = require('./shared/utils/school.js');
 const runtime = require('./services/runtime-mode.js');
 const associationScope = require('./services/association-scope.js');
@@ -333,9 +333,11 @@ App({
     const identity = require('./services/school-identity.js');
     const space = require('./services/association-space.js');
     const schoolId = schoolSession.getSchoolId() || LEGACY_SCHOOL_ID;
-    const association = this.getAssociation() || defaultAssociationId();
+    // 项目全部停用时协议仍要求范围标识，校级会话不依赖对应项目已启用。
+    const association = this.getAssociation() || defaultAssociationId() || LEGACY_ASSOCIATION_ID;
     const session = await identity.forSchoolIdentity({ schoolId, association }).getSchoolIdentitySession();
     if (!session || !session.user) return null;
+    if (session.associationEnabled === false) return { session, profile: null };
     let profile = null;
     try {
       const result = await space.forScope({ schoolId, association }).getSchoolMember({ userId: session.user.userId });

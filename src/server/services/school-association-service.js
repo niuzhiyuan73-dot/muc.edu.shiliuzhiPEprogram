@@ -171,6 +171,7 @@ async function createSchoolAssociation(payload = {}, ctx) {
   if (existing && existing.schoolId === ctx.schoolId) {
     if (existing.requestId === token) {
       const cfg = resolveAssociationConfig(value.id, existing, getBuiltinAssociation);
+      if (!cfg) return ok(refused('此项目已下线，请使用其他标识'));
       return ok({ ok: true, association: summaryOf(cfg), created: false, message: '' });
     }
     return ok(refused('项目标识已存在，请更换标识'));
@@ -196,6 +197,7 @@ async function createSchoolAssociation(payload = {}, ctx) {
     if (current && current.schoolId === fresh.schoolId) {
       if (current.requestId === token) {
         const cfg = resolveAssociationConfig(value.id, current, getBuiltinAssociation);
+        if (!cfg) return refused('此项目已下线，请使用其他标识');
         return { ok: true, association: summaryOf(cfg), created: false, message: '' };
       }
       return refused('项目标识已存在，请更换标识');
@@ -407,7 +409,14 @@ async function setSchoolAssociationStatus(payload = {}, ctx) {
 
     const current = await tx.schoolAssociations.getById(key);
     if (!builtin && (!current || current.schoolId !== fresh.schoolId)) {
-      return refused('项目不存在');
+      return refused('项目不存在或已下线');
+    }
+    const currentResolved = current ? resolveAssociationConfig(id, current, getBuiltinAssociation) : null;
+    if (!builtin && !currentResolved) {
+      if ((hasStatus && payload.status === ASSOCIATION_STATUS.ACTIVE)
+        || (hasArchived && payload.archived === false)) {
+        return refused('该项目类型已下线，仅支持停用或归档，不能重新启用');
+      }
     }
 
     const nowIso = iso(fresh.now);
@@ -443,7 +452,15 @@ async function setSchoolAssociationStatus(payload = {}, ctx) {
       at: nowIso,
     });
     const cfg = resolveAssociationConfig(id, doc, getBuiltinAssociation);
-    return { ok: true, association: summaryOf(cfg), message: '' };
+    const association = cfg ? summaryOf(cfg) : {
+      id,
+      origin: doc.origin || 'custom',
+      name: String(doc.name || id),
+      status: doc.status,
+      archived: Boolean(doc.archived),
+      offline: true,
+    };
+    return { ok: true, association, message: '' };
   });
 
   return ok(result);

@@ -517,3 +517,26 @@ test('setAssociation 切换会话、不写缓存，未知协会抛错', async ()
   // 抛错后仍停在原协会，不落到半个态
   assert.strictEqual(associationScope.getAssociation(), 'bd');
 });
+
+test('学校没有启用项目时仍取回校级会话，跳过协会档案请求', async () => {
+  const catalog = require('../miniprogram/shared/utils/associations.js');
+  const old = appConfig.globalData.association;
+  const previous = associationScope.getAssociation();
+  try {
+    runtime.setDataSource(DATA_SOURCE.CLOUD);
+    cloudResults = { getSchoolIdentitySession: { ok: true, data: { ...sessionDto(), associationEnabled: false } } };
+    appConfig.globalData.association = '';
+    associationScope.resetAssociation();
+    catalog.syncSchoolAssociationCatalog([], { schoolId: 'muc' });
+    assert.equal(appConfig.getAssociation(), '');
+    const result = await appConfig.loadSchoolSession();
+    assert.equal(result.session.user.userId, 'u_3f2a');
+    assert.equal(result.profile, null);
+    assert.deepEqual(cloudActions, ['getSchoolIdentitySession']);
+  } finally {
+    catalog.clearDynamicAssociations();
+    appConfig.globalData.association = old;
+    if (previous) associationScope.setAssociation(previous);
+    else associationScope.resetAssociation();
+  }
+});
