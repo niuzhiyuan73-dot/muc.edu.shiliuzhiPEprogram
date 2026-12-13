@@ -22,8 +22,8 @@
  * 【并发与幂等】
  *   · 报名 / 取消 / 移除都在事务内重读训练主记录，人数增减与训练 revision 同步；
  *   · 报名记录用 scope + trainingId + userId 的稳定主键，重复报名是幂等的；
- *   · 若命中小组成员限制，报名事务顺带更新所命中小组的 membershipRevision，
- *     与「移出组员」写同一主记录，形成冲突点（§9.2），避免移除与报名各改一半；
+ *   · 报名只读命中小组的关系与主记录，不推进 `membershipRevision`——那个版本
+ *     只属于小组成员进出，训练报名推进它会误拒学院名单（B4）；
  *   · 发布用 requestId 派生稳定 trainingId，同编号重试返回同一条；
  *   · 编辑 / 取消 / 结束带 expectedRevision。
  * ============================================================
@@ -245,19 +245,6 @@ async function hitGroupsInTx(tx, ctx, userId, audience) {
         }
   }
   return hits;
-}
-
-/** 报名时同步提升命中小组的 membershipRevision，作为与「移出组员」的冲突点（§9.2） */
-async function bumpHitGroups(tx, hitIds, nowIso) {
-  for (const groupId of hitIds) {
-    const group = await tx.associationGroups.getById(groupId);
-    if (!group || group.status !== 'active') continue;
-    await tx.associationGroups.set(group._id, {
-      ...group,
-      membershipRevision: Number(group.membershipRevision || 0) + 1,
-      updatedAt: nowIso,
-    });
-  }
 }
 
 /* ------------------------------------------------------------------ 读 */
@@ -764,7 +751,6 @@ async function registerTraining(payload = {}, ctx) {
       pointEffectiveAt: null, revision: Number(existing && existing.revision || 0) + 1,
     };
     await tx.trainingRegistrations.set(key, registration);
-    await bumpHitGroups(tx, hitGroupIds(training, hits), nowIso);
     const next = { ...training, signupCount: Number(training.signupCount || 0) + 1,
       audienceLockedAt: training.audienceLockedAt || nowIso,
       revision: training.revision + 1, updatedAt: nowIso };

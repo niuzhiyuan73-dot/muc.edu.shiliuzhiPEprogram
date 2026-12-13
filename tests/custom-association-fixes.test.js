@@ -1504,7 +1504,9 @@ test('满负荷注销在 99 次操作内完成，授权再多一条会提前拒�
   const userId = 'muc_p1';
   const schoolId = 'muc';
   const builtins = builtinAssociations().map(item => item.id);
-  const associations = builtins.concat(Array.from({ length: 29 }, (_, i) => 'custom_role_' + i));
+  // 15 个在任总裁判 = 30 点，33 个协会授权 = 33 点，合计 63；
+  // 再加 24 次评级读写、10 次账号/审计与 2 次名册版本，正好 99。
+  const associations = builtins.concat(Array.from({ length: 27 }, (_, i) => 'custom_role_' + i));
   seed.memberships = associations.map(association => ({
     _id: schoolMembershipKey(userId, { schoolId, association }),
     userId, schoolId, association, status: 'active', role: 'leader',

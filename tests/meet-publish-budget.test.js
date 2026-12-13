@@ -246,15 +246,15 @@ test('12 条报名、36 份成绩：发布成绩不超事务预算', async () =>
   assert.equal(published.data.publication.rows.length, 12);
 });
 
-test('发布后结果行落库；荣誉表不再写（读端直接取发布快照）', async () => {
+test('发布快照原子落库；结果行与荣誉表不再写', async () => {
   const { repo, meetId, admin, eventKey, sessionKey } = await makeFinishedEvent();
   const published = await score.publishMeetResults({ eventKey }, admin);
   assert.equal(published.ok, true, published.message);
-  assert.equal(published.data.publication.detailPending, undefined, '明细不该处于未写完状态');
+  assert.equal(published.data.publication.rows.length, 12, '明细随发布快照原子落库');
+  assert.equal(published.data.publication.detailPending, undefined, '不再有「明细未写完」状态');
 
   const scope = repo.forMeet({ schoolId: SCHOOL, meetId });
-  const rows = await scope.sportsMeetResultRows.list();
-  assert.equal(rows.length, 12, '12 条报名各一条结果行');
+  assert.equal(scope.sportsMeetResultRows, undefined, '派生结果表已从仓储面退场');
   // 第二十二轮 P2/P3：荣誉派生表停写（没有读方），「我的荣誉」改读发布快照。
   // 这条断言同时防止有人不明就里把写入加回来——那会让每次发布多付 52 条事务写。
   const honors = await scope.sportsMeetHonors.list();
@@ -292,20 +292,16 @@ test('学院总榜按名次积分，且重发不会把分数翻倍', async () =>
   assert.equal(again.data.publication.version, first.data.publication.version + 1);
 });
 
-test('明细索引缺失时读接口回落到发布快照（不显示空白）', async () => {
+test('发布快照是明细的唯一来源，不再维护派生索引', async () => {
   const { repo, meetId, admin, eventKey } = await makeFinishedEvent();
   const published = await score.publishMeetResults({ eventKey }, admin);
   assert.equal(published.ok, true, published.message);
 
-  // 模拟「发布成功、明细还没写完」：直接清掉派生索引
-  // 把明细的版本改成「上一版」：正是发布成功、明细还没刷新的真实形态
   const scope = repo.forMeet({ schoolId: SCHOOL, meetId });
-  for (const doc of await scope.sportsMeetResultRows.list()) {
-    await repo.sportsMeetResultRows.set(doc._id, { ...doc, version: -1 });
-  }
+  assert.equal(scope.sportsMeetResultRows, undefined, '结果行集合已从仓储面移除');
   const view = await score.getPublishedResults({ eventKey }, admin);
   assert.equal(view.ok, true, view.message);
-  assert.equal(view.data.items.length, 12, '明细缺失时要靠发布快照兜底，而不是返回空列表');
+  assert.equal(view.data.items.length, 12, '明细直接取发布快照，不能返回空列表');
   assert.ok(view.data.items.every((item) => item.text !== '—'), '快照里也存了成绩值');
   assert.equal(view.data.items.filter((item) => item.rank === 1).length, 1);
 });

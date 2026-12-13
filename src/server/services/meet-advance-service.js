@@ -280,11 +280,10 @@ async function advanceMeetEvent(payload = {}, ctx) {
 
   const event = await ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey);
   // 晋级只看本项目的报名/场次/快照/结果行/成绩（2026-10-26 第五轮 B）。
-  const [entries, sessions, publications, rows, scores] = await Promise.all([
+  const [entries, sessions, publications, scores] = await Promise.all([
     ctx.repo.forMeet(scope).sportsMeetEntries.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetPublications.listByProject(eventKey),
-    ctx.repo.forMeet(scope).sportsMeetResultRows.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetScores.listByProject(eventKey),
   ]);
   if (!event || event.status === 'deleted' || event.meetId !== ctx.meetId) return refused('项目组别不存在或不属于本届运动会');
@@ -305,8 +304,8 @@ async function advanceMeetEvent(payload = {}, ctx) {
       missing.push(`预赛第 ${session.index} 组`);
       continue;
     }
-    // 明细索引可能还在写，这里按发布快照兜底（见 meet-consistency.publishedRowsOf）
-    const items = publishedRowsOf(publication, rows);
+    // 明细直接取发布快照（见 meet-consistency.publishedRowsOf）
+    const items = publishedRowsOf(publication);
     heats.push({
       index: Number(session.index),
       rows: items.map((row) => ({

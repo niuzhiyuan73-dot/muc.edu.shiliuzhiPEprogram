@@ -488,23 +488,25 @@ async function runMeetDemo(options = {}) {
   }
   const list = await call(meetService.listSportsMeets, {}, await ctxOf('m_admin'), '读取届列表');
 
-  // 结果行快照（含预赛行与最新更正版）：供断言逐项核对名次、成绩与计分。
-  // 行按同主键覆盖，list 出来的就是最新版；发布文档用来补上「哪一场、是否正式」。
+  // 结果行快照：直接由发布快照的 rows 组装（不再读派生表）。
+  // 只取当前 published 版本，与旧派生索引「同主键覆盖为最新版」的口径一致。
   const pubDocs = await repo.sportsMeetPublications.list();
-  const pubOf = new Map(pubDocs.map((doc) => [doc._id, doc]));
-  const resultRows = (await repo.sportsMeetResultRows.list()).map((doc) => {
-    const pub = pubOf.get(doc.publicationKey) || {};
-    return {
-      eventKey: doc.eventKey,
-      sessionKey: pub.sessionKey || '',
-      official: pub.official === true,
-      collegeId: doc.collegeId,
-      rank: doc.rank,
-      value: doc.value,
-      points: doc.points,
-      status: doc.status,
-    };
-  });
+  const resultRows = [];
+  for (const pub of pubDocs) {
+    if (pub.status !== 'published') continue;
+    for (const row of Array.isArray(pub.rows) ? pub.rows : []) {
+      resultRows.push({
+        eventKey: pub.eventKey,
+        sessionKey: pub.sessionKey || '',
+        official: pub.official === true,
+        collegeId: row.collegeId,
+        rank: row.rank,
+        value: row.value,
+        points: row.points,
+        status: row.status,
+      });
+    }
+  }
   const collegeScope = (await repo.sportsMeetColleges.list()).map((doc) => ({
     collegeId: doc.collegeId, name: doc.name,
   }));

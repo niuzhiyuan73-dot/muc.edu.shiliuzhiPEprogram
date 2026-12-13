@@ -799,7 +799,11 @@ function buildCollections(scope, inTx, cmd) {
       const ref = col(key).doc(id);
       if (typeof ref.update === 'function') {
         const clean = withoutId(patch);
-        return ref.update({ data: inTx ? clean : wrapPlainObjectsWithSet(clean, cmd) });
+        // 事务内把仓储层已算好的整文档一并传入，缓存刷新时不必再 applyPatch 一次。
+        return ref.update(
+          { data: inTx ? clean : wrapPlainObjectsWithSet(clean, cmd) },
+          inTx ? fallbackFullDoc : undefined,
+        );
       }
       const full = fallbackFullDoc || patch;
       return ref.set({ data: withoutId(full) });
@@ -976,24 +980,31 @@ function instrumentTransaction(transaction, cmd) {
           return result;
         },
         ...(typeof ref.update === 'function' ? {
-          update: async (arg) => {
+          update: async (arg, prepared) => {
             stats.writes += 1; budgetGuard();
             const plainData = stripForStorage((arg && arg.data) || {});
             const wireData = wrapPlainObjectsWithSet(plainData, cmd);
             const result = await ref.update({ ...(arg || {}), data: wireData });
             if (reads.has(key)) {
-              const prev = await reads.get(key);
-              const cached = prev && prev.data ? prev.data : null;
-              // 与 readDoc 同一口径：@cloudbase/node-sdk 的非事务点读返回数组。
-              // 事务内若把 `[doc]` 直接喂给 applyPatch，它会以空对象为底合并，
-              // 归属字段（schoolId 等）全部丢失，后续 owns() 会判成「不属于本范围」
-              // ——表现为静默少写一行，而不是报错。
-              const prevDoc = Array.isArray(cached) ? cached[0] : cached;
-              if (prevDoc) {
-                const merged = applyPatch(prevDoc, plainData);
-                reads.set(key, Promise.resolve({ data: { ...merged, _id: id } }));
+              if (isPlainObject(prepared)) {
+                // 仓储层已经把 applyPatch 的结果算好（含 expected 与 _id），直接入缓存，
+                // 不再对 prev + patch 做第二次全文档深拷贝。读路径 get() 仍会
+                // stripForStorage 深拷贝，调用方不得原地修改这里共享的嵌套值。
+                reads.set(key, Promise.resolve({ data: { ...prepared, _id: id } }));
               } else {
-                reads.delete(key);
+                const prev = await reads.get(key);
+                const cached = prev && prev.data ? prev.data : null;
+                // 与 readDoc 同一口径：@cloudbase/node-sdk 的非事务点读返回数组。
+                // 事务内若把 `[doc]` 直接喂给 applyPatch，它会以空对象为底合并，
+                // 归属字段（schoolId 等）全部丢失，后续 owns() 会判成「不属于本范围」
+                // ——表现为静默少写一行，而不是报错。
+                const prevDoc = Array.isArray(cached) ? cached[0] : cached;
+                if (prevDoc) {
+                  const merged = applyPatch(prevDoc, plainData);
+                  reads.set(key, Promise.resolve({ data: { ...merged, _id: id } }));
+                } else {
+                  reads.delete(key);
+                }
               }
             }
             return result;

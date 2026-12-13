@@ -34,7 +34,7 @@
 
 const {
   MEET_STATUS,
-  meetScoreKey, meetJudgeKey, meetPublicationKey, meetResultRowKey,
+  meetScoreKey, meetJudgeKey, meetPublicationKey,
   listAliveEvents, isEventAlive,
 } = require('../../shared/utils/meet-scope.js');
 const { MEET_SCORE_TYPE } = require('../../shared/services/meet-event-catalog.js');
@@ -48,7 +48,6 @@ const { collegeKey } = require('../../shared/utils/school.js');
 const {
   updateMeetStandings, changedStandingCollegeCount, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment, canOfficiate,
 } = require('./meet-consistency.js');
-const { runVersionedBatchJob } = require('./versioned-batch-job.js');
 const { meetReadable, canManageMeet, canPublishMeetResult } = require('./meet-permission.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
 
@@ -858,10 +857,9 @@ async function publishMeetResults(payload = {}, ctx) {
     return refused(`本次发布需要更新 ${changedColleges} 个学院总榜，超过单次处理上限，请联系技术支持处理`);
   }
 
-  // 事务里只做两件必须原子的事：给成绩「挂牌」（发布快照）与把学院总榜改到位。
-  // 结果行与荣誉是**派生索引**，放到事务之后分批写（见 writeMeetResultDetail）——
-  // 它们在事务内是「一条报名两个操作」，26 院满员的项目单这一项就 100 多个操作，
-  // 而云端事务预算只有约 100（cloud-repo.js 的 TX_OPERATION_BUDGET）。
+  // 事务里只做两件必须原子的事：给成绩「挂牌」（发布快照，含全部明细行 digest）
+  // 与把学院总榜改到位。明细读取直接使用发布快照，不再另写派生索引——
+  // 26 院满员的项目在事务内逐条写明细会越过云端事务预算（约 100）。
   const committed = await ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canPublishMeetResult(fresh)) return refused('只有校级管理员及以上或本届总裁判可以发布成绩');
@@ -953,102 +951,7 @@ async function publishMeetResults(payload = {}, ctx) {
   });
 
   if (!committed.ok || !committed.data) return committed;
-
-  // 事务之后：结果行（派生索引），按批写。
-  // 失败不影响「已发布」这个事实——读取侧会回落到发布快照（publishedRowsOf），
-  // 下次重新发布也会整体覆盖自愈。
-  const detailWritten = await writeMeetResultDetail({
-    repo: ctx.repo,
-    schoolId: ctx.schoolId,
-    meetId: ctx.meetId,
-    eventKey,
-    publicationKey,
-    version: committed.data.version,
-    rows,
-    official: committed.data.official,
-    now: committed.data.writtenAt,
-  });
-
-  const result = committed.data.publication;
-  if (!detailWritten) result.detailPending = true;
-  return ok({ warning: committed.data.warning, publication: result });
-}
-
-/**
- * 每个事务写多少条派生索引。
- *
- * 【为什么是 20 而不是「每条一个事务」】（第二十二轮 P2）
- * 逐条事务在满员田赛项目上就是 52 个事务、每个「读 + 写」两次操作 —— 云端
- * `runTransaction` 的固定开销远高于直写，发布一场要几百毫秒到数秒。
- * 一个事务写 20 条是「读 20 + 写 20」= 40 次操作，离 100 的预算还有一半余量；
- * 版本守卫仍在事务里做，语义不变。
- */
-const RESULT_DETAIL_BATCH = 20;
-
-/**
- * 发布之后按批维护派生索引：一个事务内核对版本再写，拒绝旧版本覆盖新版本。
- *
- * @param {Object} repo 仓储（需有 transaction）
- * @param {string} key 集合键
- * @param {Array<[string, Object]>} entries [主键, 文档]
- * @returns {Promise<boolean>} 全部写入成功返回 true
- */
-async function writeDetailBatch(repo, key, entries) {
-  const job = await runVersionedBatchJob({
-    items: entries,
-    opsPerItem: 2,
-    fixedOps: 4,
-    maxItemsPerBatch: RESULT_DETAIL_BATCH,
-    runBatch: async ({ slice }) => {
-      try {
-        await repo.transaction(async tx => {
-          const existing = new Map();
-          for (const [id] of slice) {
-            existing.set(id, await tx[key].getById(id));
-          }
-          for (const [id, doc] of slice) {
-            const current = existing.get(id);
-            if (current && Number(current.version) > Number(doc.version)) continue;
-            await tx[key].set(id, doc);
-          }
-        });
-        return { ok: true, written: slice.length };
-      } catch (err) {
-        console.warn('[meet] 成绩明细写入失败', err && (err.message || err));
-        return { ok: false, message: (err && err.message) || '成绩明细写入失败' };
-      }
-    },
-  });
-  return job.ok;
-}
-
-/**
- * 发布之后的派生索引：结果行。
- *
- * 【为什么分离发布事务】（2026-10-22 大用户量复查 W-0）
- * 结果行是「一条报名一条」。26 个学院满员的田赛项目是 52 条报名，
- * 光它们就是 104 个事务操作，加学院总榜的 52 个，必然撞云端事务预算（约 100）——
- * 报错文案是「事务读写总操作预算不足：请缩小本次处理范围」，管理员只会看到
- * 「服务异常」。而它本质上是**可从发布快照重建的数据**，不需要与「发布挂牌」原子。
- *
- * 【为什么不再写 sportsMeetHonors】（第二十二轮 P2/P3）
- * 「我的荣誉」已改为直接读正式发布快照（见 meet-standing-service），
- * 这张派生表不再有读方。继续写等于每次发布多付 52 条文档写入与事务开销，
- * 还可能与快照版本不一致。集合仍保留在清单里，只为兼容历史文档，不再写入。
- *
- * 【幂等】
- * 主键只由 (publicationKey, entryKey) 决定，内容由「本次 rows + 版本号」决定。
- * 中途失败后重新发布一次就整体覆盖，不会留下半截脏数据。
- *
- * @returns {Promise<boolean>} 是否全部写完
- */
-async function writeMeetResultDetail({
-  repo, schoolId, meetId, eventKey, publicationKey, version, rows, official, now,
-}) {
-  const rowEntries = rows.map((row) => [meetResultRowKey(publicationKey, row.entryKey), {
-    schoolId, meetId, eventKey, publicationKey, version, ...row, updatedAt: now,
-  }]);
-  return writeDetailBatch(repo, 'sportsMeetResultRows', rowEntries);
+  return ok({ warning: committed.data.warning, publication: committed.data.publication });
 }
 
 /**
@@ -1065,9 +968,8 @@ async function getPublishedResults(payload = {}, ctx) {
   const eventKey = String(payload.eventKey || '').trim();
   if (!eventKey) return refused('请指定项目组别');
 
-  const [publications, rows, event, sessions] = await Promise.all([
+  const [publications, event, sessions] = await Promise.all([
     ctx.repo.forMeet(scope).sportsMeetPublications.listByProject(eventKey),
-    ctx.repo.forMeet(scope).sportsMeetResultRows.listByProject(eventKey),
     ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey),
     ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
   ]);
@@ -1087,8 +989,8 @@ async function getPublishedResults(payload = {}, ctx) {
   // 原先是逐人 `users.getById`：一届成绩明细去重后 1500~2500 个编号，
   // 就是 1500~2500 次**串行** RPC，必然撞超时，表现为「点开成绩单一直转圈」。
   // `users.listByIds` 每 100 个一批，几十次往返即可。
-  const resolvedByDoc = new Map(mine.map((doc) => [doc._id, publishedRowsOf(doc, rows)]));
-  const detailUserIds = [...new Set([...rows, ...[...resolvedByDoc.values()].flat()]
+  const resolvedByDoc = new Map(mine.map((doc) => [doc._id, publishedRowsOf(doc)]));
+  const detailUserIds = [...new Set([...resolvedByDoc.values()].flat()
     .flatMap((row) => (Array.isArray(row.userIds) ? row.userIds : [])))];
   for (const user of (detailUserIds.length ? await ctx.repo.users.listByIds(detailUserIds) : [])) {
     nickOf.set(user._id, user.nickName || '未设置昵称');
@@ -1155,11 +1057,10 @@ async function listMeetPublishedResults(payload = {}, ctx) {
   const scope = scopeOf(ctx);
   const metadataOnly = Boolean(payload.metadataOnly);
 
-  const [meet, events, publications, rows, sessions, scopeRows] = await Promise.all([
+  const [meet, events, publications, sessions, scopeRows] = await Promise.all([
     ctx.repo.sportsMeets.getById(ctx.meetId),
     listAliveEvents(ctx.repo.forMeet(scope).sportsMeetEvents),
     ctx.repo.forMeet(scope).sportsMeetPublications.list(),
-    metadataOnly ? Promise.resolve([]) : ctx.repo.forMeet(scope).sportsMeetResultRows.list(),
     metadataOnly ? Promise.resolve([]) : ctx.repo.forMeet(scope).sportsMeetSessions.list(),
     metadataOnly ? Promise.resolve([]) : ctx.repo.forMeet(scope).sportsMeetColleges.list(),
   ]);
@@ -1183,9 +1084,6 @@ async function listMeetPublishedResults(payload = {}, ctx) {
   const offset = Math.max(0, Math.trunc(Number(payload.offset) || 0));
   const limit = Math.min(20, Math.max(1, Math.trunc(Number(payload.limit) || 10)));
   const selectedEvents = metadataOnly ? publishedEvents : publishedEvents.slice(offset, offset + limit);
-  const selectedKeys = new Set(selectedEvents.map(event => event._id));
-  const currentVersions = new Map(publications.map(doc => [doc._id, doc.version]));
-  const selectedRows = payload.metadataOnly ? [] : rows.filter(row => selectedKeys.has(row.eventKey) && currentVersions.get(row.publicationKey) === row.version);
   const collegeName = new Map();
   for (const row of scopeRows) {
     if (row && row.schoolId === ctx.schoolId) collegeName.set(row.collegeId, row.name || row.collegeId);
@@ -1197,7 +1095,7 @@ async function listMeetPublishedResults(payload = {}, ctx) {
   if (!payload.metadataOnly) {
     for (const event of selectedEvents) {
       for (const doc of byEvent.get(event._id) || []) {
-        resolvedByDoc.set(doc._id, publishedRowsOf(doc, selectedRows));
+        resolvedByDoc.set(doc._id, publishedRowsOf(doc));
       }
     }
   }

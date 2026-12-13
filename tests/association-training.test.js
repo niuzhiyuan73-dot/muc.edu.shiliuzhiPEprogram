@@ -196,10 +196,14 @@ test('小组限制：仅命中组成员可报名，并集命中任一即可', as
   const repo = fixture();
   const g1 = await makeGroup(repo, 'g1', ['demo_muc_member']);
   const g2 = await makeGroup(repo, 'g2', []);
+  const g1Before = await repo.associationGroups.getById(g1.groupId);
   const t = await publish(repo, 'r1', { audienceMode: 'groups', audienceGroupIds: [g1.groupId, g2.groupId] });
 
   const inGroup = await call(repo, 'registerTraining', { trainingId: t.trainingId }, { actor: 'demo_muc_member' });
   assert.equal(inGroup.ok, true, '命中任一小组即可报名');
+  const groupAfter = await repo.associationGroups.getById(g1.groupId);
+  assert.equal(Number(groupAfter.membershipRevision || 0), Number(g1Before.membershipRevision || 0),
+    '训练报名不推进小组成员版本，避免误拒学院名单');
 
   const outsider = await call(repo, 'registerTraining', { trainingId: t.trainingId }, { actor: 'demo_muc_admin' });
   assert.equal(outsider.ok, false, '不在组内不能报名');

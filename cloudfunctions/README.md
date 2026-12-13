@@ -2,8 +2,8 @@
 
 全站只有一个云函数，名为 `data`。前端把请求包成
 `{ protocolVersion: 2, schoolId, association, action, payload }`，它按 action 分发到
-`src/core/school-*-handlers.js`（共 187 个动作，四组：会员 13 / 协会空间与个人赛与团队 106 /
-跨校 15 / 运动会 53）。
+`src/core/school-*-handlers.js`（共 209 个动作，四组：会员 20 / 协会空间与个人赛与团队 120 /
+跨校 16 / 运动会 53）。
 
 等级分**在确认比分时逐场结算并落库**（`member_ratings` + `rating_counters` 序号），
 不再每次读时全量回放；`rankings` 是已退役的旧回放缓存，不必建。
@@ -51,9 +51,9 @@ npm run check:cloud-sync  # 只校验不写入；漂移时退出码 1
 > 「该操作尚未支持学校范围」（前端在调一个新 action，云端处理器表里没有）。
 > 判断依据：控制台 → 云函数 → `data` 的「更新时间」。
 
-## 三、建集合（53 个）
+## 三、建集合（52 个）
 
-名称须与 `miniprogram/utils/constants.js` 的 `COLLECTION`、`cloudfunctions/data/src/repository.js`
+名称须与 `miniprogram/shared/utils/constants.js` 的 `COLLECTION`、`cloudfunctions/data/src/repository.js`
 的 `COLLECTIONS` 完全一致。按域分组：
 
 | 域 | 数量 | 集合 |
@@ -67,15 +67,15 @@ npm run check:cloud-sync  # 只校验不写入；漂移时退出码 1
 | 团队运动（篮球） | 6 | `teams`、`team_members`、`team_events`、`team_event_entries`、`team_matches`、`team_match_stats` |
 | 协会空间 | 5 | `association_groups`、`association_group_members`、`association_notices`、`association_trainings`、`training_registrations` |
 | 跨校邀请赛 | 4 | `exchange_events`、`exchange_invitations`、`exchange_signups`、`exchange_matches` |
-| 运动会 | 15 | `sports_meets` 及其 `_events` / `_colleges` / `_interests` / `_entries` / `_sessions` / `_judge_assignments` / `_scores` / `_publications` / `_result_rows` / `_quota_usage` / `_standings` / `_honors` / `_participant_claims` / `_college_leads` |
+| 运动会 | 14 | `sports_meets` 及其 `_events` / `_colleges` / `_interests` / `_entries` / `_sessions` / `_judge_assignments` / `_scores` / `_publications` / `_quota_usage` / `_standings` / `_honors` / `_participant_claims` / `_college_leads` |
 
-> `rankings` 是已退役的旧回放缓存，**不在这 53 个里，不要建**。
+> `rankings` 是已退役的旧回放缓存，**不在这 52 个里，不要建**。
 
 > **`member_ratings`、`rating_counters`、`rating_adjustments` 是必建的**（Elo 逐场结算改造新增）。
 > 历史上曾因「等级分回放、不落库」而删掉过 `member_ratings`，那一版已经过去，
 > 现在缺这些集合会在确认比分或管理员调分时直接报「集合不存在」。
 >
-> `live_scores`、`pair_counts`、以及 15 个运动会集合同样是硬依赖。
+> `live_scores`、`pair_counts`、以及 14 个运动会集合同样是硬依赖。
 > `announcements` 是公共公告（首页与公告中心），与协会内部的 `association_notices` 各自独立。
 
 索引（权限见第四节）。**完整清单以[数据库索引清单 §6](../docs/数据库索引清单.md) 的 120 条为准**，下表只列最常用的硬依赖：

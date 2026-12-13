@@ -65,6 +65,11 @@ for (const invalid of ['disabled', 'left', 'college']) test('学院名单事务�
       const key = schoolMemberKey(id, 'muc'), row = await f.repo.schoolMembers.getById(key);
       await f.repo.schoolMembers.set(key, { ...row, ...(invalid === 'left' ? { status: 'left' } : { collegeId: 'c02' }) });
     }
+    // 真实路径里学籍/账号变更会同时推进校级名册版本；名单事务内只比这一个锚点。
+    const school = await f.repo.schools.getById('muc');
+    await f.repo.schools.set('muc', {
+      ...school, rosterRevision: Number(school.rosterRevision || 0) + 1,
+    });
   };
   assert.equal((await submit(f, eventId, [id])).ok, false);
   assert.equal((await f.repo.forScope(scope).collegeEntries.listByEvent(eventId)).length, 0);

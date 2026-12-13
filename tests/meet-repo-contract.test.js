@@ -63,7 +63,7 @@ function expectedMethodsOf(key) {
   // 2026-10-26 第五轮 B：凡带 eventKey 的运动会集合统一给 listByProject，
   // 把「读一届再按项目过滤」的 45 处调用点换掉。
   const PROJECT_SCOPED = ['sportsMeetEntries', 'sportsMeetSessions', 'sportsMeetInterests',
-    'sportsMeetScores', 'sportsMeetPublications', 'sportsMeetJudgeAssignments', 'sportsMeetResultRows'];
+    'sportsMeetScores', 'sportsMeetPublications', 'sportsMeetJudgeAssignments'];
   if (PROJECT_SCOPED.includes(key)) {
     expected = [...expected, 'listByProject'];
   }

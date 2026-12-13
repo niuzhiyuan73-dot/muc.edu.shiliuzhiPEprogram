@@ -193,6 +193,52 @@ describe('3. 统一内存仓储与云端适配器局部 update / 冲突重试', 
     assert.equal(res.count, 1);
   });
 
+  test('事务内 update 复用仓储层准备好的整文档，不再二次 applyPatch', async () => {
+    const patchPath = require.resolve('../cloudfunctions/data/lib/server/services/patch-utils.js');
+    const libRepoPath = require.resolve('../cloudfunctions/data/lib/server/services/school-repository.js');
+    const forwardPath = require.resolve('../cloudfunctions/data/src/school-repository.js');
+    const repoPath = require.resolve('../cloudfunctions/data/src/adapters/cloud-repo.js');
+    const patchUtils = require(patchPath);
+    const originalApply = patchUtils.applyPatch;
+    let applyCalls = 0;
+    patchUtils.applyPatch = (...args) => { applyCalls += 1; return originalApply(...args); };
+    delete require.cache[repoPath];
+    delete require.cache[forwardPath];
+    delete require.cache[libRepoPath];
+    try {
+      // eslint-disable-next-line global-require
+      const { createRepo: createFreshRepo } = require(repoPath);
+      const docs = new Map([['e1', { _id: 'e1', schoolId: 'muc', association: 'pkb', title: '旧', count: 1 }]]);
+      let getCalls = 0;
+      const db = {
+        command: {},
+        runTransaction: async (fn) => fn({
+          collection: () => ({
+            doc: (id) => ({
+              get: async () => { getCalls += 1; return { data: docs.get(id) || null }; },
+              set: async ({ data }) => { docs.set(id, { ...data, _id: id }); },
+              update: async ({ data }) => { docs.set(id, { ...docs.get(id), ...data, _id: id }); },
+            }),
+          }),
+        }),
+      };
+      const repo = createFreshRepo(db);
+      const res = await repo.forScope(SCOPE).transaction(async (tx) => {
+        await tx.events.update('e1', { title: '新' });
+        return tx.events.getById('e1');
+      });
+      assert.equal(applyCalls, 1, '仓储层算一次，事务缓存不得再 applyPatch');
+      assert.equal(getCalls, 1);
+      assert.equal(res.title, '新');
+      assert.equal(res.count, 1);
+    } finally {
+      patchUtils.applyPatch = originalApply;
+      delete require.cache[repoPath];
+      delete require.cache[forwardPath];
+      delete require.cache[libRepoPath];
+    }
+  });
+
   test('cloud-repo 独立重试原生事务冲突并记录成功与失败两种路径', async () => {
     let txRuns = 0;
     let forceConflict = false;
@@ -435,12 +481,12 @@ describe('5. 可观测追踪与错误分级、声明式索引校验', () => {
     assert.equal(mapErrorToFail(new Error('boom')).message, '服务异常，请稍后再试');
   });
 
-  test('声明式索引清单 config/db-indexes.json 校验 0 错误且覆盖所有 53 集合核心范围', () => {
+  test('声明式索引清单 config/db-indexes.json 校验 0 错误且覆盖所有 52 集合核心范围', () => {
     const doc = JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8'));
     const errors = validateIndexes(doc);
     assert.deepEqual(errors, []);
     assert.ok(doc.indexes.length >= 60);
-    assert.ok(Object.keys(COLLECTIONS).length === 53);
+    assert.ok(Object.keys(COLLECTIONS).length === 52);
   });
 
   test('声明式索引自动生成文档与 config/db-indexes.json 一致，且篡改可检出漂移', () => {

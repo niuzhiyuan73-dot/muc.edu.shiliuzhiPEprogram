@@ -32,7 +32,6 @@ const MEET_COLLECTIONS = Object.freeze([
   'sportsMeetJudgeAssignments',
   'sportsMeetScores',
   'sportsMeetPublications',
-  'sportsMeetResultRows',
   'sportsMeetQuotaUsage',
   'sportsMeetParticipantClaims',
   // B8：学院总榜快照与个人荣誉

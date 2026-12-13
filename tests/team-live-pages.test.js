@@ -130,7 +130,7 @@ test('结束提交后保持只读、显示等审核；平分结束提示加时',
 test('赛事详情实时计分入口编码编号；轮询更新比分与节次、隐藏/卸载停止更新', () => withWx(async ({ navigations }) => {
   const page = instantiate(detail);
   page.scope = { schoolId: 'muc', association: 'bk' };
-  page.data.rounds = [{ matches: [{ matchId: 'm:1', status: 'scheduled' }] }];
+  page.data.rounds = [{ matches: [{ matchId: 'm:1', status: 'live' }] }];
   page.onOpenLiveScore({ currentTarget: { dataset: { matchid: 'm:1' } } });
   assert.match(navigations[0], /team-live-score.*m%3A1/);
   await withApi({ getTeamLiveScores: () => ({ ok: true, scores: [{ matchId: 'm:1',
@@ -144,6 +144,19 @@ test('赛事详情实时计分入口编码编号；轮询更新比分与节次�
     page.onUnload();
   });
 }));
+
+test('实时订阅只包含进行中与临近开打的场次，赛前远端场次不再轮询', () => {
+  const page = instantiate(detail);
+  const now = Date.now();
+  const ids = page.liveWatchIds([
+    { matchId: 'live', status: 'live' },
+    { matchId: 'soon', status: 'scheduled', matchTime: new Date(now + 10 * 60 * 1000).toISOString() },
+    { matchId: 'later', status: 'scheduled', matchTime: new Date(now + 60 * 60 * 1000).toISOString() },
+    { matchId: 'stale', status: 'scheduled', matchTime: new Date(now - 3 * 60 * 60 * 1000).toISOString() },
+    { matchId: 'unknown', status: 'scheduled' },
+  ]);
+  assert.deepEqual(ids, ['live', 'soon']);
+});
 
 test('提交结束请求期间锁住加分，不能在待审核之后再排入一球', () => withWx(() => {
   let release;

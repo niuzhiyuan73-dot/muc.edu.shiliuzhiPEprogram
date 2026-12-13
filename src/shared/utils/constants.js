@@ -744,7 +744,6 @@ const COLLECTION = {
   SPORTS_MEET_JUDGE_ASSIGNMENTS: 'sports_meet_judge_assignments',
   SPORTS_MEET_SCORES: 'sports_meet_scores',
   SPORTS_MEET_PUBLICATIONS: 'sports_meet_publications',
-  SPORTS_MEET_RESULT_ROWS: 'sports_meet_result_rows',
   SPORTS_MEET_QUOTA_USAGE: 'sports_meet_quota_usage',
   // B8：学院总榜快照（一院一条）与个人荣誉（一人一项目一条）
   SPORTS_MEET_STANDINGS: 'sports_meet_standings',
@@ -1301,14 +1300,13 @@ const ROSTER_LIMITS = {
   /**
    * 单份学院赛名单的人数上限。
    *
-   * 【为什么是 30】（第二十二轮 P2）
-   * 提交名单在一个事务里逐人核对资格：每人 2 次点读（账号 + 学籍），限组赛事
-   * 再加一次。事务总操作预算 100（见 cloud-repo 的 TX_OPERATION_BUDGET），
-   * 固定开销约 10 次，30 人 = 10 + 3×30 = 100 —— 正好顶到上限、不能再放。
-   * 原先写 50，但提交端只准备了 31 人的目录，32 人起报「查不到的会员」；
-   * 两处数字必须由这一个常量说了算，改大就要同时改提交路径（批读 + 分批）。
+   * 【为什么是 50】（B4，2026-12-13）
+   * 提交名单在事务内只比校级 `schools.rosterRevision` 锚点（`freshContext` 已读，
+   * 零额外读）与命中小组的版本，不再逐人点读账号/学籍；固定开销约 7 次，
+   * 50 人名单的事务操作数远低于 100。任何改变账号/学籍资格的写路径必须推进
+   * `rosterRevision`，否则名单会在资格变化后仍被接受。
    */
-  MAX: 30,
+  MAX: 50,
   DEFAULT_MIN: 4,
   DEFAULT_MAX: 20,
 };

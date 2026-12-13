@@ -135,30 +135,20 @@ function canOfficiate(ctx, session, assignment) {
 }
 
 /**
- * 某次发布的明细行：优先取派生索引，缺失时回落到发布快照里的 rows。
+ * 某次发布的明细行：直接由发布快照的 `rows` 生成。
  *
- * 【为什么要有回落】（2026-10-22 大用户量复查 W-0）
- * 发布拆成了两段：
- *   · 事务内（原子）：发布文档（含全部行的 digest）+ 学院总榜；
- *   · 事务之后（分批）：结果行与荣誉这两张**派生索引**。
- * 这样事务的操作数与「报了几条」无关，52 条报名也不会撞预算。
- * 代价是发布成功后、明细写完前有一个很短的窗口——此时按版本号过滤会得到空列表，
- * 页面会显示「已发布但一条成绩都没有」。回落让这个窗口不可见：发布快照本身就是
- * 权威数据，派生索引只是加速读取的副本。
+ * 【为什么不读派生表】（2026-12-13 B3）
+ * `sportsMeetResultRows` 与 `publication.rows` 字段等价，且发布事务已原子写入
+ * 后者；派生表只在发布成功后额外开事务复制一份，读取侧本来就有回落分支。
+ * 保留两份数据既有「发布成功、明细未写完」的窗口，又增加整届扫表读，故退场。
  *
  * @param {Object} publication 发布文档（`_id` + `version` + `rows`）
- * @param {Object[]} rows 该届的结果行全集（已按范围读出）
  * @returns {Object[]}
  */
-function publishedRowsOf(publication, rows) {
+function publishedRowsOf(publication) {
   if (!publication) return [];
   const version = Number(publication.version) || 0;
-  const hit = (Array.isArray(rows) ? rows : []).filter(
-    (row) => row.publicationKey === publication._id && Number(row.version) === version,
-  );
-  if (!Array.isArray(publication.rows) || hit.length > 0 && hit.length === Number(publication.rowCount)) return hit;
-  const digest = Array.isArray(publication.rows) ? publication.rows : [];
-  return digest.map((row) => ({
+  return (Array.isArray(publication.rows) ? publication.rows : []).map((row) => ({
     ...row,
     eventKey: publication.eventKey,
     publicationKey: publication._id,

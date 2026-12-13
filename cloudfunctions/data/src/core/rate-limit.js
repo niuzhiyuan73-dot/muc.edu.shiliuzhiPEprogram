@@ -145,7 +145,10 @@ function readCostOf(action, payload) {
       .filter(id => typeof id === 'string' && id);
     // 团队服务先去重再限量；个人服务先截取 50 项，必须按各自实际读集合计费。
     const ids = new Set(action === 'getTeamLiveScores' ? validIds : validIds.slice(0, 50));
-    return Math.max(1, Math.min(50, ids.size)) * (action === 'getTeamLiveScores' ? 3 : 1);
+    const count = Math.min(POLL_IDS_CAP, ids.size);
+    // 固定底价覆盖上下文 + 一次批量查询；场次按「每 8 条 1 点」次线性增长，
+    // 50 场封顶——服务端本来也只接受 50 个编号，不能按 150 点重复计费。
+    return (POLL_COST_BASE[action] || 1) + Math.ceil(count / POLL_IDS_PER_COST);
   }
   const base = ACTION_READ_COST[action];
   if (!base) return 1;
@@ -164,12 +167,19 @@ function readCostOf(action, payload) {
 /**
  * 轮询动作：使用独立的按场次数加权日预算。
  *
- * 单场两小时篮球约 3600 次轮询，按三个集合计 10800 点。
- * 独立额度为 12000 点，批量场次数增加时同比扣点，普通读写另计。
+ * 成本 = 固定底价 + ceil(去重场次 / 8)，50 场封顶。底价覆盖上下文与一次批量
+ * 查询；场次只影响随文档量增长的查询体积。单场篮球约 3600 次 × 3 点 = 10800，
+ * 低于 12000；50 场也只按 9 点/次计，不会在几分钟内锁死观众。
  * 新增轮询接口需登记动作及成本估算。
  */
 const POLL_ACTIONS = new Set(['getSchoolLiveScores', 'getTeamLiveScores']);
-/** 独立观赛日预算，按批量场次数计，团队轮询按三个集合估算。 */
+/** 轮询固定底价：学校侧一次批量查询；团队侧还要读赛事/球队，底价多 1 点。 */
+const POLL_COST_BASE = Object.freeze({ getSchoolLiveScores: 1, getTeamLiveScores: 2 });
+/** 每 8 场加 1 点，近似一批文档的读取体积。 */
+const POLL_IDS_PER_COST = 8;
+/** 与服务端 `get*LiveScores` 的单次编号上限一致。 */
+const POLL_IDS_CAP = 50;
+/** 独立观赛日预算，按批量场次数计。 */
 const POLL_DAILY_LIMIT = 12000;
 
 /**

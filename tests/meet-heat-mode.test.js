@@ -411,8 +411,11 @@ test('八道正常晋级容量校验，同分超额全部保留并分配备用�
   const heats = (await world.repo.sportsMeetSessions.list()).filter(row=>row.eventKey===eventKey && row.round==='heat');
   for (const heat of heats) {
     const publicationKey = scope.meetPublicationKey(world.meetId,eventKey,heat._id);
-    await world.repo.sportsMeetPublications.set(publicationKey,{schoolId:SCHOOL,meetId:world.meetId,eventKey,sessionKey:heat._id,version:1});
-    for (const entryKey of heat.entryKeys) await world.repo.sportsMeetResultRows.set(scope.meetResultRowKey(publicationKey,entryKey),{schoolId:SCHOOL,meetId:world.meetId,eventKey,publicationKey,version:1,entryKey,value:1230,status:'result'});
+    await world.repo.sportsMeetPublications.set(publicationKey,{
+      schoolId:SCHOOL, meetId:world.meetId, eventKey, sessionKey:heat._id, version:1,
+      status:'published', official:true,
+      rows: heat.entryKeys.map(entryKey => ({ entryKey, value:1230, status:'result' })),
+    });
   }
   const advanced = await advance.advanceMeetEvent({eventKey},world.admin);
   assert.equal(advanced.ok,true,advanced.message);

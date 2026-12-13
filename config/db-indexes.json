@@ -130,7 +130,6 @@
     { "collection": "sportsMeetPublications", "name": "by_school_meet_project", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "meetId", "order": 1 }, { "field": "eventKey", "order": 1 }], "unique": false, "purpose": "发布快照按项目查询" },
     { "collection": "sportsMeetPublications", "name": "by_school_rows_users_status", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "rows.userIds", "order": 1 }, { "field": "status", "order": 1 }], "unique": false, "purpose": "运动护照发布快照本人关系" },
     { "collection": "sportsMeetPublications", "name": "by_rows_users_status", "fields": [{ "field": "rows.userIds", "order": 1 }, { "field": "status", "order": 1 }], "unique": false, "purpose": "本人跨校运动会荣誉" },
-    { "collection": "sportsMeetResultRows", "name": "by_school_meet_project", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "meetId", "order": 1 }, { "field": "eventKey", "order": 1 }], "unique": false, "purpose": "结果明细按项目查询" },
     { "collection": "sportsMeetQuotaUsage", "name": "by_school_meet", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "meetId", "order": 1 }], "unique": false, "purpose": "运动会名额计数范围索引" },
     { "collection": "sportsMeetStandings", "name": "by_school_meet", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "meetId", "order": 1 }], "unique": false, "purpose": "学院总榜范围索引" },
     { "collection": "sportsMeetHonors", "name": "by_school_meet", "fields": [{ "field": "schoolId", "order": 1 }, { "field": "meetId", "order": 1 }], "unique": false, "purpose": "运动会荣誉范围索引" },

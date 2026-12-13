@@ -510,15 +510,20 @@ test('P1-5: 整届软删除与项目取消拦截残留读写，removeMeetJudge �
   await score.submitMeetJudgeScore({ sessionKey: sKey, entryKey: e2, judgeId: 'u_j1' }, admin);
   assert.equal((await score.publishMeetResults({ eventKey: sprint }, admin)).ok, true);
 
-  // metadataOnly 不应读 sportsMeetResultRows
-  let rowListCount = 0;
-  const rawRowList = repo.sportsMeetResultRows.list;
-  repo.sportsMeetResultRows.list = async (...args) => { rowListCount += 1; return rawRowList.apply(repo.sportsMeetResultRows, args); };
+  // metadataOnly 不应读场次/学院明细，只读发布快照与项目清单
+  let sessionListCount = 0;
+  let collegeListCount = 0;
+  const rawSessionList = repo.sportsMeetSessions.list;
+  const rawCollegeList = repo.sportsMeetColleges.list;
+  repo.sportsMeetSessions.list = async (...args) => { sessionListCount += 1; return rawSessionList.apply(repo.sportsMeetSessions, args); };
+  repo.sportsMeetColleges.list = async (...args) => { collegeListCount += 1; return rawCollegeList.apply(repo.sportsMeetColleges, args); };
   const metaRes = await score.listMeetPublishedResults({ metadataOnly: true }, member);
-  repo.sportsMeetResultRows.list = rawRowList;
+  repo.sportsMeetSessions.list = rawSessionList;
+  repo.sportsMeetColleges.list = rawCollegeList;
   assert.equal(metaRes.ok, true);
   assert.equal(metaRes.data.items.length, 1);
-  assert.equal(rowListCount, 0);
+  assert.equal(sessionListCount, 0);
+  assert.equal(collegeListCount, 0);
 
   // 非管理员调 removeMeetJudge 必须在读取成绩前被拒绝
   let scoreQueryCount = 0;

@@ -158,6 +158,8 @@ Page(withDetailExperience({
   onShow() {
     this.hidden = false;
     if (this.liveSubscription) this.liveSubscription.resume();
+    // 回到前台时重新评估一次订阅窗口：后台期间可能已有场次进入「临近开打」。
+    if (this.liveWatchMatches) this.watchScores(this.liveWatchMatches);
     if (this.footballVisited) { this.footballVisited = false; return this.refresh(); }
   },
   onHide() {
@@ -175,16 +177,55 @@ Page(withDetailExperience({
       this.draftTimer = null;
     }
     this.persistDraft();
+    if (this.liveWindowTimer) {
+      clearInterval(this.liveWindowTimer);
+      this.liveWindowTimer = null;
+    }
     if (this.liveSubscription) this.liveSubscription();
   },
 
+  liveWatchIds(matches) {
+    const now = Date.now();
+    const ahead = 30 * 60 * 1000;
+    const behind = 2 * 60 * 60 * 1000;
+    const ids = [];
+    for (const match of Array.isArray(matches) ? matches : []) {
+      if (!match || !match.matchId) continue;
+      if (match.status === 'live') { ids.push(match.matchId); continue; }
+      if (match.status !== 'scheduled' || !match.matchTime) continue;
+      const at = Date.parse(match.matchTime);
+      // 只订阅「已开打」和「临近开打（前后窗口）」的场次，避免赛前一整天
+      // 把整份签表都拿去轮询；时间过了但仍未开打的场次保留 2 小时兜底。
+      if (Number.isFinite(at) && at >= now - behind && at <= now + ahead) ids.push(match.matchId);
+    }
+    return [...new Set(ids)];
+  },
+  ensureLiveWindowTimer() {
+    if (this.liveWindowTimer) return;
+    const timer = setInterval(() => {
+      if (this.destroyed || this.hidden) return;
+      this.watchScores(this.liveWatchMatches || []);
+    }, 60 * 1000);
+    // Node 测试环境里定时器会让进程不退出；小程序端返回数字，没有 unref。
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    this.liveWindowTimer = timer;
+  },
   watchScores(matches) {
+    this.liveWatchMatches = Array.isArray(matches) ? matches : [];
     if (this.data.event && this.data.event.supportsLiveScore === false) {
       if (this.liveSubscription) this.liveSubscription();
       this.liveSubscription = null;
+      this.liveWatchKey = '';
+      if (this.liveWindowTimer) {
+        clearInterval(this.liveWindowTimer);
+        this.liveWindowTimer = null;
+      }
       return;
     }
-    const ids = matches.filter(match => ['scheduled', 'live'].includes(match.status)).map(match => match.matchId);
+    const ids = this.liveWatchIds(this.liveWatchMatches);
+    const key = ids.join('|');
+    if (key === this.liveWatchKey && this.liveSubscription) return;
+    this.liveWatchKey = key;
     this.liveSubscription = watchLiveScores(ids, scores => {
       if (this.destroyed) return;
       const byId = new Map(scores.map(score => [score.matchId, score]));
@@ -207,6 +248,7 @@ Page(withDetailExperience({
       return scores;
     } });
     if (this.hidden) this.liveSubscription.pause();
+    this.ensureLiveWindowTimer();
   },
 
   onOpenLiveScore(event) {

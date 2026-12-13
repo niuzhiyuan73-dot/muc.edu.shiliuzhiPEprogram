@@ -532,17 +532,26 @@ async function submitCollegeEntry(payload = {}, ctx) {
     const checked = buildCollegeEntryRecord({ ...payload, college },
       { event: snapshot, actor, members: dir.members, colleges: dir.collegeNames, now: ctx.now });
     if (!checked.ok) return ok(refused(checked.message));
-    await Promise.all(checked.record.members.map(async userId => {
-      const relations = await ctx.repo.forScope(ctx).associationGroupMembers.listByUser(userId);
-      const witness = relations.find(row => row.status === GROUP_MEMBER_STATUS.ACTIVE
-        && availableGroups.has(row.groupId));
-      if (witness) witnesses.set(userId, witness.groupId);
-    }));
+    // 预读本次报名相关的组：按组读一次（每组一页），不再逐人 listByUser。
+    const groupRows = await Promise.all(audience.audienceGroupIds.map(
+      id => ctx.repo.forScope(ctx).associationGroupMembers.listByGroup(id),
+    ));
+    const witnessOf = new Map();
+    for (const row of groupRows.flat()) {
+      if (!row || row.status !== GROUP_MEMBER_STATUS.ACTIVE || !availableGroups.has(row.groupId)) continue;
+      if (!witnessOf.has(row.userId)) witnessOf.set(row.userId, row.groupId);
+    }
+    for (const userId of checked.record.members) {
+      if (witnessOf.has(userId)) witnesses.set(userId, witnessOf.get(userId));
+    }
   }
   const hitGroupIds = new Set(witnesses.values());
   const witnessGroups = new Map(groups
     .filter(row => row && row.status !== 'deleted' && hitGroupIds.has(row._id))
     .map(row => [row._id, Number(row.membershipRevision) || 0]));
+  // 校级名册版本：任何会改变账号/学籍资格（停用、转校、学院变更）的写路径都会 +1。
+  // 事务内只比这一个锚点，不再逐人点读账号与学籍。
+  const rosterRevision = Number((ctx.school && ctx.school.rosterRevision) || 0);
 
   const result = await inTransaction(ctx, dir, async (tx, actor, fresh) => {
     const doc = await tx.collegeEvents.getById(payload.eventId);
@@ -561,13 +570,11 @@ async function submitCollegeEntry(payload = {}, ctx) {
     if (JSON.stringify(readAudience(doc)) !== JSON.stringify(audience)) {
       return refused('赛事或报名已变化，请刷新后重试');
     }
-    // 只点读本次名单，禁用/转校/退出学籍发生在途时也不能落入新名单。
-    for (const memberId of built.record.members) {
-      const user = await tx.users.getById(memberId);
-      const member = await tx.schoolMembers.getById(schoolMemberKey(memberId, ctx.schoolId));
-      if (!user || user.platformStatus !== PLATFORM_STATUS.ACTIVE || user.primarySchoolId !== ctx.schoolId
-        || !member || member.status !== SCHOOL_MEMBER_STATUS.ACTIVE || member.schoolId !== ctx.schoolId
-        || member.userId !== memberId || member.collegeId !== collegeId) return refused('名单成员资格已变化，请刷新后重试');
+    // 学籍/账号资格只在预读时看过一次；事务内用校级名册版本确认期间没有变化。
+    // 所有会改 users.platformStatus / primarySchoolId 或 schoolMembers.status / collegeId
+    // 的写路径都必须推进 schools.rosterRevision（见 school-membership-service）。
+    if (Number((fresh.school && fresh.school.rosterRevision) || 0) !== rosterRevision) {
+      return refused('名单成员资格已变化，请刷新后重试');
     }
     if (audience.audienceMode === 'groups') {
       for (const memberId of built.record.members) {

@@ -164,7 +164,7 @@ function buildScoped(repo, io, inTx, options) {
 
     if (key === 'sportsMeetEntries' || key === 'sportsMeetSessions' || key === 'sportsMeetInterests'
       || key === 'sportsMeetScores' || key === 'sportsMeetPublications'
-      || key === 'sportsMeetJudgeAssignments' || key === 'sportsMeetResultRows') {
+      || key === 'sportsMeetJudgeAssignments') {
       result[key].listByProject = (projectKey) => {
         if (typeof projectKey !== 'string' || !projectKey) return Promise.resolve([]);
         return io.query(key, { ...expected, eventKey: projectKey });

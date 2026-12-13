@@ -116,7 +116,7 @@ const collegePayload = extra => ({
   tieAlgo: C.TIE_ALGO.FULL_POINTS, tieNetMode: C.TIE_NET_MODE.WIN_DIFF,
   startTime: '2026-11-15T00:00:00Z', location: '体育馆', courtCount: 1, ...extra,
 });
-async function collegeFixture({ people = 0, grouped = false } = {}) {
+async function collegeFixture({ people = 0, grouped = false, rosterMax = 30 } = {}) {
   const seed = createSchoolDemoSeed();
   const ids = Array.from({ length: people }, (_, i) => 'player' + i);
   for (const id of [...ids, 'otherCollege']) {
@@ -132,8 +132,8 @@ async function collegeFixture({ people = 0, grouped = false } = {}) {
     }));
   }
   const db = database(seed), repo = createRepo(db), ctx = await schoolContext(repo);
-  const result = (await college.publishCollegeEvent(collegePayload(grouped
-    ? { audienceMode: 'groups', audienceGroupIds: groups } : {}), ctx)).data;
+  const result = (await college.publishCollegeEvent(collegePayload({ rosterMax, ...(grouped
+    ? { audienceMode: 'groups', audienceGroupIds: groups } : {}) }), ctx)).data;
   assert.equal(result.ok, true, result.message);
   return { db, repo, ctx, ids, eventId: result.event.eventId };
 }
@@ -161,6 +161,14 @@ for (const count of [6, 30]) test(count + '人均在第20组时可正常提交�
   assert.equal(result.ok, true, result.message);
   assert.ok(f.db.traces.at(-1).length <= 100);
   assert.equal(result.entry.memberCount, count);
+});
+
+test('名单上限恢复到 50：50 人提交仍在一百次事务操作内', async () => {
+  const f = await collegeFixture({ people: 50, grouped: true, rosterMax: 50 });
+  const result = (await college.submitCollegeEntry({ eventId: f.eventId, collegeId: 'c01', memberIds: f.ids }, f.ctx)).data;
+  assert.equal(result.ok, true, result.message);
+  assert.equal(result.entry.memberCount, 50);
+  assert.ok(f.db.traces.at(-1).length <= 100, JSON.stringify(f.db.traces.at(-1).length));
 });
 
 test('资格快照读取后成员退出小组，事务拒绝整份名单', async () => {
@@ -199,8 +207,6 @@ test('运动护照从当前发布快照读取，缺失或过期明细不影响�
     version: 2, official: true, publishedAt: now.toISOString(),
     rows: ['a', 'b'].map((entryKey, i) => ({ entryKey, userIds: [userId], rank: i + 2, status: 'result' })),
   }];
-  seed.sportsMeetResultRows = [{ _id: 'stale', ...meetScope, publicationKey: 'p', eventKey: 'e0',
-    userIds: [userId], version: 1, rank: 1, status: 'result' }];
   const repo = createSchoolMemoryRepo(seed);
   const ctx = await buildSchoolContext({ repo, actorId: userId, scope, now });
   const service = require('../src/server/services/personal-sports-service');
@@ -249,6 +255,7 @@ for (const action of ['getSchoolLiveScores', 'getTeamLiveScores']) test(action +
   try {
     const payload = { matchIds: Array.from({ length: 50 }, (_, i) => 'm' + i) };
     const cost = rate.readCostOf(action, payload);
+    assert.ok(cost <= 10, `50 场轮询成本应次线性封顶，实际 ${cost}`);
     const rounds = Math.floor(rate.POLL_DAILY_LIMIT / cost);
     for (let i = 0; i < rounds; i++) {
       assert.equal(rate.guardRate('viewer', action, now.getTime() + i * 2000, { payload }), null);
@@ -274,8 +281,9 @@ test('单场篮球连续观赛两小时仍在额度内，重复编号不会放�
     const payload = { matchIds: ['m', 'm'] };
     assert.equal(rate.readCostOf('getTeamLiveScores', payload), 3);
     const prefixed = { matchIds: [...Array(50).fill('m'), ...Array.from({ length: 49 }, (_, i) => 'n' + i)] };
-    assert.equal(rate.readCostOf('getTeamLiveScores', prefixed), 150);
-    assert.equal(rate.readCostOf('getSchoolLiveScores', prefixed), 1);
+    assert.equal(rate.readCostOf('getTeamLiveScores', prefixed), 9);
+    // 学校侧先截前 50 项再去重；前 50 项全是重复的 m，因此只按 1 场计。
+    assert.equal(rate.readCostOf('getSchoolLiveScores', prefixed), 2);
     for (let i = 0; i < 3600; i++) {
       assert.equal(rate.guardRate('viewer', 'getTeamLiveScores', now.getTime() + i * 2000, { payload }), null);
     }

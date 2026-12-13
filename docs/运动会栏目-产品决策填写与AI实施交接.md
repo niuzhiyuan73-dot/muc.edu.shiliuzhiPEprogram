@@ -437,8 +437,7 @@
 | sportsMeetSessions | 轮次、组次、开始结束、场地区域、道次、晋级依赖、当前状态 |
 | sportsMeetJudgeAssignments | 场次与裁判账号、职责、有效状态、分配版本 |
 | sportsMeetScores | entry＋session＋attempt＋judge 唯一；原始数值、有效性、提交状态、revision |
-| sportsMeetResultPublications | 项目组别结果版本、规则快照、生效版本、审核发布人、更正原因 |
-| sportsMeetResultRows | 参赛记录、学院、最终成绩、名次、积分贡献、团队获奖人员快照 |
+| sportsMeetResultPublications | 项目组别结果版本、规则快照、生效版本、审核发布人、更正原因；`rows` 同时保存成绩明细摘要（唯一明细来源） |
 | sportsMeetStandingSnapshots | 可选学院总榜缓存，带来源版本；不能是无来源权威总分 |
 | 用户荣誉视图/记录 | 统一来源 type＋来源结果 ID＋userId，支持去重和结果版本替换 |
 | 操作审计 | 操作人、动作、资源、前后版本、时间、原因；适配现有审计设施 |

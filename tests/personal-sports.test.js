@@ -184,8 +184,7 @@ test('护照只用已确认比分、已发布名次和当前发布版本；不�
   const f = fixture({ ...meetDocs(), matches: [personal('confirmed', { status: 1, winner: 'A', scoreA: [11], scoreB: [2] }), personal('pending', { winner: 'A' })],
     events: [{ _id: 'honor', ...SCOPE, title: '单打杯', status: 2, finishedAt: AT, results: [{ userId: 'u', placement: 2 }, { userId: 'v', placement: 1 }] }],
     sportsMeetPublications: [{ _id: publicationKey, schoolId: 'muc', meetId: 'meet', eventKey: 'ev', status: 'published', version: 2, official: false, publishedAt: AT,
-      rows: [{ entryKey: 'entry', userIds: ['u'], status: 'result', rank: 1 }] }],
-    sportsMeetResultRows: [1, 2].map(version => ({ _id: `result${version}`, schoolId: 'muc', meetId: 'meet', eventKey: 'ev', publicationKey, userIds: ['u'], status: 'result', version, rank: 1 })) });
+      rows: [{ entryKey: 'entry', userIds: ['u'], status: 'result', rank: 1 }] }] });
   const result = await f.call({ section: 'passport' });
   assert.equal(result.items.length, 3); assert.ok(!result.items.some(row => row.key.includes('pending') || row.key.includes('result1')));
   assert.equal(result.items.find(row => row.association === 'meet').honor, false);

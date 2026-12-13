@@ -140,6 +140,19 @@ test('轮询使用独立日预算，正常观众不会耗尽普通读额度', ()
   }
 });
 
+test('轮询成本按场次次线性计费：底价 + 每 8 场 1 点，50 场封顶', () => {
+  const ids = n => ({ matchIds: Array.from({ length: n }, (_, i) => 'm' + i) });
+  assert.equal(readCostOf('getSchoolLiveScores', ids(0)), 1);
+  assert.equal(readCostOf('getSchoolLiveScores', ids(1)), 2);
+  assert.equal(readCostOf('getSchoolLiveScores', ids(50)), 8);
+  assert.equal(readCostOf('getTeamLiveScores', ids(0)), 2);
+  assert.equal(readCostOf('getTeamLiveScores', ids(1)), 3);
+  assert.equal(readCostOf('getTeamLiveScores', ids(8)), 3);
+  assert.equal(readCostOf('getTeamLiveScores', ids(9)), 4);
+  assert.equal(readCostOf('getTeamLiveScores', ids(50)), 9);
+  assert.equal(readCostOf('getTeamLiveScores', ids(99)), 9, '超过 50 场按 50 封顶');
+});
+
 test('秒级被拒的请求不消耗日预算', () => {
   resetRateLimit();
   // 同一秒内连打：第 9 次起被秒级拒，那些被拒的不该记进日额度。

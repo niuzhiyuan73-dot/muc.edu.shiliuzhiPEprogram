@@ -151,6 +151,24 @@ async function revokeMemberships(tx, rows, actorId, now) {
   }
 }
 
+/**
+ * 学籍/账号资格变更后推进校级名册版本。
+ *
+ * 学院名单提交在事务内只比这一版，不再逐人点读账号与学籍；任何会改变
+ * `users.platformStatus` / `primarySchoolId` 或 `schoolMembers.status` / `collegeId`
+ * 的写路径都必须调用它，否则名单会在资格变化后仍被接受。
+ */
+async function bumpRosterRevision(tx, schoolId, now) {
+  if (!schoolId) return;
+  const school = await tx.schools.getById(schoolId);
+  if (!school) return;
+  await tx.schools.set(schoolId, {
+    ...school,
+    rosterRevision: Number(school.rosterRevision || 0) + 1,
+    updatedAt: new Date(now || Date.now()).toISOString(),
+  });
+}
+
 function createSchoolHandlers({ claimKey }) {
   const refused = (message) => ({ ok: false, account: null, message });
   const freshContext = (tx, ctx) => buildSchoolContext({ repo: tx, actorId: ctx.actorId,
@@ -298,6 +316,7 @@ function createSchoolHandlers({ claimKey }) {
       const next = { ...application, status: approved ? 'active' : 'rejected', reviewedBy: fresh.actorId,
         reviewedAt: fresh.now, reviewReason: reason, revision: application.revision + 1 };
       await tx.schoolMembers.set(id, next);
+      await bumpRosterRevision(tx, fresh.schoolId, fresh.now);
       // 重入校时恢复旧评级，首次入校无档案时不产生评级点读或写入。
       if (approved) {
         await syncRatingProfileInTransaction(tx, {
@@ -551,6 +570,10 @@ function createSchoolHandlers({ claimKey }) {
         next.transferredAt = new Date(fresh.now).toISOString();
       }
       await tx.schoolMembers.set(id, next);
+      await bumpRosterRevision(tx, fresh.schoolId, fresh.now);
+      if (approved && application.transferFrom) {
+        await bumpRosterRevision(tx, application.transferFrom, fresh.now);
+      }
       await tx.audit.append({ _id: `review_transfer_${id}_${next.revision}`,
         action: 'reviewSchoolTransfer', schoolId: fresh.schoolId, actorId: fresh.actorId,
         userId: user._id, decision: payload.decision, reason,
@@ -1056,9 +1079,10 @@ function createSchoolHandlers({ claimKey }) {
       && doc.chiefJudge
       && doc.chiefJudge.userId === ctx.actorId
       && doc.chiefJudge.status === 'active');
-    // 运动会每项 2 次读写，协会每项 1 次写入。预留 24 次评级读写、10 次账号与审计操作。
+    // 运动会每项 2 次读写，协会每项 1 次写入。预留 24 次评级读写、10 次账号与审计操作、
+    // 2 次名册版本读写（bumpRosterRevision）。合计上限 63 + 24 + 10 + 2 = 99。
     const meetRoles = activeLeads.length + activeChiefMeets.length;
-    if (meetRoles > 25 || 2 * meetRoles + memberships.length > 65) {
+    if (meetRoles > 25 || 2 * meetRoles + memberships.length > 63) {
       return ok({
         ok: false, deactivated: false,
         message: '在任项目或运动会授权过多，请先联系管理员完成交接后再注销',
@@ -1182,6 +1206,7 @@ function createSchoolHandlers({ claimKey }) {
         });
       }
       if (schoolId) {
+        await bumpRosterRevision(tx, schoolId, nowIso);
         await syncRatingProfileInTransaction(tx, {
           userId: ctx.actorId, schoolId, ratingIds: ratingIds.slice(0, PROFILE_TX_LIMIT),
           gender: current.gender, memberStatus: SCHOOL_MEMBER_STATUS.LEFT, now: nowIso,

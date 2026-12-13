@@ -206,7 +206,7 @@ test('删除一次：草稿届软删后列表不可见，记录仍在库', async
 test('mock 装载：演示记录齐备，且全部归属民大', async () => {
   const records = await createMeetDemoRecords();
   for (const key of ['sportsMeets', 'sportsMeetEvents', 'sportsMeetEntries', 'sportsMeetSessions',
-    'sportsMeetJudgeAssignments', 'sportsMeetScores', 'sportsMeetPublications', 'sportsMeetResultRows',
+    'sportsMeetJudgeAssignments', 'sportsMeetScores', 'sportsMeetPublications',
     // sportsMeetHonors 自第二十二轮起停写（「我的荣誉」直接读发布快照），
     // 演示数据里不再产生这张表。
     'sportsMeetStandings', 'sportsMeetColleges', 'sportsMeetCollegeLeads']) {

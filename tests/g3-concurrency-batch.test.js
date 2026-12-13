@@ -262,8 +262,6 @@ describe('3. 百人成绩发布（100 学院报名）+ 20 路并发录分无全�
     const pub = await scoreService.publishMeetResults({ eventKey, sessionKey }, adminCtx);
     assert.equal(pub.ok, true, pub.message);
     assert.equal(pub.data.publication.rows.length, 100);
-    const detailRows = await repo.forMeet({ schoolId: SCHOOL, meetId }).sportsMeetResultRows.listByProject(eventKey);
-    assert.equal(detailRows.length, 100);
 
     const publishedView = await scoreService.getPublishedResults({ eventKey }, await ctxOf('u_admin', meetId));
     assert.equal(publishedView.ok, true);

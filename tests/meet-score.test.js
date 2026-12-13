@@ -298,9 +298,7 @@ test('重复发布换版本，读端只认当前版本（D87）', async () => {
   assert.equal(read.data.items.find((row) => row.entryKey === b).rank, 1, '更正后名次应更新');
   assert.equal(read.data.items.length, 3, '旧版本行不应混进结果');
 
-  // D87 是「无痕更正」：版本号递增用于幂等，但行数据被覆盖，不保留旧版本供追溯
-  const allRows = await world.repo.sportsMeetResultRows.list();
-  assert.deepEqual([...new Set(allRows.map((row) => row.version))], [2], '结果行应被新版本覆盖');
+  // D87 是「无痕更正」：版本号递增用于幂等，发布快照按项目覆盖，不保留旧版本。
 });
 
 test('未指派裁判的场次不能发布', async () => {
@@ -443,7 +441,7 @@ test('按项目下推：预览 / 发布 / 已发布结果 / 报名池只读本�
   repo.forMeet = (scope) => {
     const surface = rawForMeet(scope);
     const keys = ['sportsMeetEntries', 'sportsMeetSessions', 'sportsMeetScores',
-      'sportsMeetPublications', 'sportsMeetResultRows', 'sportsMeetJudgeAssignments', 'sportsMeetInterests'];
+      'sportsMeetPublications', 'sportsMeetJudgeAssignments', 'sportsMeetInterests'];
     for (const key of keys) {
       for (const name of ['list', 'listByProject']) {
         const raw = surface[key] && surface[key][name];
