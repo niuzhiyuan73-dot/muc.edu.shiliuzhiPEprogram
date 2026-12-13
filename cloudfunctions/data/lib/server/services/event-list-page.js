@@ -52,7 +52,7 @@ const PAGE_MAX = 99;
 async function pageOfCollection(io, scope, key, options = {}) {
   const {
     timeField = 'startTime', statuses = null, timeFrom = '', timeTo = '',
-    order = [], limit = 20, offset = 0,
+    order = [], limit = 20, offset = 0, skipTotal = false,
   } = options;
   const base = { schoolId: scope.schoolId, association: scope.association };
   const conds = [base];
@@ -68,7 +68,8 @@ async function pageOfCollection(io, scope, key, options = {}) {
   // 多取一条判 hasMore：比再发一次「游标条件的 count」便宜，也不会随数据量变慢。
   const [fetched, total, totalAll] = await Promise.all([
     io.top(key, where, order, size + 1, skip),
-    io.count(key, where),
+    // 调用方只用 totalAll 时跳过条件计数；返回 0 保持返回形状不变。
+    skipTotal ? Promise.resolve(0) : io.count(key, where),
     // totalAll 只按范围数：概况里的「N 场赛事」不能被「只看报名中」的筛选带偏。
     io.count(key, base),
   ]);

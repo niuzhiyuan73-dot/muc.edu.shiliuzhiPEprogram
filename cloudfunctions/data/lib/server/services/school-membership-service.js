@@ -810,11 +810,13 @@ function createSchoolHandlers({ claimKey }) {
     let cursor = afterId;
     let hasMore = true;
     let scanned = 0;
+    const userById = new Map();
     while (rows.length <= limit && hasMore && scanned < 200) {
       const batch = await scoped.schoolMembers.listByStatus(SCHOOL_MEMBER_STATUS.ACTIVE,
         { limit: Math.min(limit + 1, 200 - scanned), afterId: cursor });
       scanned += batch.rows.length;
       const users = await ctx.repo.users.listByIds(batch.rows.map(row => row.userId));
+      for (const user of users) userById.set(user._id, user);
       const active = new Set(users.filter(user => user.platformStatus === PLATFORM_STATUS.ACTIVE
         && user.primarySchoolId === ctx.schoolId).map(user => user._id));
       for (const row of batch.rows) {
@@ -847,10 +849,7 @@ function createSchoolHandlers({ claimKey }) {
     ]);
     const collegeNameById = new Map(colleges.map(row => [row.collegeId, row.name]));
     const collegeName = id => collegeNameById.get(id) || '';
-    // 账号按在册成员编号批量取，不读全平台 users（2026-10-21 审查 P0-1）。
-    const userById = new Map(
-      (await ctx.repo.users.listByIds(rows.map(row => row.userId))).map(user => [user._id, user]),
-    );
+    // 账号已在翻页时按批读过，这里直接复用（不读全平台 users）。
     const roleById = new Map(roles.map(row => [row._id, row]));
     const membershipById = new Map(memberships.map(row => [row._id, row]));
     const canReviewAll = canSchoolAction(ctx, 'reviewMembers', ctx);

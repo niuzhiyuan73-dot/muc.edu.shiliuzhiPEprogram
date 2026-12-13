@@ -45,6 +45,15 @@ function fixture({ men = 60, women = 5 } = {}) {
     _id: schoolMemberKey(p.id, SCHOOL), schoolId: SCHOOL, userId: p.id,
     collegeId: 'c01', status: SCHOOL_MEMBER_STATUS.ACTIVE,
   }));
+  // 诊断通道收口到管理员 / 审核角色：补一个不参与评级的管理员账号。
+  users.push({
+    _id: 'admin', openId: 'o_admin', nickName: 'admin', gender: 'M',
+    platformStatus: 'active', platformRole: 'admin', primarySchoolId: SCHOOL,
+  });
+  schoolMembers.push({
+    _id: schoolMemberKey('admin', SCHOOL), schoolId: SCHOOL, userId: 'admin',
+    collegeId: 'c01', status: SCHOOL_MEMBER_STATUS.ACTIVE,
+  });
   // 男生的 elo 从 1700 递减，第一名 m01
   const memberRatings = people.map((p, index) => {
     const elo = p.gender === 'M' ? 1700 - index : 1300 - index;
@@ -275,10 +284,18 @@ test('回填巡检只在显式 diagnose 时发生，并回报缺失条数（第�
   const plain = await callRanking(repo);
   assert.equal(plain.diagnostics, undefined, '默认读路径不付巡检这笔聚合');
 
-  const diagnosed = await callRanking(repo, { diagnose: true });
-  assert.deepEqual(diagnosed.diagnostics, { missingMemberStatus: 0, missingSortKeys: 0 },
-    '新库（写入即物化）两项都应为 0');
+  const diagnosed = await callRanking(repo, { diagnose: true }, 'admin');
+  assert.deepEqual(diagnosed.diagnostics, { missingMemberStatus: 0, missingSortKeys: 0, pointsDrift: null },
+    '新库（写入即物化）两项都应为 0；本夹具没有赛季文档，积分行级巡检不适用（null）');
   assert.equal(diagnosed.total, plain.total, '诊断不改变榜单内容');
+});
+
+test('diagnose 仅管理员或审核角色可调用，普通会员不触发整校会员行读取', async () => {
+  const repo = fixture();
+  const denied = await callRanking(repo, { diagnose: true }, 'm55');
+  assert.equal(denied.ok, false);
+  assert.match(denied.message, /管理员|审核/);
+  assert.equal(denied.diagnostics, undefined);
 });
 
 test('排序键巡检：绕过写路径、缺 sortElo 的评级会被 diagnose 抓到', async () => {
@@ -292,7 +309,7 @@ test('排序键巡检：绕过写路径、缺 sortElo 的评级会被 diagnose �
   delete legacy.sortLast;
   await scoped.memberRatings.set(id, legacy);
 
-  const diagnosed = await callRanking(repo, { diagnose: true });
+  const diagnosed = await callRanking(repo, { diagnose: true }, 'admin');
   assert.equal(diagnosed.diagnostics.missingSortKeys, 1, '缺物化排序键的文档必须被巡检抓到');
   assert.equal(diagnosed.diagnostics.missingMemberStatus, 0);
 });

@@ -342,8 +342,8 @@ function signupOf(signups, userId) {
 /**
  * 组装一条报名记录。
  *
- * 幂等靠自然键：同一人同一赛事永远只有一条记录（见 idempotency.js 的
- * signupNaturalKey）。取消不删除，只把状态置为 CANCELED——「报了多少人、
+ * 幂等靠自然键：同一人同一赛事永远只有一条记录。取消不删除，只把状态置为
+ * CANCELED——「报了多少人、
  * 退了多少人」有据可查，重新报名也能翻回同一条。
  *
  * @param {Object} event

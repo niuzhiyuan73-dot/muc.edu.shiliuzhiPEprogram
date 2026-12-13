@@ -40,7 +40,7 @@ const {
 const { freshMeetContext } = require('./meet-context.js');
 const { meetReadable, canManageMeet, canPublishMeetResult, isChiefJudge } = require('./meet-permission.js');
 
-const { unchanged, liveMeet, publishedRowsOf, touchScheduleRevision } = require('./meet-consistency.js');
+const { unchanged, unchangedDoc, liveMeet, publishedRowsOf, touchScheduleRevision } = require('./meet-consistency.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
 
 // DTO 补 ok:true，与其余三域同形（见 meet-service.js 的说明）。
@@ -824,14 +824,14 @@ async function setMeetMatchWinner(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!liveMeet(fresh)) return refused('运动会不存在或已删除');
-    if (!await unchanged(tx, 'sportsMeetEvents', [event])) return refused('项目数据已变化，请刷新后重试');
+    const currentEvent = await unchangedDoc(tx, 'sportsMeetEvents', event);
+    if (!currentEvent) return refused('项目数据已变化，请刷新后重试');
     if (!canPublishMeetResult(fresh)) return refused('只有校级管理员及以上或本届总裁判可以判定胜负');
     const now = toIso(fresh.now);
     const existingSessions = new Map();
     for (const match of changed) {
       existingSessions.set(match.sessionKey, await tx.sportsMeetSessions.getById(match.sessionKey));
     }
-    const currentEvent = await tx.sportsMeetEvents.getById(session.eventKey);
     for (const match of changed) {
       const current = existingSessions.get(match.sessionKey);
       await tx.sportsMeetSessions.set(match.sessionKey, {
@@ -1023,9 +1023,8 @@ async function resetMeetDraw(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!liveMeet(fresh)) return refused('运动会不存在或已删除');
-    if (!await unchanged(tx, 'sportsMeetEvents', [event])) return refused('项目或成绩已变化，请刷新后重试');
-    const currentEvent = await tx.sportsMeetEvents.getById(eventKey);
-    if (!currentEvent) return refused('项目组别不存在或不属于本届运动会');
+    const currentEvent = await unchangedDoc(tx, 'sportsMeetEvents', event);
+    if (!currentEvent) return refused('项目或成绩已变化，请刷新后重试');
     if (!canManageMeet(fresh) && !isChiefJudge(fresh, await tx.sportsMeets.getById(fresh.meetId))) {
       return refused('只有校级管理员及以上或本届总裁判可以重排');
     }

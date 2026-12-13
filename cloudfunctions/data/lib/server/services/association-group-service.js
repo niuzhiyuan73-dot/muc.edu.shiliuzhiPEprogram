@@ -33,7 +33,7 @@ const { maskPublicNickName } = require('../../shared/utils/privacy-mask.js');
 const {
   schoolKey, schoolMemberKey, schoolRoleKey, schoolMembershipKey, belongsToSchoolScope,
   associationGroupKey, associationGroupMemberKey, associationGroupNameKey,
-  SCHOOL_MEMBER_STATUS, PLATFORM_STATUS, schoolAssociationKey,
+  SCHOOL_MEMBER_STATUS, PLATFORM_STATUS,
 } = require('../../shared/utils/school.js');
 
 const ok = data => ({ ok: true, data });
@@ -539,9 +539,6 @@ async function deleteAssociationGroup(payload = {}, ctx) {
       deletedAt: now, deletedBy: fresh.actorId, revision: group.revision + 1, updatedAt: now };
     await tx.associationGroups.set(group._id, next);
     if (claim && claim.groupId === group._id) await tx.associationGroups.set(claimId, { ...claim, groupId: '', releasedAt: now });
-    // 名单资格快照要能感知分批清理期间的删除；配置行已由 freshContext 点读。
-    await tx.schoolAssociations.set(schoolAssociationKey(fresh), { ...fresh.schoolAssociation,
-      groupDeletionRevision: Number(fresh.schoolAssociation.groupDeletionRevision || 0) + 1 });
     await tx.audit.append({ _id: auditKey(group._id, 'deleteAssociationGroup', next.revision),
       action: 'deleteAssociationGroup', schoolId: fresh.schoolId, association: fresh.association,
       actorId: fresh.actorId, groupId: group._id, memberCount: group.memberCount, at: now });
@@ -559,7 +556,8 @@ async function deleteAssociationGroup(payload = {}, ctx) {
         items: rowsToClean,
         opsPerItem: 2,
         fixedOps: 9,
-        maxOpsPerBatch: 60,
+        // 预算 70 → 每批 30 项（(70-9)/2），与 listGroupPage 的页大小一致，避免 25+5 拆成两批。
+        maxOpsPerBatch: 70,
         runBatch: async ({ slice, isLast }) => {
           const rows = slice.filter(Boolean);
           const result = await ctx.repo.transaction(async tx => {

@@ -31,7 +31,8 @@ const { permissionOf, permissionLabelOf, canSchoolAction } = require('./school-p
 const { displayRating, adjustMemberRating } = require('./school-rating-service.js');
 const { aggregatePoints, collectEventPointFacts, mountEventPointDeltas } = require('./school-points-service.js');
 const { POINTS_SCHEMA, settledPointsOf, isSettled, initializePointsSeason,
-  proveEmptyPointsBeforeWrite, resumePointsMaintenance } = require('./season-points.js');
+  proveEmptyPointsBeforeWrite, resumePointsMaintenance, readSeason,
+  auditPointsDrift } = require('./season-points.js');
 const { buildProjectLeaderboard, sortProjectsForDisplay } = require('../../shared/utils/leaderboard.js');
 const { getPoolRating } = require('../../shared/utils/rating.js');
 const { maskRealName, maskPublicNickName, isPrivacyMaskEnabled } = require('../../shared/utils/privacy-mask.js');
@@ -580,6 +581,10 @@ async function getSchoolRanking(payload = {}, ctx) {
   const myId = ctx.actorId || '';
   // 管理员 / 审核角色可看完整实名；普通成员只拿脱敏值（D2 按角色脱敏）。
   const canReview = canSchoolAction(ctx, 'reviewMembers', ctx);
+  // 诊断会整校读会员行，只允许管理员 / 审核角色按需触发。
+  if (payload.diagnose === true && !canReview) {
+    return ok(refused('只有管理员或审核角色可以运行诊断'));
+  }
   const { pool, gender } = RANK_PROJECT_CONFIG[activeProject];
   const scopeRepo = ctx.repo.forScope(ctx);
   const search = boardSearchOf(payload);
@@ -606,20 +611,35 @@ async function getSchoolRanking(payload = {}, ctx) {
   // 部署后由管理员带 `{ diagnose: true }` 调一次，按返回的 residual 确认回填状态。
   let residual = null;
   let missingSortKeys = null;
+  let pointsDrift = null;
   if (payload.diagnose === true) {
-    [residual, missingSortKeys] = await Promise.all([
+    const [residualCount, sortKeyCount, season] = await Promise.all([
       scopeRepo.memberRatings.countRanked({
         pool, gender: null, memberStatus: null, missingProfile: true,
       }),
       // 五段排序键由写路径物化；缺字段说明有绕过写入口的文档（控制台手改、外部导入），
       // keyset 翻页与名次会静默漏人。正常应为 0。
       scopeRepo.memberRatings.countRanked({ pool, missingSortKeys: true }),
+      // 积分行级巡检要读赛季文档：只在 diagnose 时读（默认路径不付这一读）。
+      readSeason(ctx),
     ]);
+    residual = residualCount;
+    missingSortKeys = sortKeyCount;
+    // 【积分行级一致性：读路径已经不再逐行扫会员行】（2026-12-13 B1）
+    // 热路径只比代际（云端 `pointsMaterialized` / 内存端 `settledPointsOf`），
+    // 「行版本比代际新」「有分但锚点不是本赛季」这两类脏行改由这里按需回报。
+    // 正常应为 0；非 0 说明有绕过写路径的手改或导入。先用
+    // `npm run backfill:points -- --school=<id> --verify` 只读核对（退出码 2 = 有漂移），
+    // 修数据后再让诊断归零；云端禁止 `--apply`。
+    pointsDrift = await auditPointsDrift(ctx, season);
     if (residual > 0) {
       console.warn(`[rank] 本池还有 ${residual} 条评级缺少 memberStatus（回填未完成），榜单可能少人`);
     }
     if (missingSortKeys > 0) {
       console.warn(`[rank] 本池还有 ${missingSortKeys} 条评级缺少物化排序键（sortElo 等），翻页与名次可能漏人：请检查是否有绕过写路径的导入或手改`);
+    }
+    if (pointsDrift > 0) {
+      console.warn(`[rank] 本协会还有 ${pointsDrift} 行赛季积分与已发布代际不一致（行版本超前或锚点跨赛季），积分榜可能显示旧分：请核对是否有手改/导入`);
     }
   }
 
@@ -676,7 +696,7 @@ async function getSchoolRanking(payload = {}, ctx) {
         },
     meHint: myRow !== null ? '' : '你还没有参加过这个项目',
     // 仅 `{ diagnose: true }` 时出现：给部署后的回填核对一个可读的数字。
-    diagnostics: residual === null ? undefined : { missingMemberStatus: residual, missingSortKeys },
+    diagnostics: residual === null ? undefined : { missingMemberStatus: residual, missingSortKeys, pointsDrift },
   });
 }
 

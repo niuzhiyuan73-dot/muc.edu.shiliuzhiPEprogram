@@ -184,9 +184,8 @@ async function releasePairUsage(tx, ctx, record) {
   if (!isCasualMatch(record)) return;
   // 优先用比赛落库时的赛季戳。没有这个字段的是本次改造前的历史记录，
   // 退回当前赛季（旧行为）。
-  const current = await loadSeason(ctx);
-  const stamp = typeof record.seasonStamp === 'string' && record.seasonStamp
-    ? record.seasonStamp : seasonStampOf(current);
+  let stamp = typeof record.seasonStamp === 'string' && record.seasonStamp ? record.seasonStamp : '';
+  if (!stamp) stamp = seasonStampOf(await loadSeason(ctx));
   const nowIso = iso(ctx.now);
   for (const pair of distinctPairs(record)) {
     const id = pairCountKey(pair.a, pair.b, stamp, ctx);

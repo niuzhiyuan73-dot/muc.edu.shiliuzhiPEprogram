@@ -15,6 +15,14 @@ async function unchanged(tx, collection, docs) {
   return true;
 }
 
+/** 同 unchanged，但返回事务内重读到的当前文档；变化或缺失返回 null。 */
+async function unchangedDoc(tx, collection, snapshot) {
+  if (!snapshot) return null;
+  const current = await tx[collection].getById(snapshot._id);
+  if (stableJson(current) !== stableJson(snapshot)) return null;
+  return current;
+}
+
 /**
  * 项目组别的「版本戳」是否仍是事务外读到的那个。
  *
@@ -213,6 +221,6 @@ async function updateMeetStandings(tx, { schoolId, meetId, oldRows, newRows, now
 
 module.exports = {
   updateMeetStandings, changedStandingCollegeCount, canOfficiate,
-  unchanged, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment,
+  unchanged, unchangedDoc, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment,
   scheduleRevisionOf, touchScheduleRevision, unchangedScheduleRevision,
 };

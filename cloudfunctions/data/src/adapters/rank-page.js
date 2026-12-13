@@ -15,7 +15,7 @@
  */
 const { COLLECTIONS } = require('../repository.js');
 const { rankBoundaryHash } = require('../../lib/server/services/rank-read-query.js');
-const { isSettled, seasonVersionOf, anchorOf } = require('../../lib/server/services/season-points.js');
+const { isSettled } = require('../../lib/server/services/season-points.js');
 const {
   EVENT_STATUS, MATCH_TYPE, RATING_POOL, TRAINING_SIGNUP_STATUS, TRAINING_STATUS,
 } = require('../../lib/shared/utils/constants.js');
@@ -451,33 +451,6 @@ function validResetTime(value) {
   return value && Number.isFinite(new Date(value).getTime());
 }
 
-async function materializedPointsFresh(db, command, scope, options) {
-  const season = options.season || {};
-  if (!isSettled(season)) return false;
-  const _ = command;
-  const association = scope.association;
-  const versionPath = 'pointsVersionByAssociation.' + association;
-  const pointsPath = 'seasonPointsByAssociation.' + association;
-  const anchorPath = 'pointsAnchorByAssociation.' + association;
-  const anchor = anchorOf(season);
-  const anchorMismatch = anchor
-    ? { [pointsPath]: _.gt(0), [anchorPath]: _.neq(anchor) }
-    : _.and([
-        { [pointsPath]: _.gt(0) },
-        { [anchorPath]: _.exists(true) },
-        { [anchorPath]: _.nin(['', null]) },
-      ]);
-  const rows = rowsOf(await db.collection(COLLECTIONS.schoolMembers).aggregate()
-    .match(_.and([
-      { schoolId: scope.schoolId, status: 'active' },
-      _.or([
-        { [versionPath]: _.gt(seasonVersionOf(season)) },
-        anchorMismatch,
-      ]),
-    ])).limit(1).project({ _id: 1 }).end());
-  return rows.length === 0;
-}
-
 function pointsBase(db, command, scope, options, materialized) {
   const _ = command;
   const $ = command.aggregate;
@@ -595,10 +568,29 @@ function pointsRankGroup($, rows, keyword) {
   return spec;
 }
 
+/**
+ * 本协会的积分是否可以直接用会员行上的物化值。
+ *
+ * 【为什么只信代际，不再逐行巡检】（2026-12-13 B1）
+ * 原实现在这里跑一次 `schoolMembers` 聚合，找「行版本比代际新」或「有分但锚点
+ * 不是本赛季」的脏行。那条查询的过滤字段都不在索引里，正常（没有脏行）时
+ * `limit(1)` 短路不了，等于**每次打开积分榜/搜索/个人名次都把本校全部在册会员
+ * 逐条取出来再丢 0 行**。而它真正能防的只剩「手改库/外部导入」：
+ *   · 重算中途失败 → 不写 `pointsSettledVersion`，这里 `isSettled` 已经是 false；
+ *   · 增量写（签到/结算）→ 行上的值与代际在同一事务里推进；
+ *   · 读整批会员行的路径（成绩页/成员面板）→ 仍由 `settledPointsOf` 逐行校验，
+ *     那份行本来就在内存里，校验不额外付读。
+ * 所以行级巡检收到诊断通道（`getSchoolRanking` 的 `diagnose`，见 school-rank-service
+ * 的 `auditPointsDrift`），热路径只比代际。
+ */
+function pointsMaterialized(season) {
+  return isSettled(season || {});
+}
+
 async function readPointsPosition(db, command, scope, options = {}) {
   if (options.season?.pointsKnownEmpty && isSettled(options.season)) return null;
   const query = { ...options, keyword: '' };
-  const materialized = await materializedPointsFresh(db, command, scope, query);
+  const materialized = pointsMaterialized(query.season);
   const fetched = rowsOf(await pointsBase(db, command, scope,
     { ...query, onlyUserId: options.userId }, materialized)
     .match({ userId: options.userId }).limit(1).project(POINTS_OUTPUT).end());
@@ -617,7 +609,7 @@ async function readPointsPage(db, command, scope, options = {}) {
   if (query.season?.pointsKnownEmpty && isSettled(query.season)) {
     return { ...(cursor ? { resetRequired: true } : {}), rows: [], total: 0, hasMore: false, nextCursor: '' };
   }
-  const materialized = await materializedPointsFresh(db, command, scope, query);
+  const materialized = pointsMaterialized(query.season);
   if (cursor) {
     const boundaryRows = rowsOf(await pointsBase(db, command, scope,
       { ...query, onlyUserId: cursor.k[1] }, materialized)

@@ -42,30 +42,16 @@ const MEET_ACTIONS = new Set(SCHOOL_MEET_ACTIONS);
 const ANON_ACTIONS = new Set(['getSchoolDirectory', 'getSchoolIdentitySession']);
 
 /**
- * 写完之后**只清本范围**缓存的动作（2026-10-27 第八轮审查 P2-6）。
+ * 实时计分动作（学校赛开台 / 判球 / 撤销 / 定稿，团队赛开台 / 更新）只写
+ * `liveScores` / `teamMatches`，不写上下文缓存里的 6 份身份文档（学校 / 协会配置 /
+ * 账号 / 学籍 / 校级角色 / 协会身份，见 school-context.js），因此**不需要失效
+ * 任何上下文缓存**。此前把它们按范围失效，会让同协会围观者在每判一球后重付
+ * 5~6 次点读（2026-12-13 复核）。
  *
- * 【为什么不是一律全清】判球一次就是一次写，全清会把所有用户的上下文一起打掉：
- * 一场比赛 50 球期间，观众与其它协会的读请求全部命中不了缓存——缓存对最热的
- * 计分台反而完全失效。而这些动作只写实时比分 / 比赛记录，不碰
- * schoolMembers / schoolRoles / memberships，**不可能改变任何人的身份**，
- * 所以按 `schoolId + association` 失效就够。
- *
- * 【新增条目的判据】只允许「纯比赛类」写：不写学籍、不写角色、不写会籍、
- * 不改学校/协会状态。撤权、审批、任免、变更学籍一律进
- * `IDENTITY_INVALIDATION_ACTIONS`（全清）；两边都不命中的纯业务写不失效上下文。
- * 拿不准就别加——多清一次只多付几次读，漏清是一段撤权不生效的窗口。
- *
- * 【判据要按「缓存里到底存了什么」核，不是按「写没写库」】（2026-12-13 复核）
- * 上下文缓存只有 6 份文档：学校 / 协会配置 / 账号 / 学籍 / 校级角色 / 协会身份
- * （见 school-context.js）。组、赛程、场次不在这 6 份里，改它们不会让任何一份
- * 缓存变旧，因此 `deleteAssociationGroup` / `updateTeamMatchSchedule` /
- * `updateTeamRoundSchedule` 不进本表——它们原本就属于「两边都不命中，不失效」。
- * 反向也要守：写这 6 份文档之一的动作必须进 `IDENTITY_INVALIDATION_ACTIONS`。
+ * 【判据】按「缓存里到底存了什么」核，不是按「写没写库」：写这 6 份文档之一的
+ * 动作必须进 `IDENTITY_INVALIDATION_ACTIONS`（全清）；只写业务数据、不碰身份的
+ * 动作不失效上下文。
  */
-const SCOPE_ONLY_INVALIDATION = new Set([
-  'startSchoolLiveScore', 'recordSchoolRally', 'undoSchoolRally', 'finishSchoolLiveScore',
-  'startTeamLiveScore', 'updateTeamLiveScore',
-]);
 
 /** 运动会纯录分及会务状态变更动作：失效本届运动会缓存（meet:<schoolId>:<meetId>），不再全容器清空。 */
 const MEET_SCOPE_INVALIDATION = new Set([
@@ -150,8 +136,7 @@ async function handleSchoolRequest(event, { repo, openId, clientIp = '', now = n
 
   // 【身份上下文缓存】（2026-10-23 H-10）读动作的上下文缓存 5 秒；写动作不缓存，
   // 且执行完让缓存失效——写请求可能改了**别人**的权限/状态，而缓存里存的是
-  // 别人的上下文。默认全清；只有 SCOPE_ONLY_INVALIDATION 里的纯比赛类写
-  // 才按范围清（2026-10-27 第八轮审查 P2-6，理由见那里的注释）。
+  // 别人的上下文。默认全清；实时计分只写比分/场次，不碰身份文档，不失效。
   //
   // 用 try/finally 保证 handler 抛错时也失效：一次失败的事务可能已经改了一半。
   //
@@ -202,9 +187,7 @@ async function handleSchoolRequest(event, { repo, openId, clientIp = '', now = n
     throw err;
   } finally {
     if (!readOnly) {
-      if (SCOPE_ONLY_INVALIDATION.has(event.action) && event.association) {
-        contextCache.invalidateScope(event.schoolId, event.association);
-      } else if (MEET_SCOPE_INVALIDATION.has(event.action) && event.schoolId) {
+      if (MEET_SCOPE_INVALIDATION.has(event.action) && event.schoolId) {
         contextCache.invalidateMeet(event.schoolId, event.meetId);
       } else if (IDENTITY_INVALIDATION_ACTIONS.has(event.action)) {
         contextCache.invalidateAll();

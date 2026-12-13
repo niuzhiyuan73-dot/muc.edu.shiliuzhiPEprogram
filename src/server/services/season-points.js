@@ -38,6 +38,16 @@
  *   · 代际对齐只在「读到的 version 仍是本次快照」时才写（并发写会把它推高）。
  * 因此物化最多让读变慢（回到改造前的样子），不会让读出错分。
  *
+ * 【行级校验只在「行已经在手上」时做】（2026-12-13 B1）
+ * 读整批会员行的路径（成员面板 / 成绩页）用 `settledPointsOf` 逐行核对：行版本
+ * 比代际新、或锚点跨赛季，就整批回退。这些行本来就要读，校验不额外付读。
+ * 云端**分页**读（积分榜、搜索、个人名次）不再为这件事扫一遍 `schoolMembers`：
+ * 那笔聚合的过滤字段都不在索引里，没有脏行时 `limit(1)` 也短路不了，等于每次
+ * 打开都把本校在册会员逐条取出来再丢 0 行；而它能防的只剩手改/导入（重算失败
+ * 不会写代际，增量写的行与代际同事务）。分页读只比代际，行级巡检改为显式诊断：
+ * `auditPointsDrift`，入口是 `getSchoolRanking({ diagnose: true })` 与
+ * `node tools/backfill-season-points.js --school=<id> --verify`。
+ *
  * 【为什么重算不放在读取里】
  * 读请求写库会把「一次慢读」变成「一次慢读 + N 次写」，并发下还会互相覆盖。
  * 批次重建由积分写入或积分榜推进，单次请求只处理一页，最后再发布代际。
@@ -55,7 +65,7 @@
  * ============================================================
  */
 
-const { schoolMemberKey, scopeKey } = require('../../shared/utils/school.js');
+const { schoolMemberKey, scopeKey, SCHOOL_MEMBER_STATUS } = require('../../shared/utils/school.js');
 const { TRAINING_STATUS } = require('../../shared/utils/constants.js');
 const { collectEventPointFacts } = require('./school-points-service.js');
 const { buildTrainingPointFacts, factsInSeason } = require('./training-points.js');
@@ -371,6 +381,56 @@ function settledPointsOf(season, rows, association) {
     map.set(row.userId, pointsOfRow(row, association));
   }
   return map;
+}
+
+/**
+ * 行级一致性巡检（**只给诊断用，不在读路径上**）。
+ *
+ * 【为什么从读路径搬到这里】（2026-12-13 B1）
+ * 云端分页读（积分榜、搜索、个人名次）原来在取页之前跑一次会员行聚合，找
+ * 「行版本比代际新」或「有分但锚点不是本赛季」的脏行。那笔聚合的过滤字段都不在
+ * 索引里，没有脏行时 `limit(1)` 短路不了 —— 每次打开都要把本校全部在册会员
+ * 逐条取出来、再返回 0 行（云端按取回的文档计费）。
+ *
+ * 而它能防的只剩「手改库 / 外部导入」：重算失败不会写 `pointsSettledVersion`
+ * （`isSettled` 已经是 false），增量写的行与代际在同一事务，读整批会员行的路径
+ * （成员面板 / 成绩页）仍由 `settledPointsOf` 逐行校验（行已在内存，零额外读）。
+ * 所以热路径只比代际，行级巡检改成显式诊断。
+ *
+ * 口径与 `settledPointsOf` / 原云端探针有两点刻意差异：
+ *   · 只统计 ACTIVE 行；`settledPointsOf` 不筛 status，遇到脏行整批回退（更保守）；
+ *   · 缺锚点（空串）的有分行在这里也计脏；`settledPointsOf` 遇到这种行直接
+ *     整批回退，不再逐行判定。原云端探针用 `_.neq(anchor)`，同样命中空锚点。
+ *   · 行上本协会版本 > 已发布代际 → 脏（有更新的代际没发布，或手改）；
+ *   · 行上有分但锚点不等于本赛季锚点（含空串）→ 脏（跨赛季残留）。
+ * 脏类型（版本不是数字、锚点不是字符串）不再纳入口径：写路径不产出，且这种行
+ * 连「本协会的分」都无法确定。
+ *
+ * @param {Object} ctx { repo, schoolId, association }
+ * @param {Object} season 赛季文档
+ * @param {Array<Object>} [preloadedRows] 已读好的全校会员行（CLI 多协会巡检时复用）
+ * @returns {Promise<number|null>} 脏行数；未结算（谈不上漂移）返回 null
+ */
+async function auditPointsDrift(ctx, season, preloadedRows) {
+  if (!isSettled(season)) return null;
+  const association = String(ctx.association);
+  const generation = settledVersionOf(season);
+  const anchor = anchorOf(season);
+  const rows = Array.isArray(preloadedRows)
+    ? preloadedRows
+    : await ctx.repo.schoolMembers.listBySchool(ctx.schoolId);
+  let drift = 0;
+  for (const row of rows) {
+    if (!row || row.status !== SCHOOL_MEMBER_STATUS.ACTIVE) continue;
+    const marked = row[VERSION_FIELD] && row[VERSION_FIELD][association];
+    if (marked !== undefined && Number(marked) > generation) {
+      drift += 1;
+      continue;
+    }
+    const rowAnchor = anchorOfRow(row, association);
+    if (pointsOfRow(row, association) > 0 && rowAnchor !== anchor) drift += 1;
+  }
+  return drift;
 }
 
 /**
@@ -767,6 +827,7 @@ module.exports = {
   queueTrainingCancellation,
   resumePointsMaintenance,
   settledPointsOf,
+  auditPointsDrift,
   refreshAssociationPoints,
   applyTrainingFactDelta,
   applyEventFactDelta,

@@ -18,7 +18,6 @@ const {
   COLLEGE_EVENT_STATUS, COLLEGE_EVENT_STATUS_LABEL, EVENT_FORMAT,
   TEAM_EVENT_STATUS, TEAM_EVENT_STATUS_LABEL, SIGNUP_STATUS,
 } = require('../../shared/utils/constants.js');
-const { isSettled } = require('./season-points.js');
 
 const ok = data => ({ ok: true, data });
 
@@ -229,6 +228,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
             ],
             limit: eventFetchLimit,
             offset: 0,
+            skipTotal: true,
           })
           : { rows: [], total: 0, totalAll: 0 };
         const collegeDocs = (collegePage.rows || []).filter(isCollegeEventDoc);
@@ -264,6 +264,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
           ],
           limit: eventFetchLimit,
           offset: 0,
+          skipTotal: true,
         }),
         scoped.matches.listPage({ filter: {}, limit: 0 }),
         assoc.enableCup !== false && scoped.collegeEvents && typeof scoped.collegeEvents.listPage === 'function'
@@ -277,6 +278,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
             ],
             limit: eventFetchLimit,
             offset: 0,
+            skipTotal: true,
           })
           : Promise.resolve({ rows: [] }),
       ]);
@@ -367,8 +369,6 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
       const validSeason = seasonDoc && seasonDoc.schoolId === ctx.schoolId ? seasonDoc : null;
       seasonNumber = Number((validSeason && validSeason.seasonNumber) || 1);
       memberCount = Number(count || 0);
-      // 仅用于引用检查避免 unused lint
-      void isSettled;
     } catch (err) {
       console.warn(`[home-bff] 读取 ${ctx.schoolId} 概况失败`, err && err.message);
     }

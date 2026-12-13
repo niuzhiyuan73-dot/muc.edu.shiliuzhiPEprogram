@@ -498,31 +498,33 @@ async function settleMatchInTransaction(tx, ctx, match, options = {}) {
   const { teamA, teamB } = participantsOf(match);
   const userIds = [...new Set([...teamA, ...teamB])];
 
-  // ── 点读参赛者档案：起点分（性别 + 管理员预设 initialElo，仅建档时生效）──
-  // 同一趟点读同时收集 gender，供「刷新评级冗余字段」用，不额外读账号。
+  // ── 先点读全部评级；只有缺失的新手才去会员行取管理员预设初始分 ──
+  const existingByUser = new Map();
+  for (const userId of userIds) {
+    const doc = await tx.memberRatings.getById(memberRatingKey(userId, pool, ctx));
+    if (doc) existingByUser.set(userId, doc);
+  }
+
+  // ── 点读参赛者档案：性别；已有评级的选手不读 schoolMembers（起点分用不到）──
   const startEloByUser = new Map();
   const profileByUser = new Map();
   for (const userId of userIds) {
     const user = await tx.users.getById(userId);
     const gender = (user && user.gender) || '';
+    profileByUser.set(userId, { gender });
+    if (existingByUser.has(userId)) {
+      startEloByUser.set(userId, { gender, startSource: 'gender' });
+      continue;
+    }
     // 管理员预设初始分按协会存在会员行上；旧账号仍可能只有 user.initialElo。
     const member = await tx.schoolMembers.getById(schoolMemberKey(userId, ctx.schoolId));
     const memberElo = presetInitialElo(member, ctx.association);
     const userElo = user && typeof user.initialElo === 'number' && Number.isFinite(user.initialElo)
       ? user.initialElo : null;
     const presetElo = Number.isFinite(memberElo) ? memberElo : userElo;
-    const preset = Number.isFinite(presetElo)
+    startEloByUser.set(userId, Number.isFinite(presetElo)
       ? { startElo: presetElo, startSource: 'preset', gender }
-      : { gender, startSource: 'gender' };
-    startEloByUser.set(userId, preset);
-    profileByUser.set(userId, { gender });
-  }
-
-  // ── 点读全部评级；缺失的按固定起点在内存里建档（随本事务一并写入）──
-  const existingByUser = new Map();
-  for (const userId of userIds) {
-    const doc = await tx.memberRatings.getById(memberRatingKey(userId, pool, ctx));
-    if (doc) existingByUser.set(userId, doc);
+      : { gender, startSource: 'gender' });
   }
   const ratingsByUser = materializeRatings({
     userIds, pool, scope: ctx, existingByUser, startEloByUser, now: ctx.now,

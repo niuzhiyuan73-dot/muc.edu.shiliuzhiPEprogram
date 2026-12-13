@@ -587,3 +587,48 @@ test('物化回填 dry-run 只算不写，代际与会员行都不变', async ()
   assert.deepEqual(seasonAfter, seasonBefore, 'dry-run 不改赛季代际');
   assert.deepEqual(rowAfter, rowBefore, 'dry-run 不改会员行');
 });
+
+test('行级一致性只由诊断触发：巡检抓得到超代际与跨赛季锚点，默认读路径不再扫会员行', async () => {
+  const repo = fixture();
+  await repo.events.set('e_audit', {
+    _id: 'e_audit', schoolId: 'muc', association: 'pkb', title: 'audit', status: EVENT_STATUS.FINISHED,
+    matchType: MATCH_TYPE.SINGLES, pool: 1, level: 1,
+    startTime: at(-2 * HOUR), finishedAt: at(-HOUR),
+    results: [{ userId: 'demo_muc_member', placement: 1 }],
+  });
+  const ctx = await ctxOf(repo);
+  await seasonPoints.refreshAssociationPoints(ctx);
+  const season = await repo.seasons.getById(scopeKey(SCOPE));
+  assert.equal(await seasonPoints.auditPointsDrift(ctx, season), 0, '刚重算完应干净');
+
+  const key = schoolMemberKey('demo_muc_member', 'muc');
+  // ① 行版本比已发布代际更新（手改 / 外部导入才会出现）
+  await repo.schoolMembers.update(key, {
+    pointsVersionByAssociation: { pkb: Number(season.pointsSettledVersion) + 1 },
+  });
+  assert.equal(await seasonPoints.auditPointsDrift(await ctxOf(repo), season), 1, '超代际要被巡检抓到');
+
+  // ② 有分、但锚点还是上一赛季（跨赛季残留）
+  await repo.schoolMembers.update(key, {
+    pointsVersionByAssociation: { pkb: season.pointsSettledVersion },
+    pointsAnchorByAssociation: { pkb: '1999-01-01T00:00:00.000Z' },
+  });
+  assert.equal(await seasonPoints.auditPointsDrift(await ctxOf(repo), season), 1, '跨赛季锚点要被抓到');
+
+  // ③ 赛季已重置、有分但锚点缺失（空串）：原云端探针与 settledPointsOf 都判脏，巡检不能放过
+  const resetSeason = { ...season, resetTime: '2026-09-01T00:00:00.000Z' };
+  await repo.seasons.set(scopeKey(SCOPE), resetSeason);
+  await repo.schoolMembers.update(key, {
+    pointsVersionByAssociation: { pkb: season.pointsSettledVersion },
+    pointsAnchorByAssociation: { pkb: '' },
+  });
+  assert.equal(await seasonPoints.auditPointsDrift(await ctxOf(repo), resetSeason), 1, '缺锚点的有分行要被抓到');
+
+  // 未结算谈不上漂移：返回 null（不是 0），因为没有代际可比，读端本来就回退实时聚合
+  assert.equal(await seasonPoints.auditPointsDrift(ctx, { ...season, pointsSettledVersion: season.version - 1 }), null);
+
+  // 诊断通道端到端：同一处方漂移在 diagnose 里回报 1，默认读不出现诊断字段
+  const diagnosed = await call(repo, 'getSchoolRanking', { diagnose: true });
+  assert.equal(diagnosed.diagnostics.pointsDrift, 1, 'diagnose 必须回报积分行级漂移');
+  assert.equal((await call(repo, 'getSchoolRanking', {})).diagnostics, undefined, '默认读路径不付巡检');
+});

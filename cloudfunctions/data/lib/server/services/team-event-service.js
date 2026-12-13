@@ -657,9 +657,10 @@ function isBatchJobEnabled() {
  * 【单栅栏的成立前提（改这个文件时必须守住）】
  * 这里之所以只比对赛事版本，是因为**所有** `teamMatches` / `teamEventEntries` 的业务写入
  * 都在同一事务里推进 `teamEvents.revision`（报名、审核、锁定、赛程、录分、发布、抽签、晋级、
- * 结算；见 g3-concurrency-batch 的静态守卫）。实时计分是唯一例外：它只推进比赛自身版本，
- * 因为「有 liveScore」本身已被抽签/晋级的前置判定当成活动栅栏。新增任何写这两张表的路径，
- * 必须同时推进赛事版本，否则批量抽签/晋级会看不见它并覆盖并发修改。
+ * 结算；见 g3-concurrency-batch 的静态守卫）。实时计分的 `updateTeamLiveScore` 是唯一
+ * 例外：纯比分更新只推进比赛自身版本。但开台 `startTeamLiveScore` 仍推进赛事版本——
+ * 事务外的「已有开台/录分」判定看不到并发抽签的旧快照，必须靠 `event.revision` 核对兜住。
+ * 新增任何写这两张表的路径，必须同时推进赛事版本，否则批量抽签/晋级会看不见它并覆盖并发修改。
  */
 async function commitEventChange(ctx, { event, reads = [], writes = [], nextEvent, result, drawPlan }) {
   const singleFence = isSingleFenceEnabled();

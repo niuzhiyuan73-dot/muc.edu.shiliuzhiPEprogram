@@ -103,7 +103,7 @@ test('运动会收尾拒绝读取快照后的项目变更', async () => {
   const seed = meetSeed();
   seed.sportsMeetPublications = [{ _id: 'p', ...meetScope, eventKey: 'e0', official: true }];
   const f = await meetFixture(seed);
-  f.db.beforeTransaction = () => f.repo.transaction(tx => touchEvent(tx, 'e0'));
+  f.db.beforeTransaction = () => f.repo.transaction(tx => touchEvent(tx, 'e0', { bumpMeet: true }));
   const result = await meetService.finishSportsMeet({}, f.ctx);
   assert.equal(result.ok, false);
   assert.match(result.message, /变化/);

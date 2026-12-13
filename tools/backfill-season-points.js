@@ -40,6 +40,7 @@ function parseArgs(argv) {
     const key = eq === -1 ? body : body.slice(0, eq);
     const value = eq === -1 ? '' : body.slice(eq + 1);
     if (key === 'apply') out.apply = true;
+    else if (key === 'verify') out.verify = true;
     else if (key === 'school') out.school = value;
     else if (key === 'association') out.association = value;
     else if (key === 'max-read-rows') out.maxReadRows = Number(value);
@@ -56,6 +57,7 @@ function usage() {
     '',
     '  node tools/backfill-season-points.js --school=<id> [--association=<id>]（只读预览）',
     '  node tools/backfill-season-points.js --adapter=memory [--apply]',
+    '  node tools/backfill-season-points.js --school=<id> --verify    # 只查行级漂移，不重算',
     '',
     '  --school=<id>          必填（memory 适配器缺省 muc）',
     '  --association=<id>     只跑一个协会；缺省跑该校已启用的全部协会',
@@ -63,6 +65,7 @@ function usage() {
     '  --max-facts=<n>        单协会签到扫描上限，默认 30000',
     '  --adapter=memory       用演示种子在内存里演练',
     '  --apply                模拟写入，仅限 --adapter=memory（默认只打印 planned）',
+    '  --verify               只做行级一致性巡检（读路径已不再逐行比对，见 season-points.auditPointsDrift）',
     '',
   ].join('\n'));
 }
@@ -151,7 +154,7 @@ async function main() {
   }
 
   // eslint-disable-next-line global-require
-  const { refreshAssociationPoints } = require(path.join(__dirname, '..', 'src', 'server', 'services', 'season-points.js'));
+  const { refreshAssociationPoints, isSettled, auditPointsDrift } = require(path.join(__dirname, '..', 'src', 'server', 'services', 'season-points.js'));
   // eslint-disable-next-line global-require
   const { scopeKey } = require(path.join(__dirname, '..', 'src', 'shared', 'utils', 'school.js'));
 
@@ -178,6 +181,27 @@ async function main() {
 
   const now = new Date().toISOString();
   let failed = 0;
+
+  // ── --verify：只查行级漂移，不重算 ────────────────────────────────────
+  // 读端（积分榜/搜索/个人名次）已改为只比代际，行级一致性由这里显式核对。
+  // 有漂移时退出码 2，方便部署后挂在 CI 或巡检脚本里。
+  if (args.verify) {
+    // 会员行是学校级的，各协会的判定只是换 association 取值；读一次服务所有协会。
+    const rows = await repo.schoolMembers.listBySchool(schoolId);
+    let dirty = 0;
+    for (const association of associations) {
+      const season = await repo.seasons.getById(scopeKey({ schoolId, association }));
+      const settled = isSettled(season || {});
+      const drift = settled ? await auditPointsDrift({ repo, schoolId, association }, season, rows) : null;
+      if (drift > 0) dirty += 1;
+      console.log(JSON.stringify({
+        school: schoolId, association, verify: true, settled,
+        drift, version: season && season.version, settledVersion: season && season.pointsSettledVersion,
+      }));
+    }
+    if (dirty > 0) process.exitCode = 2;
+    return;
+  }
 
   for (const association of associations) {
     try {

@@ -188,6 +188,7 @@ npm run test:py           # 导入工具的 Python 契约测试
 npm run sync:cloud        # 把纯逻辑镜像到 cloudfunctions/data/lib/
 npm run check:cloud-sync  # 只校验不写入（CI 用）
 npm run backfill:points -- --school=<id>             # 赛季积分检查（云端只读，禁止 --apply）
+npm run backfill:points -- --school=<id> --verify    # 只读核对积分行级漂移（退出码 2 = 有漂移）
 npm run backfill:points -- --adapter=memory --apply  # 内存演练（仅本地，模拟写入）
 npm run hooks:install     # 一次性：提交前钩子指向 .githooks（扫 AppID / 环境 ID / 手机号 / 私钥）
 npm run check:secrets     # 已跟踪文件体检，发布前过一遍

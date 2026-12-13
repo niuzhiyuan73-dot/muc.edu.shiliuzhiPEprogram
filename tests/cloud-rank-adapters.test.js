@@ -392,7 +392,7 @@ test('等级榜表达式：仅关键词时投影脱敏检索串，学籍复查�
   assertNoRawMongoOperators(single.calls);
 });
 
-test('积分榜表达式：物化检查限定在册、未物化用 dateFromString 与 $unwind 前过滤、兼容字符串名次并排除小数名次', async () => {
+test('积分榜表达式：已结算只比代际不再扫会员行、未物化用 dateFromString 与 $unwind 前过滤、兼容字符串名次并排除小数名次', async () => {
   const { db, command, calls } = recordingDb();
   await readPointsPage(db, command, scope, {
     season: { version: 2, pointsSettledVersion: 2, pointsSchemaVersion: 3, resetTime: '' },
@@ -400,9 +400,14 @@ test('积分榜表达式：物化检查限定在册、未物化用 dateFromStrin
   });
   const serialized = JSON.stringify(calls);
   assert.doesNotMatch(serialized, /undefined/, '缺省 options.association 不得拼出 undefined');
-  const freshnessMatch = calls.find(call => call[0] === 'match' && call[1] && call[1].cmd === 'and');
-  assert.ok(freshnessMatch, '物化检查应使用 command.and + command.or');
-  assert.deepEqual(freshnessMatch[1].args[0], { schoolId: 'muc', status: 'active' });
+  // 2026-12-13 B1：代际已对齐即信任物化值。原来这里还要跑一次 schoolMembers 聚合找脏行，
+  // 过滤字段不在索引里、没有脏行时 limit(1) 短路不了，等于每次打开都把全校在册会员
+  // 逐条取出来再丢 0 行。行级巡检改走 diagnose（auditPointsDrift）。
+  assert.equal(calls.some(call => call[0] === 'match' && call[1] && call[1].cmd === 'and'), false,
+    '已结算的代际不应再跑会员行巡检');
+  const pointsMatch = calls.find(call => call[0] === 'match' && call[1] && call[1].points);
+  assert.ok(pointsMatch, '物化分页仍按 points 下推');
+  assert.deepEqual(pointsMatch[1].points, { cmd: 'gt', args: [0] }, '物化值仍只取正分');
   assertNoRawMongoOperators(calls);
 
   const unmaterialized = recordingDb();

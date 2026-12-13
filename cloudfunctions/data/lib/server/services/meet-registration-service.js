@@ -394,7 +394,8 @@ async function withdrawMeetInterest(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!meetReadable(fresh) || !fresh.actorId) return refused('请先登录');
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    // freshMeetContext 已在同一事务里点读本届运动会，直接复用。
+    const meet = fresh.meet;
     if (!meet || meet.schoolId !== fresh.schoolId || meet.status === MEET_STATUS.DELETED) {
       return refused('运动会不存在或已删除');
     }

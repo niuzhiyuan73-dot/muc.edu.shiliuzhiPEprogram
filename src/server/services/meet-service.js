@@ -1,6 +1,6 @@
 const { parseMeetTime, isCalendarDate } = require('./meet-time.js');
 const {
-  unchanged, unchangedEvent, liveMeet, scheduleRevisionOf, touchScheduleRevision, updateMeetStandings,
+  unchanged, liveMeet, scheduleRevisionOf, touchScheduleRevision, updateMeetStandings,
 } = require('./meet-consistency.js');
 /**
  * 运动会：草稿、项目运行时配置与报名发布（B4）
@@ -1018,16 +1018,6 @@ async function finishSportsMeet(payload = {}, ctx) {
       || scheduleRevisionOf(current) !== scheduleRevisionOf(meet)
       || Number(current.version || 0) !== Number(meet.version || 0)) {
       return refused('成绩、报名或赛程数据已变化，请刷新后重试');
-    }
-    // 小届次（<= 6 项）额外逐项核对项目版本：这是 defense-in-depth，不是唯一防线；
-    // 大届次由上面的 entriesRevision（报名面）+ contentRevision（发布面）覆盖，
-    // 事务操作数与项目数保持常数。
-    if (events.length <= 6) {
-      for (const ev of events) {
-        if (!await unchangedEvent(tx, ev)) {
-          return refused('成绩、报名或赛程数据已变化，请刷新后重试');
-        }
-      }
     }
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
     const next = {

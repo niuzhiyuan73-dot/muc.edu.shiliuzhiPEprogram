@@ -68,15 +68,15 @@ test('invalidateScope 只清本范围，别的协会与别的学校仍在', () =
   contextCache.__setTtlForTest(0);
 });
 
-test('判球这类纯比赛写：只按范围失效，不清全场', async () => {
+test('判球这类纯比赛写：不失效任何上下文缓存', async () => {
   const calls = spyInvalidation();
   try {
     await send('recordSchoolRally', {});
   } finally {
     calls.restore();
   }
-  assert.deepEqual(calls.scope, [[SCOPE.schoolId, SCOPE.association]], '应只失效本范围');
-  assert.equal(calls.all, 0, '判球不该清掉所有用户的上下文');
+  assert.deepEqual(calls.scope, [], '实时计分不写身份文档，不应按范围失效');
+  assert.equal(calls.all, 0, '实时计分不该清掉所有用户的上下文');
 });
 
 test('成员审批这类身份写：必须全清（撤权要立刻生效）', async () => {

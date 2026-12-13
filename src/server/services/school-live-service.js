@@ -200,11 +200,8 @@ async function finishSchoolLiveScore(payload = {}, ctx) {
     const scores = toOfficialScores(current);
     if (scores.scoreA.length === 0) return failed('还没有可提交的比分');
 
-    const match = await tx.matches.getById(matchId);
-    if (!isMatchDoc(match) || !belongsToSchoolScope(match, ctx)) return failed('找不到这场比赛');
-    if (match.status !== MATCH_STATUS.PENDING) return failed('只有待确认的比赛可以录分');
-    if (!mayRecord(match, ready.ctx, ready.dir)) return failed('你无权为这场比赛计分');
-
+    // guard 在同一事务里已点读并校验过这份比赛，直接复用，不再重复点读。
+    const match = ready.match;
     const matchTime = matchTimeAtRecording(match, ctx.now);
     const filled = fillScheduledMatch({ ...match, matchTime }, scores, {
       members: [...match.teamA, ...match.teamB], now: ctx.now, recorder: ctx.actorId,
