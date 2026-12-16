@@ -44,9 +44,9 @@ async function buildMeetContext({
   // 与学校上下文同一套缓存规则（2026-10-23 H-10）：运动会也要读学校、账号、
   // 名册、校级角色、届次——一个页面连发几个请求就是几十次重复读。
   // key 加 `meet|` 前缀，避免与同期同校的协会上下文串味。
-  // 这些入口按当届裁判身份返回名单或任务，转校后须立即复核学籍。
-  const readsJudgeIdentity = ['getMeetSessionScores', 'getMyMeetJudgeTasks', 'listMeetEventSessions'].includes(action);
-  const cacheable = !serial && !readsJudgeIdentity && contextCache.isReadAction(action);
+  // 转校/注销已进 `IDENTITY_INVALIDATION_ACTIONS`（全容器清缓存），录分写操作仍在
+  // 事务内强制 `freshMeetContext` 重读，因此裁判读路径同样走 5 秒读缓存。
+  const cacheable = !serial && contextCache.isReadAction(action);
   const cacheKey = cacheable
     ? `meet|${contextCache.keyOf({ schoolId, association: meetId }, openId, actorId)}`
     : '';

@@ -30,16 +30,6 @@ const scopeOf = (ctx) => ({ schoolId: ctx.schoolId, meetId: ctx.meetId });
 
 const PAGE_MAX = 100;
 
-/** 学院名：取本届学院范围里的快照名，学院改名不影响历史榜单。 */
-async function collegeNamesOf(ctx) {
-  const rows = await ctx.repo.forMeet(scopeOf(ctx)).sportsMeetColleges.list();
-  const names = new Map();
-  for (const row of rows) {
-    if (row && row.schoolId === ctx.schoolId) names.set(row.collegeId, row.name || row.collegeId);
-  }
-  return names;
-}
-
 /**
  * 学院总榜。
  *
@@ -52,7 +42,7 @@ async function getMeetStandings(payload = {}, ctx) {
 
   const scoped = ctx.repo.forMeet(scopeOf(ctx));
   const [meet, standings, scope, participantCounts, awardeeCounts] = await Promise.all([
-    ctx.repo.sportsMeets.getById(ctx.meetId),
+    ctx.meet ? Promise.resolve(ctx.meet) : ctx.repo.sportsMeets.getById(ctx.meetId),
     ctx.repo.forMeet(scopeOf(ctx)).sportsMeetStandings.list(),
     ctx.repo.forMeet(scopeOf(ctx)).sportsMeetColleges.list(),
     scoped.sportsMeetEntries.participantCountsByCollege(),
@@ -143,21 +133,37 @@ async function getMeetStandings(payload = {}, ctx) {
 async function getMyMeetHonors(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId || !ctx.actorId) return refused('请先登录');
 
-  const [meet, publications, events] = await Promise.all([
-    ctx.repo.sportsMeets.getById(ctx.meetId),
-    ctx.repo.forMeet(scopeOf(ctx)).sportsMeetPublications.listByParticipant(ctx.actorId),
-    listAliveEvents(ctx.repo.forMeet(scopeOf(ctx)).sportsMeetEvents),
+  const scoped = ctx.repo.forMeet(scopeOf(ctx));
+  const [meet, publications] = await Promise.all([
+    ctx.meet ? Promise.resolve(ctx.meet) : ctx.repo.sportsMeets.getById(ctx.meetId),
+    scoped.sportsMeetPublications.listByParticipant(ctx.actorId),
   ]);
   if (!meet || meet.schoolId !== ctx.schoolId || meet.status === 'deleted') {
     return refused('运动会不存在或已删除');
   }
 
-  const eventOf = new Map(events.map((doc) => [doc._id, doc]));
   const offset = Math.max(0, Number(payload.offset) || 0);
   const limit = Math.min(PAGE_MAX, Math.max(1, Number(payload.limit) || 50));
+  const published = publications.filter(doc => doc.status === 'published' && doc.official !== false);
+  if (published.length === 0) {
+    return ok({
+      meetId: ctx.meetId,
+      meetName: meet.name || '',
+      total: 0,
+      offset,
+      limit,
+      hasMore: false,
+      nextOffset: null,
+      summary: { gold: 0, silver: 0, bronze: 0, points: 0 },
+      items: [],
+    });
+  }
 
-  const honors = publications
-    .filter(doc => doc.status === 'published' && doc.official !== false && eventOf.has(doc.eventKey))
+  const events = await listAliveEvents(scoped.sportsMeetEvents);
+  const eventOf = new Map(events.map((doc) => [doc._id, doc]));
+
+  const honors = published
+    .filter(doc => eventOf.has(doc.eventKey))
     .flatMap(doc => (doc.rows || []).map(row => ({
       ...row, schoolId: ctx.schoolId, meetId: ctx.meetId,
       eventKey: doc.eventKey, publishedAt: doc.publishedAt,

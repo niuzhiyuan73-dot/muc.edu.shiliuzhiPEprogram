@@ -111,12 +111,6 @@ async function touchScheduleRevision(tx, meetId) {
   return next;
 }
 
-/** 事务内的赛程版本是否仍是事务外读到的那个（1 次读）。 */
-async function unchangedScheduleRevision(tx, meetId, expected) {
-  const current = await tx.sportsMeets.getById(meetId);
-  return Boolean(current) && scheduleRevisionOf(current) === Number(expected || 0);
-}
-
 function liveMeet(ctx) {
   return Boolean(ctx.meet && ctx.meet.schoolId === ctx.schoolId && ctx.meet.status !== 'deleted');
 }
@@ -212,5 +206,5 @@ async function updateMeetStandings(tx, { schoolId, meetId, oldRows, newRows, now
 module.exports = {
   updateMeetStandings, changedStandingCollegeCount, canOfficiate,
   unchanged, unchangedDoc, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment,
-  scheduleRevisionOf, touchScheduleRevision, unchangedScheduleRevision,
+  scheduleRevisionOf, touchScheduleRevision,
 };

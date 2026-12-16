@@ -384,3 +384,63 @@ test('报名名单按训练取，不读整个协会的报名台账（第三轮 X
   }
   assert.equal(fullReads, 0, `报名名单不该整表读（实际 ${fullReads} 次）`);
 });
+
+test('默认不限小组详情 0 次小组读，状态筛选走 listPage 而不整表 list()，确认签到不重建目标全量上下文', async () => {
+  const repo = fixture();
+  const openTraining = await publish(repo, 'opt_open');
+
+  let groupReads = 0;
+  let trainingListCalls = 0;
+  const rawForScope = repo.forScope;
+  repo.forScope = (input) => {
+    const surface = rawForScope(input);
+    const origByUser = surface.associationGroupMembers.listByUser;
+    surface.associationGroupMembers.listByUser = (...args) => {
+      groupReads += 1;
+      return origByUser.apply(surface.associationGroupMembers, args);
+    };
+    const origList = surface.associationTrainings.list;
+    surface.associationTrainings.list = (...args) => {
+      trainingListCalls += 1;
+      return origList.apply(surface.associationTrainings, args);
+    };
+    return surface;
+  };
+  try {
+    const detail = await call(repo, 'getTraining', { trainingId: openTraining.trainingId }, { actor: 'demo_muc_member' });
+    assert.equal(detail.ok, true);
+    assert.equal(detail.canRegister, true);
+    assert.equal(groupReads, 0, '不限小组训练详情不读用户小组关系');
+
+    const openList = await call(repo, 'listTrainings', { state: 'open' }, { actor: 'demo_muc_member' });
+    assert.equal(openList.ok, true);
+    assert.equal(openList.trainings.length, 1);
+    assert.equal(trainingListCalls, 0, '按状态筛选训练下推到 listPage，不触发整表 list()');
+  } finally {
+    repo.forScope = rawForScope;
+  }
+
+  await call(repo, 'registerTraining', { trainingId: openTraining.trainingId }, { actor: 'demo_muc_member' });
+  const checkAt = new Date(Date.parse(openTraining.startAt) + 5 * MIN);
+  await call(repo, 'requestTrainingCheckIn', { trainingId: openTraining.trainingId },
+    { actor: 'demo_muc_member', now: checkAt });
+
+  let schoolRoleReadsInTx = 0;
+  const rawTx = repo.transaction;
+  repo.transaction = (fn, options) => rawTx(async (tx) => {
+    const origGetRole = tx.schoolRoles.getById;
+    tx.schoolRoles.getById = (...args) => {
+      schoolRoleReadsInTx += 1;
+      return origGetRole.apply(tx.schoolRoles, args);
+    };
+    return fn(tx);
+  }, options);
+  try {
+    const res = await call(repo, 'confirmTrainingCheckIn',
+      { trainingId: openTraining.trainingId, userId: 'demo_muc_member' }, { now: checkAt });
+    assert.equal(res.ok, true, res.message);
+    assert.equal(schoolRoleReadsInTx, 1, '事务内仅 freshContext 读一次管理角色，不再为目标成员重建全量上下文');
+  } finally {
+    repo.transaction = rawTx;
+  }
+});

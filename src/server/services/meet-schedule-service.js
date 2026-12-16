@@ -31,7 +31,7 @@ const { loadColleges } = require('./college-directory.js');
 const { registrationStillOpen } = require('./meet-registration-service.js');
 
 const {
-  touchEvent, liveMeet, scheduleRevisionOf, unchangedScheduleRevision, isCurrentJudgeAssignment, canOfficiate,
+  touchEvent, liveMeet, scheduleRevisionOf, isCurrentJudgeAssignment, canOfficiate,
 } = require('./meet-consistency.js');
 const { runVersionedBatchJob } = require('./versioned-batch-job.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
@@ -155,7 +155,6 @@ async function saveMeetSession(payload = {}, ctx) {
     if (!liveMeet(fresh)) return refused('运动会不存在或已删除');
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以编排赛程');
     const meet = fresh.meet;
-    if (!isAliveMeet(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
 
     if (meet.status === MEET_STATUS.FINISHED || meet.status === MEET_STATUS.ARCHIVED) {
       return refused('运动会已结束，不能修改赛程');
@@ -274,10 +273,9 @@ async function publishMeetSchedule(payload = {}, ctx) {
     if (!liveMeet(fresh)) return refused('运动会不存在或已删除');
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以发布赛程');
     const meet = fresh.meet;
-    if (!isAliveMeet(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
     if (meet.status === MEET_STATUS.DRAFT) return refused('请先发布报名，再发布赛程');
     if (meet.status === MEET_STATUS.FINISHED) return refused('运动会已结束，不能重新发布赛程');
-    if (!await unchangedScheduleRevision(tx, fresh.meetId, scheduleRevisionOf(snapshotMeet))) return refused('赛程已变化，请刷新后重试');
+    if (scheduleRevisionOf(meet) !== scheduleRevisionOf(snapshotMeet)) return refused('赛程已变化，请刷新后重试');
     if (registrationStillOpen(meet, fresh.now, { includeLate: false })) return refused('报名尚未截止，请在截止后发布赛程');
 
     const now = toIso(fresh.now);
@@ -404,12 +402,17 @@ async function assignMeetJudges(payload = {}, ctx) {
   }
 
   // 裁判资格一次性校验完再动手：派到一半才发现有人不在册，会留下半套指派
-  const members = await ctx.repo.schoolMembers.listBySchool(ctx.schoolId);
+  const [members, users] = await Promise.all([
+    ctx.repo.schoolMembers.listByIdsInSchool(
+      ctx.schoolId,
+      judgeIds.map(id => schoolMemberKey(id, ctx.schoolId)),
+    ),
+    ctx.repo.users.listByIds(judgeIds),
+  ]);
   const activeMember = new Map();
   for (const member of members) {
-    if (member.status === SCHOOL_MEMBER_STATUS.ACTIVE) activeMember.set(member.userId, member);
+    if (member && member.status === SCHOOL_MEMBER_STATUS.ACTIVE) activeMember.set(member.userId, member);
   }
-  const users = judgeIds.length ? await ctx.repo.users.listByIds(judgeIds) : [];
   const userById = new Map(users.map((u) => [u._id, u]));
   const valid = [];
   for (const judgeId of judgeIds) {
@@ -568,15 +571,15 @@ async function listMeetEventSessions(payload = {}, ctx) {
   if (!eventKey) return refused('请指定项目组别');
   const scope = scopeOf(ctx);
 
-  const [events, sessions, assignments] = await Promise.all([
-    listAliveEvents(ctx.repo.forMeet(scope).sportsMeetEvents),
-    listSessions(ctx.repo, ctx),
+  const [event, rawSessions, assignments] = await Promise.all([
+    ctx.repo.forMeet(scope).sportsMeetEvents.getById(eventKey),
+    ctx.repo.forMeet(scope).sportsMeetSessions.listByProject(eventKey),
     // 只取本项目的指派（2026-10-26 第五轮 B）：一届的指派是「场次 × 裁判数」，
     // 而这里只需要「我在这几场里算不算裁判」。
     ctx.repo.forMeet(scope).sportsMeetJudgeAssignments.listByProject(eventKey),
   ]);
-  const event = events.find((doc) => doc._id === eventKey);
-  if (!event) return refused('项目组别不存在');
+  if (!event || event.status === 'deleted' || event.meetId !== ctx.meetId) return refused('项目组别不存在');
+  const sessions = rawSessions.filter(doc => doc && !doc.voidedAt);
 
   const sessionByKey = new Map(sessions.map((doc) => [doc._id, doc]));
   const mine = new Set(assignments
@@ -714,7 +717,7 @@ async function getMeetSchedule(payload = {}, ctx) {
   const scope = scopeOf(ctx);
 
   const [meet, events, sessions, assignments, entries] = await Promise.all([
-    ctx.repo.sportsMeets.getById(ctx.meetId),
+    ctx.meet ? Promise.resolve(ctx.meet) : ctx.repo.sportsMeets.getById(ctx.meetId),
     listAliveEvents(ctx.repo.forMeet(scope).sportsMeetEvents),
     listSessions(ctx.repo, ctx),
     ctx.repo.forMeet(scope).sportsMeetJudgeAssignments.list(),

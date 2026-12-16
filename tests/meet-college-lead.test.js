@@ -237,7 +237,7 @@ test('授权记录还在，但学籍失效 / 账号停用 / 主校不是本校�
 
   const memberId = schoolMemberKey('u_lead', SCHOOL);
   const member = await repo.schoolMembers.getById(memberId);
-  const mine = () => getMyMeetCollegeLead({}, ctxOf(repo, 'u_lead'));
+  const mine = async () => getMyMeetCollegeLead({}, await ctxOf(repo, 'u_lead'));
 
   await repo.schoolMembers.set(memberId, { ...member, status: 'transferred' });
   assert.equal((await mine()).data.collegeId, '', '转校后残留授权不应继续生效');

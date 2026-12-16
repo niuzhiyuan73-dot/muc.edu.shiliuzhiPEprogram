@@ -190,8 +190,10 @@ function buildScoped(repo, io, inTx, options) {
     }
 
     if (key === 'schoolMembers' || key === 'schoolRoles' || key === 'memberships'
-      || key === 'memberRatings' || key === 'liveScores') {
+      || key === 'memberRatings' || key === 'liveScores'
+      || key === 'associationGroups' || key === 'associationGroupMembers') {
       const scopeFields = key === 'memberships' || key === 'memberRatings' || key === 'liveScores'
+        || key === 'associationGroups' || key === 'associationGroupMembers'
         ? { schoolId: scope.schoolId, association: scope.association }
         : { schoolId: scope.schoolId };
       result[key].listByIds = async (ids) => {
@@ -473,6 +475,10 @@ function attachSchoolRepository(repo, io, inTx) {
   for (const key of SCHOOL_ONLY) {
     repo[key].listBySchool = (schoolId) => io.query(key, { schoolId: String(schoolId || '') });
   }
+  repo.schoolMembers.listByIdsInSchool = (schoolId, ids) => {
+    if (inTx) throw new Error('事务内不允许条件读取（schoolMembers），请改用 getById');
+    return io.byIds('schoolMembers', ids, { schoolId: requireSchoolId(schoolId) });
+  };
   // 学籍变更跨本校多个项目，复用 by_scope_user，按本人查询已有档案。
   repo.memberRatings.listForProfile = (schoolId, userId, associations) => {
     if (inTx) throw new Error('事务内不允许查询评级档案，请改用 getById');

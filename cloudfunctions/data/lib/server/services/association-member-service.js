@@ -19,8 +19,7 @@ const { canReadAssociationSpace, canManageAssociationSpace } = require('./associ
 const { permissionLabelOf } = require('./school-permission.js');
 const { maskRealName, maskPublicNickName, isPrivacyMaskEnabled } = require('../../shared/utils/privacy-mask.js');
 const {
-  schoolMemberKey, schoolRoleKey, schoolMembershipKey,
-  SCHOOL_MEMBER_STATUS, PLATFORM_STATUS,
+  schoolRoleKey, schoolMembershipKey,
 } = require('../../shared/utils/school.js');
 
 const ok = data => ({ ok: true, data });
@@ -36,7 +35,7 @@ async function listAssociationMembers(payload = {}, ctx) {
     ? Math.min(payload.limit, MAX_LIMIT) : DEFAULT_LIMIT;
 
   const keyword = normalizeKeyword(payload.keyword);
-  if (keyword.length > 80 || (typeof payload.cursor === 'string' && payload.cursor.length > 1000)) {
+  if (typeof payload.cursor === 'string' && payload.cursor.length > 1000) {
     return ok({ ok: false, members: [], nextCursor: '', hasMore: false, message: '搜索关键词或游标过长' });
   }
   const canSeeAllNames = canManageAssociationSpace(ctx);

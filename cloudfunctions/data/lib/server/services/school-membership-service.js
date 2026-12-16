@@ -764,6 +764,12 @@ function createSchoolHandlers({ claimKey }) {
     const readOnly = Boolean(active && ctx.actor.primarySchoolId && ctx.actor.primarySchoolId !== ctx.schoolId);
     const manageable = active && !readOnly;
     const collegeId = (ctx.schoolMember && ctx.schoolMember.collegeId) || '';
+    let collegeName = '';
+    if (active && collegeId && ctx.school && ctx.school.status === 'active') {
+      const colleges = await loadColleges(ctx);
+      const found = (colleges || []).find(item => item.collegeId === collegeId);
+      collegeName = (found && found.name) || '';
+    }
     const managedCollegeId = manageable && ctx.membership && ctx.membership.status === 'active'
       && ctx.membership.role === 'staff' ? ctx.membership.collegeId || '' : '';
     // user 是**本人账号**的展示字段：真名 / 性别 / 头像随账号走（跨校不变），
@@ -779,6 +785,7 @@ function createSchoolHandlers({ claimKey }) {
       platformStatus: ctx.actor.platformStatus || '',
     } : null,
       account: active ? ctx.schoolMember : null,
+      collegeName,
       associationEnabled: Boolean(ctx.associationConfig),
       personalEventBlockReason: ctx.associationConfig ? personalEventBlocker(ctx) : '',
       // 本人权限档位：校级 / 协会 / 学院，普通会员为空串（展示标签退回「会员」）。

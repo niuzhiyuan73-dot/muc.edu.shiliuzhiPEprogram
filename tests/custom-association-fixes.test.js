@@ -856,7 +856,7 @@ test('P1-4, P2-2 & UX #1~#5: 页面交互（项目管理、总领队 scopes、�
     await reopened.onToggleStatus({ currentTarget: { dataset: { id } } });
     assert.equal(reopened.data.projects.find(row => row.id === id).status, 'active');
 
-    pm.onSwitchTab({ currentTarget: { dataset: { tab: 'leads' } } });
+    await pm.onSwitchTab({ currentTarget: { dataset: { tab: 'leads' } } });
     await pm.onPickLeadCollege({ currentTarget: { dataset: { collegeId: 'c01' } } });
     const c01Candidate = pm.data.memberCandidates.find(m => m.collegeId === 'c01');
     assert.ok(c01Candidate, '本院候选不能为空');
@@ -1182,7 +1182,7 @@ test('project-manage 总领队搜姓不与学院名撞字失效，新建重试�
 
     const pmConfig = loadMpModule('packageCollege/project-manage/project-manage.js', 'Page');
     const pm = instantiate(pmConfig);
-    await pm.onLoad({ schoolId: 'muc' });
+    await pm.onLoad({ schoolId: 'muc', tab: 'leads' });
     assert.match(pm.data.leadsError, /学院目录服务暂不可用/);
     assert.equal(pm.data.colleges.length, 0);
 

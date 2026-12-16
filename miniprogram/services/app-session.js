@@ -91,7 +91,7 @@ function buildCompatUser(dto) {
     avatarUrl: user.avatarUrl || profile.avatarUrl || '',
     realName: user.realName || profile.realName || '',
     gender: user.gender || profile.gender || '',
-    college: profile.collegeName || '',
+    college: profile.collegeName || session.collegeName || (account && account.collegeName) || '',
     studentId: account.studentId || '',
     role: roleOf(session),
     status: statusOf(session),

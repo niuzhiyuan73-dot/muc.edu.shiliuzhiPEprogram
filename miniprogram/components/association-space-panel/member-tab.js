@@ -8,29 +8,38 @@ module.exports = {
 
     /** 首屏/切回时按当前关键词重拉第一页 */
     loadMembers() {
-      if (!this.api) return Promise.resolve();
+      if (!this.api) return Promise.resolve(false);
       // 【请求序号】快速改词时会有多个请求在途，云端的返回顺序不保证与发出顺序
       // 一致。旧响应若回写，会把「张」的结果盖到「张三」的界面上，并顺手把
       // memberCursor 换成旧页的游标——下一次「加载更多」就从错的位置续读，
       // 表现为重复或漏人（2026-10-26 第四轮审查 P-1）。
       const seq = this.memberSeq = (this.memberSeq || 0) + 1;
       const stale = () => seq !== this.memberSeq;
+      this._memberDeniedMessage = '';
+      this._memberFetchError = '';
       this.setData({ memberLoading: true, memberError: '' });
       return this.api.listAssociationMembers({ keyword: this.data.keyword, limit: MEMBER_PAGE })
         .then((result) => {
-          if (stale()) return undefined;
+          if (stale()) return true;
+          const failed = !result || result.ok === false;
+          this._memberDeniedMessage = failed ? ((result && result.message) || '没有读取本协会成员名录的权限') : '';
+          this._memberFetchError = '';
           this.setData({
             memberLoading: false,
-            members: (result.members || []).map((row) => this.describeMember(row)),
-            memberCursor: result.nextCursor || '',
-            memberHasMore: Boolean(result.hasMore),
+            memberError: failed ? this._memberDeniedMessage : '',
+            members: failed ? [] : (result.members || []).map((row) => this.describeMember(row)),
+            memberCursor: failed ? '' : (result.nextCursor || ''),
+            memberHasMore: failed ? false : Boolean(result.hasMore),
           });
-          this.refreshMemberEmptyNote(result.keyword);
-          return undefined;
+          if (!failed) this.refreshMemberEmptyNote(result.keyword);
+          return !failed;
         })
         .catch((err) => {
-          if (stale()) return;
-          this.setData({ memberLoading: false, memberError: err.message || '成员加载失败' });
+          if (stale()) return false;
+          this._memberDeniedMessage = '';
+          this._memberFetchError = (err && err.message) || '成员加载失败';
+          this.setData({ memberLoading: false, memberError: this._memberFetchError });
+          return false;
         });
     },
 

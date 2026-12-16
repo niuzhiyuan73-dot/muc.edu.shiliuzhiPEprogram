@@ -31,6 +31,7 @@ function attachOverviewReads(surface, { inTx, top, count, command: cmd }) {
     assertRead();
     if (typeof options.groupId !== 'string' || !options.groupId) return { rows: [], hasMore: false, nextCursor: '' };
     const base = { schoolId: scope.schoolId, association: scope.association, groupId: options.groupId };
+    if (options.activeOnly === true) base.status = 'active';
     const after = options.cursor ? decodePipeCursor(options.cursor, 1, '成员分页游标无效，请刷新重试')[0] : '';
     const where = after ? cmd.and([base, { _id: cmd.gt(after) }]) : base;
     const rows = await top('associationGroupMembers', where, [{ field: '_id', direction: 'asc' }], 31);
@@ -163,14 +164,30 @@ function attachOverviewReads(surface, { inTx, top, count, command: cmd }) {
     assertRead();
     const limit = Number.isInteger(options.limit) && options.limit > 0 ? Math.min(options.limit, 50) : 20;
     const base = { schoolId: scope.schoolId, association: scope.association };
-    let where = base;
-    if (options.cursor) {
-      const [startAt, id] = decodePipeCursor(options.cursor, 2, '训练分页游标无效，请刷新重试');
-      where = cmd.and([base, cmd.or([
-        { startAt: cmd.gt(startAt) },
-        { startAt, _id: cmd.gt(id) },
-      ])]);
+    const cursorCond = options.cursor
+      ? (() => {
+        const [startAt, id] = decodePipeCursor(options.cursor, 2, '训练分页游标无效，请刷新重试');
+        return cmd.or([
+          { startAt: cmd.gt(startAt) },
+          { startAt, _id: cmd.gt(id) },
+        ]);
+      })()
+      : null;
+    const state = typeof options.state === 'string' ? options.state : '';
+    const nowIso = typeof options.nowIso === 'string' && options.nowIso ? options.nowIso : new Date().toISOString();
+    let stateWhere = null;
+    if (state) {
+      if (state === 'canceled') stateWhere = { status: 'canceled' };
+      else if (state === 'open') stateWhere = { status: 'published', startAt: cmd.gt(nowIso) };
+      else if (state === 'ongoing') stateWhere = { status: 'published', startAt: cmd.lte(nowIso), endAt: cmd.gt(nowIso) };
+      else if (state === 'finished') {
+        stateWhere = cmd.or([{ status: 'finished' }, { status: 'published', endAt: cmd.lte(nowIso) }]);
+      } else return { rows: [], hasMore: false, nextCursor: '' };
     }
+    const parts = [base];
+    if (stateWhere) parts.push(stateWhere);
+    if (cursorCond) parts.push(cursorCond);
+    const where = parts.length === 1 ? base : cmd.and(parts);
     const rows = await top('associationTrainings', where, [
       { field: 'startAt', direction: 'asc' }, { field: '_id', direction: 'asc' },
     ], limit + 1);

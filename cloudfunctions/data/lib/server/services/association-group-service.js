@@ -105,22 +105,29 @@ function normalizeMemberIds(input, max = MAX_MEMBERS_PER_WRITE) {
 }
 
 /**
- * 校验一组 userId 都是**本校本协会在册且合格**的会员。任何一个不合格即整体失败，
- * 不悄悄删人。
- * @returns {{ok:boolean, message:string}}
+ * 事务前批读校验一组 userId 都是本校本协会在册且合格的会员。
+ * 事务内只需比对 `fresh.school.rosterRevision`，替代事务内 2N 串行点读。
+ * @returns {Promise<{ok:boolean, message?:string, rosterRevision?:number}>}
  */
-async function assertEligibleMembers(tx, ctx, userIds) {
-  // 事务内禁止 Promise.all 并发读：微信云开发事务要求串行 await。
+async function assertEligibleMembersPreTx(ctx, userIds) {
+  const rosterRevision = Number(ctx.school && ctx.school.rosterRevision || 0);
+  if (!Array.isArray(userIds) || userIds.length === 0) return { ok: true, rosterRevision };
+  const [users, members] = await Promise.all([
+    ctx.repo.users.listByIds(userIds),
+    ctx.repo.forScope(ctx).schoolMembers.listByIds(userIds.map(id => schoolMemberKey(id, ctx.schoolId))),
+  ]);
+  const userById = new Map((users || []).map(user => [user._id, user]));
+  const memberById = new Map((members || []).map(row => [row._id, row]));
   for (const userId of userIds) {
-    const member = await tx.schoolMembers.getById(schoolMemberKey(userId, ctx.schoolId));
-    const user = await tx.users.getById(userId);
+    const member = memberById.get(schoolMemberKey(userId, ctx.schoolId));
+    const user = userById.get(userId);
     if (!member || member.userId !== userId || member.schoolId !== ctx.schoolId ||
         member.status !== SCHOOL_MEMBER_STATUS.ACTIVE ||
         !user || user.platformStatus !== PLATFORM_STATUS.ACTIVE || user.primarySchoolId !== ctx.schoolId) {
       return { ok: false, message: '只能选择本协会在册会员' };
     }
   }
-  return { ok: true, message: '' };
+  return { ok: true, rosterRevision };
 }
 
 /** 组摘要 DTO（不含成员名单） */
@@ -156,15 +163,14 @@ async function describeMembers(repo, ctx, userIds) {
   // 「这批人的主键」批读（每 100 个一批），总量与小组人数成正比，与学校规模无关。
   const ids = [...new Set((Array.isArray(userIds) ? userIds : [])
     .filter(id => typeof id === 'string' && id))];
-  const [colleges, members, roles, memberships] = await Promise.all([
+  if (ids.length === 0) return [];
+  const [colleges, members, roles, memberships, users] = await Promise.all([
     loadColleges(ctx, repo),
-    ids.length ? repo.forScope(ctx).schoolMembers.listByIds(ids.map(id => schoolMemberKey(id, ctx.schoolId))) : [],
-    ids.length ? repo.forScope(ctx).schoolRoles.listByIds(ids.map(id => schoolRoleKey(id, ctx.schoolId))) : [],
-    ids.length ? repo.forScope(ctx).memberships.listByIds(ids.map(id => schoolMembershipKey(id, ctx))) : [],
+    repo.forScope(ctx).schoolMembers.listByIds(ids.map(id => schoolMemberKey(id, ctx.schoolId))),
+    repo.forScope(ctx).schoolRoles.listByIds(ids.map(id => schoolRoleKey(id, ctx.schoolId))),
+    repo.forScope(ctx).memberships.listByIds(ids.map(id => schoolMembershipKey(id, ctx))),
+    repo.users.listByIds(ids),
   ]);
-  // 账号按「这批成员」批量取：users 是平台级集合，list() 会把别校账号读进来，
-  // 且随平台总用户数增长（2026-10-21 审查 P0-1）。
-  const users = await repo.users.listByIds(userIds);
   // 学院名走 Map：原先是 colleges.find 放在循环里，O(成员数 × 学院数)
   // （2026-10-21 审查 P2-7，同函数其余三张表本来就用 Map）。
   const collegeNameById = new Map(colleges.map(row => [row.collegeId, row.name]));
@@ -240,11 +246,21 @@ async function getAssociationGroup(payload = {}, ctx) {
   const group = await ctx.repo.associationGroups.getById(payload.groupId);
   if (!isLiveGroupDoc(group, ctx)) return ok(refused('小组不存在'));
 
-  // 名单只给组内成员与空间管理者看；普通非组员只看组基本信息。
+  const canManage = canManageAssociationSpace(ctx);
+  if (!canManage) {
+    const myRel = ctx.actorId
+      ? await ctx.repo.associationGroupMembers.getById(associationGroupMemberKey(group._id, ctx.actorId, ctx))
+      : null;
+    if (!myRel || myRel.status !== GROUP_MEMBER_STATUS.ACTIVE) {
+      return ok({ ok: true, group: groupSummary(group, false), members: [], canManage: false,
+        canReadRoster: false, message: '' });
+    }
+  }
+
+  // 名单只给组内成员与空间管理者看；普通非组员前面已短路返回，不扫整组关系。
   const relations = (await ctx.repo.forScope(ctx).associationGroupMembers.listByGroup(group._id))
     .filter(row => row.groupId === group._id);
   const joined = relations.some(row => row.userId === ctx.actorId && row.status === GROUP_MEMBER_STATUS.ACTIVE);
-  const canManage = canManageAssociationSpace(ctx);
   const canReadRoster = canManage || joined;
   const members = canReadRoster
     ? await describeMembers(ctx.repo, ctx, relations.filter(row => row.status === GROUP_MEMBER_STATUS.ACTIVE).map(row => row.userId))
@@ -258,6 +274,7 @@ async function getAssociationGroup(payload = {}, ctx) {
 
 async function createAssociationGroup(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以建立小组'));
   const name = text(payload.name, MAX_NAME_LENGTH);
   if (!name.ok) return ok(refused(name.message));
   if (name.value.length < 2) return ok(refused('组名需 2～30 个字'));
@@ -269,6 +286,8 @@ async function createAssociationGroup(payload = {}, ctx) {
   if (!members.ok) return ok(refused(members.message));
   const token = payload.requestId;
   if (typeof token !== 'string' || !REQUEST_ID_PATTERN.test(token)) return ok(refused('创建请求编号无效'));
+  const precheck = await assertEligibleMembersPreTx(ctx, members.ids);
+  if (!precheck.ok) return ok(refused(precheck.message));
 
   const fingerprint = JSON.stringify([name.value, description.value, [...members.ids].sort()]);
   const result = await ctx.repo.transaction(async tx => {
@@ -287,8 +306,9 @@ async function createAssociationGroup(payload = {}, ctx) {
         : refused('请求编号已使用，请重新创建');
     }
 
-    const eligible = await assertEligibleMembers(tx, fresh, members.ids);
-    if (!eligible.ok) return refused(eligible.message);
+    if (members.ids.length > 0 && Number(fresh.school && fresh.school.rosterRevision || 0) !== precheck.rosterRevision) {
+      return refused('学校名册已变更，请刷新后重试');
+    }
 
     const claimId = associationGroupNameKey(name.value, fresh);
     const claim = await tx.associationGroups.getById(claimId);
@@ -327,6 +347,7 @@ async function createAssociationGroup(payload = {}, ctx) {
 
 async function updateAssociationGroup(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以编辑小组'));
   if (typeof payload.groupId !== 'string' || !payload.groupId) return ok(refused('缺少小组编号'));
   const name = text(payload.name, MAX_NAME_LENGTH);
   if (!name.ok) return ok(refused(name.message));
@@ -380,14 +401,17 @@ async function updateAssociationGroup(payload = {}, ctx) {
 /** 批量选入成员：重复添加是幂等的，人数最多变一次 */
 async function addAssociationGroupMembers(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以添加成员'));
   if (typeof payload.groupId !== 'string' || !payload.groupId) return ok(refused('缺少小组编号'));
   const members = normalizeMemberIds(payload.memberIds, MAX_MEMBERS_PER_ADD);
   if (!members.ok) return ok(refused(members.message));
   if (!members.ids.length) return ok(refused('请选择要加入的成员'));
+  const precheck = await assertEligibleMembersPreTx(ctx, members.ids);
+  if (!precheck.ok) return ok(refused(precheck.message));
   let added = 0, result;
   // 添加每人四次操作，20 人一批可留出身份、组版本和审计的固定开销。
   for (let offset = 0; offset < members.ids.length; offset += 20) {
-    try { result = await addGroupMemberBatch(payload, ctx, members.ids.slice(offset, offset + 20)); }
+    try { result = await addGroupMemberBatch(payload, ctx, members.ids.slice(offset, offset + 20), precheck.rosterRevision); }
     catch (error) { return ok(refused('已添加 ' + added + ' 人；添加未完成，请重试，已加入成员不会重复添加', { added, partial: added > 0 })); }
     if (!result.ok) return ok(refused('已添加 ' + added + ' 人；' + result.message, { added, partial: added > 0 }));
     added += result.added || 0;
@@ -395,15 +419,16 @@ async function addAssociationGroupMembers(payload = {}, ctx) {
   return ok({ ...result, added });
 }
 
-async function addGroupMemberBatch(payload, ctx, ids) {
+async function addGroupMemberBatch(payload, ctx, ids, expectedRosterRevision) {
   return ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
     if (!canManageAssociationSpace(fresh)) return refused('只有协会负责人及以上可以添加成员');
+    if (Number(fresh.school && fresh.school.rosterRevision || 0) !== expectedRosterRevision) {
+      return refused('学校名册已变更，请刷新后重试');
+    }
     const group = await tx.associationGroups.getById(payload.groupId);
     if (!isLiveGroupDoc(group, fresh)) return refused('小组不存在');
     if (group.status !== GROUP_STATUS.ACTIVE) return refused('小组已归档，不能再添加成员');
-    const eligible = await assertEligibleMembers(tx, fresh, ids);
-    if (!eligible.ok) return refused(eligible.message);
 
     const now = fresh.now;
     let added = 0;
@@ -433,6 +458,7 @@ async function addGroupMemberBatch(payload, ctx, ids) {
 /** 管理移除成员：幂等，人数最多减一次 */
 async function removeAssociationGroupMember(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以移除成员'));
   if (typeof payload.groupId !== 'string' || !payload.groupId) return ok(refused('缺少小组编号'));
   if (typeof payload.userId !== 'string' || !payload.userId) return ok(refused('缺少目标成员'));
 
@@ -496,6 +522,7 @@ async function leaveAssociationGroup(payload = {}, ctx) {
 /** 归档小组：不可新选入活动、不可新增组员；保留关系，允许成员退出与管理者移除 */
 async function archiveAssociationGroup(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以归档小组'));
   if (typeof payload.groupId !== 'string' || !payload.groupId) return ok(refused('缺少小组编号'));
   if (!Number.isInteger(payload.expectedRevision) || payload.expectedRevision < 1) {
     return ok(refused('请刷新小组版本后重试'));
@@ -523,6 +550,7 @@ async function archiveAssociationGroup(payload = {}, ctx) {
 /** 先原子关闭小组并释放名称，再按组分页清理关系；失败后同一删除请求可继续。 */
 async function deleteAssociationGroup(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以删除小组'));
   if (typeof payload.groupId !== 'string' || !payload.groupId) return ok(refused('缺少小组编号'));
   if (!Number.isInteger(payload.expectedRevision) || payload.expectedRevision < 1) return ok(refused('请刷新小组版本后重试'));
   const closed = await ctx.repo.transaction(async tx => {
@@ -535,7 +563,8 @@ async function deleteAssociationGroup(payload = {}, ctx) {
     const now = fresh.now;
     const claimId = associationGroupNameKey(group.name, fresh);
     const claim = await tx.associationGroups.getById(claimId);
-    const next = { ...group, status: GROUP_STATUS.DELETED, memberCount: 0, cleanupPending: true,
+    const needsCleanup = Number(group.memberCount || 0) > 0;
+    const next = { ...group, status: GROUP_STATUS.DELETED, memberCount: 0, cleanupPending: needsCleanup,
       deletedAt: now, deletedBy: fresh.actorId, revision: group.revision + 1, updatedAt: now };
     await tx.associationGroups.set(group._id, next);
     if (claim && claim.groupId === group._id) await tx.associationGroups.set(claimId, { ...claim, groupId: '', releasedAt: now });
@@ -550,7 +579,7 @@ async function deleteAssociationGroup(payload = {}, ctx) {
   try {
     let cursor = '';
     do {
-      const page = await ctx.repo.forScope(ctx).associationGroupMembers.listGroupPage({ groupId: group._id, cursor });
+      const page = await ctx.repo.forScope(ctx).associationGroupMembers.listGroupPage({ groupId: group._id, cursor, activeOnly: true });
       const rowsToClean = page.rows.length > 0 ? page.rows : [null];
       const job = await runVersionedBatchJob({
         items: rowsToClean,

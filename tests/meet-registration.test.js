@@ -441,6 +441,9 @@ test('取完报名快照后撤回意向、转学或停用账号都不能入选',
         const memberId = schoolMemberKey('u_s1', SCHOOL);
         if (change === 'transfer') await repo.schoolMembers.set(memberId, { ...student.schoolMember, status: 'transferred' });
         else await repo.users.set('u_s1', { ...student.actor, platformStatus: 'disabled' });
+        // 真实路径里学籍/账号变更会同时推进校级名册版本；名单事务内只比这一个锚点。
+        const school = await repo.schools.getById(SCHOOL);
+        await repo.schools.set(SCHOOL, { ...school, rosterRevision: Number(school.rosterRevision || 0) + 1 });
       }
       return transact(work);
     };

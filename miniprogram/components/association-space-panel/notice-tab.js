@@ -10,29 +10,35 @@ module.exports = {
 
     /** 首次切到通知时拉第一页；挂过之后保留状态，来回切不重拉 */
     loadNotices() {
-      if (!this.api) return Promise.resolve();
+      if (!this.api) return Promise.resolve(false);
       this.noticeLoaded = true;
       // 请求序号：与成员/训练页签同口径，卸载或重载后旧响应不得回写。
       const seq = this.noticeSeq = (this.noticeSeq || 0) + 1;
       const stale = () => seq !== this.noticeSeq;
+      this._noticeDeniedMessage = '';
+      this._noticeFetchError = '';
       this.setData({ noticeLoading: true, noticeError: '' });
       return this.api.listAssociationNotices({ limit: NOTICE_PAGE })
         .then((result) => {
           if (stale()) return true;
-          const failed = !result.ok;
+          const failed = !result || !result.ok;
+          this._noticeDeniedMessage = failed ? ((result && result.message) || '没有读取协会空间的权限') : '';
+          this._noticeFetchError = '';
           this.setData({
             noticeLoading: false,
-            noticeError: failed ? (result.message || '通知加载失败') : '',
+            noticeError: failed ? (result?.message || '通知加载失败') : '',
             notices: failed ? [] : (result.notices || []).map((row) => this.describeNotice(row)),
             noticeCursor: failed ? '' : (result.nextCursor || ''),
             noticeHasMore: failed ? false : Boolean(result.hasMore),
-            canManage: result.canManage === undefined ? this.data.canManage : Boolean(result.canManage),
+            canManage: result?.canManage === undefined ? this.data.canManage : Boolean(result.canManage),
           });
           return !failed;
         })
         .catch((err) => {
           if (stale()) return false;
-          this.setData({ noticeLoading: false, noticeError: err.message || '通知加载失败' });
+          this._noticeDeniedMessage = '';
+          this._noticeFetchError = (err && err.message) || '通知加载失败';
+          this.setData({ noticeLoading: false, noticeError: this._noticeFetchError });
           return false;
         });
     },

@@ -389,3 +389,46 @@ test('小组名单按人批读，不为几十人读全校名册（第三轮 X-11
   }
   assert.equal(rosterReads, 0, `小组名单不该读全校名册（实际 ${rosterReads} 次）`);
 });
+
+test('非组员查看小组详情不扫整组关系，删除清理只扫 active 行（空组免清理事务）', async () => {
+  const repo = fixture();
+  const nonEmpty = await createGroup(repo, { requestId: 'nonempty', name: '有成员组', memberIds: ['demo_muc_other'] });
+  const empty = await createGroup(repo, { requestId: 'empty', name: '空小组', memberIds: [] });
+
+  let listByGroupCalls = 0;
+  let activeOnlySeen = null;
+  const rawForScope = repo.forScope;
+  repo.forScope = (input) => {
+    const surface = rawForScope(input);
+    const origListByGroup = surface.associationGroupMembers.listByGroup;
+    surface.associationGroupMembers.listByGroup = (...args) => {
+      listByGroupCalls += 1;
+      return origListByGroup.apply(surface.associationGroupMembers, args);
+    };
+    const origListPage = surface.associationGroupMembers.listGroupPage;
+    surface.associationGroupMembers.listGroupPage = (opts = {}) => {
+      activeOnlySeen = opts.activeOnly === true;
+      return origListPage.call(surface.associationGroupMembers, opts);
+    };
+    return surface;
+  };
+  try {
+    const detail = await call(repo, 'getAssociationGroup', { groupId: nonEmpty.groupId }, 'demo_muc_member');
+    assert.equal(detail.ok, true);
+    assert.equal(detail.canReadRoster, false);
+    assert.deepEqual(detail.members, []);
+    assert.equal(listByGroupCalls, 0, '非组员不扫描整组关系');
+
+    const delEmpty = await call(repo, 'deleteAssociationGroup',
+      { groupId: empty.groupId, expectedRevision: await revisionOf(repo, empty.groupId) });
+    assert.equal(delEmpty.ok, true);
+    assert.equal(activeOnlySeen, null, '空组删除不进入清理页循环');
+
+    const delNonEmpty = await call(repo, 'deleteAssociationGroup',
+      { groupId: nonEmpty.groupId, expectedRevision: await revisionOf(repo, nonEmpty.groupId) });
+    assert.equal(delNonEmpty.ok, true);
+    assert.equal(activeOnlySeen, true, '非空组删除只分页扫描 active 关系行');
+  } finally {
+    repo.forScope = rawForScope;
+  }
+});

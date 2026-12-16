@@ -46,6 +46,9 @@ async function matchCountsByAssociation(userId) {
   const schoolId = schoolSession.getSchoolId() || LEGACY_SCHOOL_ID;
 
   return Promise.all(activeAssociations().map(async (assoc) => {
+    if (assoc.sportType === 'team' || assoc.kind === 'cup_only' || assoc.engineType === 'ranking_only') {
+      return { id: assoc.id, matchCount: 0 };
+    }
     try {
       const client = space.forScope({ schoolId, association: assoc.id });
       const result = await client.getSchoolMemberStats({ userIds: [userId], ratingsOnly: true });

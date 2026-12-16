@@ -6672,7 +6672,7 @@ test('协会空间 —— 首屏默认落在训练页签，标题带学校与协
     assert.strictEqual(page.data.spaceTitle, '民大·匹克球');
     assert.strictEqual(page.data.canManage, false, '普通会员不能管理小组');
     assert.deepStrictEqual(page.data.groups, []);
-    assert.ok(page.data.roster.length > 0, '建组候选来自本协会在册会员');
+    assert.strictEqual(page.data.roster.length, 0, '首屏默认训练页签不为普通会员预拉建组候选');
   } finally {
     fx.restore();
   }
@@ -6754,7 +6754,7 @@ test('协会空间 —— 管理者可建组并批量选人，建好后出现在
     assert.strictEqual(page.data.canManage, true);
 
     await page.onSwitchSub({ currentTarget: { dataset: { sub: 'group' } } });
-    page.onToggleCreate();
+    await page.onToggleCreate();
     assert.strictEqual(page.data.showCreate, true);
 
     page.onField({ currentTarget: { dataset: { field: 'name' } }, detail: { value: '新手一组' } });

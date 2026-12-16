@@ -314,7 +314,7 @@ test('草稿与已发布运动会均可软删除，列表不再出现', async ()
   await meetService.publishMeetRegistration(WINDOW, ctx);
   assert.equal((await meetService.deleteSportsMeet({}, ctx)).ok, true);
   assert.equal((await repo2.sportsMeets.getById(liveId)).status, 'deleted');
-  assert.equal((await meetService.getSportsMeet({ meetId: liveId }, ctx)).ok, false);
+  assert.equal((await meetService.getSportsMeet({ meetId: liveId }, await ctxOf(repo2, 'u_admin', liveId))).ok, false);
   const audits = (await repo2.auditLogs.list()).filter(row => row.action === 'deleteSportsMeet');
   assert.equal(audits.length, 1, '整届删除必须留审计');
   assert.equal(audits[0].meetId, liveId);

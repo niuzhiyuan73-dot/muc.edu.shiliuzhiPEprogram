@@ -311,3 +311,16 @@ test('评级同步查询同时限定学校、本人和项目，云端与内存�
     await assert.rejects(repo.transaction(tx => tx.memberRatings.listForProfile('muc', 'u', ['pkb'])), /事务内/);
   }
 });
+
+test('schoolMembers.listByIdsInSchool 限定学校范围并禁止事务内调用，云端与内存结果一致', async () => {
+  const rows = [
+    { _id: 'sm:muc:u1', schoolId: 'muc', userId: 'u1', status: 'active' },
+    { _id: 'sm:muc:u2', schoolId: 'muc', userId: 'u2', status: 'active' },
+    { _id: 'sm:buaa:u3', schoolId: 'buaa', userId: 'u3', status: 'active' },
+  ];
+  for (const repo of [createSchoolMemoryRepo({ schoolMembers: rows }), createRepo(database({ [COLLECTIONS.schoolMembers]: rows }))]) {
+    const got = await repo.schoolMembers.listByIdsInSchool('muc', ['sm:muc:u1', 'sm:buaa:u3', 'sm:muc:u2']);
+    assert.deepEqual(got.map(row => row._id).sort(), ['sm:muc:u1', 'sm:muc:u2']);
+    await assert.rejects(repo.transaction(tx => tx.schoolMembers.listByIdsInSchool('muc', ['sm:muc:u1'])), /事务内/);
+  }
+});

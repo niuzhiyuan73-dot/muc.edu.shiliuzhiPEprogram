@@ -118,8 +118,10 @@ Page(withDetailExperience({
         canLeadCollege: Boolean(result.permissions && result.permissions.canLeadCollege),
       });
       if (result.meet.status !== 'draft') {
-        await this.loadParticipation();
-        await this.loadResultIndex();
+        const tasks = [this.loadParticipation()];
+        // 报名期不可能有已发布成绩，跳过高成本的成绩元数据整表扫描。
+        if (result.meet.status !== 'registration') tasks.push(this.loadResultIndex());
+        await Promise.all(tasks);
       }
     } catch (err) {
       this.update({ loading: false, error: (err && err.message) || '加载失败' });

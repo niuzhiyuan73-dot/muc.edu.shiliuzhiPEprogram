@@ -484,7 +484,6 @@ test('P1-5: 整届软删除与项目取消拦截残留读写，removeMeetJudge �
   }, await ctxOf(repo, 'u_admin'));
   const meetId = created.data.meet.meetId;
   const admin = await ctxOf(repo, 'u_admin', meetId);
-  const member = await ctxOf(repo, 'u_s1', meetId);
 
   const sprint = meetEventKey(meetId, 'sprint-100m', 'male');
   const tug = meetEventKey(meetId, 'tug-of-war', 'mixed');
@@ -499,6 +498,7 @@ test('P1-5: 整届软删除与项目取消拦截残留读写，removeMeetJudge �
   assert.match(draftPool.message, /尚未发布/);
 
   await meetService.publishMeetRegistration(WINDOW, admin);
+  const member = await ctxOf(repo, 'u_s1', meetId);
   const e1 = await enroll(repo, meetId, admin, sprint, ['u_s1'], 'u_lead1');
   const e2 = await enroll(repo, meetId, admin, sprint, ['u_s3'], 'u_admin', 'c02');
   await schedule.saveMeetSession({ eventKey: sprint, round: 'final', index: 1, startAt: '2026-10-24 09:00', venue: '场' }, admin);

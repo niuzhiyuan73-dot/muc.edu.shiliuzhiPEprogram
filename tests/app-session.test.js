@@ -540,3 +540,20 @@ test('学校没有启用项目时仍取回校级会话，跳过协会档案请�
     else associationScope.resetAssociation();
   }
 });
+
+test('会话已带 collegeName 时不再追加 getSchoolMember，未切协会不重复刷新角色', async () => {
+  runtime.setDataSource(DATA_SOURCE.CLOUD);
+  cloudResults = {
+    getSchoolIdentitySession: { ok: true, data: sessionDto({ collegeName: '体育学院' }) },
+  };
+  const dto = await appConfig.loadSchoolSession();
+  assert.strictEqual(appSession.buildCompatUser(dto).college, '体育学院');
+  assert.deepStrictEqual(cloudActions, ['getSchoolIdentitySession']);
+
+  cloudActions = [];
+  appConfig.setUserInfo({ _id: 'u_3f2a', status: USER_STATUS.ACTIVE, role: ROLE.MEMBER });
+  appConfig.applyAssociation('pkb');
+  appConfig.setAssociation('pkb');
+  await appConfig.whenViewerRoleReady();
+  assert.deepStrictEqual(cloudActions, [], '重复设定同一协会不再白刷会话');
+});

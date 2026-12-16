@@ -212,12 +212,15 @@ async function touchCollegeScope(tx, { schoolId, meetId, collegeId, now }) {
 async function registrationSnapshot(ctx, event, userIds) {
   const scoped = ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId });
   // 【为什么这里要点读一次，而不是复用 ctx.meet】（2026-12-13 复核）
-  // 这份快照的用途是「事务外读到的 entriesRevision」，事务内要拿它判有没有人
-  // 在窗口里改过报名。ctx.meet 是**请求开头**读的那一份：只要同一个 ctx 服务
-  // 了不止一次写（并发用例 g3 就用一个 ctx 连做 20 次报名），它就会比实际旧，
+  // 这份快照的用途是「事务外读到的 entriesRevision / rosterRevision」，事务内要拿它判
+  // 有没有人在窗口里改过报名或名册。ctx.meet 是**请求开头**读的那一份：只要同一个 ctx
+  // 服务了不止一次写（并发用例 g3 就用一个 ctx 连做 20 次报名），它就会比实际旧，
   // 事务内比对恒定失配，用户拿到的是「报名或意向已变化，请刷新后重试」这种
   // 假冲突。这一读买的就是「快照时刻 = 本次调用时刻」，不能省。
-  const meet = await ctx.repo.sportsMeets.getById(ctx.meetId);
+  const [meet, school] = await Promise.all([
+    ctx.repo.sportsMeets.getById(ctx.meetId),
+    ctx.repo.schools.getById(ctx.schoolId),
+  ]);
   const personal = countsTowardPersonalQuota(event.entryForm);
   const cancelled = personal ? (meet?.cancelledPersonalEvents || []) : [];
   const keys = userIds.flatMap(userId => [
@@ -225,9 +228,12 @@ async function registrationSnapshot(ctx, event, userIds) {
     ...(personal ? [meetParticipantCounterKey(ctx.meetId, userId)] : []),
     ...cancelled.map(key => meetClaimKey(ctx.meetId, key, userId)),
   ]);
-  const [docs, interests] = await Promise.all([
+  const memberKeys = userIds.map(userId => schoolMemberKey(userId, ctx.schoolId));
+  const [docs, interests, users, members] = await Promise.all([
     scoped.sportsMeetParticipantClaims.listClaimsByIds(keys),
     scoped.sportsMeetInterests.listByProject(event._id),
+    ctx.repo.users.listByIds(userIds),
+    ctx.repo.schoolMembers.listByIdsInSchool(ctx.schoolId, memberKeys),
   ]);
   const cancelledUses = new Map();
   for (const doc of docs) {
@@ -236,9 +242,14 @@ async function registrationSnapshot(ctx, event, userIds) {
     }
   }
   return {
-    entriesRevision: Number(meet?.entriesRevision || 0), cancelled, cancelledUses,
+    entriesRevision: Number(meet?.entriesRevision || 0),
+    rosterRevision: Number(school?.rosterRevision || 0),
+    cancelled,
+    cancelledUses,
     byKey: new Map(docs.map(doc => [doc._id, doc])),
     interests: new Map(interests.map(doc => [doc.userId, doc])),
+    usersById: new Map(users.map(u => [u._id, u])),
+    membersByUserId: new Map(members.map(m => [m.userId, m])),
   };
 }
 
@@ -506,7 +517,15 @@ async function listMeetCollegeEvents(payload = {}, ctx) {
     };
   });
 
-  return ok({ collegeId, byAdmin: resolved.byAdmin, canProxy: canPublishMeetResult(ctx), items: rows });
+  return ok({
+    collegeId,
+    byAdmin: resolved.byAdmin,
+    canProxy: canPublishMeetResult(ctx),
+    canManage: canManageMeet(ctx),
+    meetStatus: ctx.meet.status,
+    registration: registrationWindow(ctx.meet, ctx.now),
+    items: rows,
+  });
 }
 
 /** 某项目组别的申请人（D14：只能从这里选人） */
@@ -604,6 +623,10 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
       || Number(meet.entriesRevision || 0) !== snapshot.entriesRevision) {
       return refused('报名或意向已变化，请刷新后重试');
     }
+    // 学籍/账号资格在事务外批读，事务内只比对校级名册版本锚点（freshMeetContext 已读 fresh.school，零额外读）。
+    if (Number((fresh.school && fresh.school.rosterRevision) || 0) !== snapshot.rosterRevision) {
+      return refused('名单成员资格已变化，请刷新后重试');
+    }
     const resolved = await resolveCollege(fresh, payload);
     if (!resolved.ok) return refused(resolved.message);
     const collegeId = resolved.collegeId;
@@ -619,8 +642,8 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
       : event.doc.group === 'female' ? GENDER.FEMALE : null;
     // 成员资格：必须本学院在册，且提交过意向（D14／D16）。
     for (const userId of userIds) {
-      const member = await tx.schoolMembers.getById(schoolMemberKey(userId, fresh.schoolId));
-      const user = await tx.users.getById(userId);
+      const member = snapshot.membersByUserId.get(userId);
+      const user = snapshot.usersById.get(userId);
       if (!member || member.status !== SCHOOL_MEMBER_STATUS.ACTIVE) return refused('名单包含非本校在册学生');
       if (!user || user.platformStatus !== 'active' || user.primarySchoolId !== fresh.schoolId) {
         return refused('名单包含账号已停用或已转校的学生');
@@ -803,7 +826,7 @@ async function withdrawMeetCollegeEntry(payload = {}, ctx) {
  * 由调用方在主事务提交后走 `markInterestsPending` 分批回写。这里的额度、
  * 声明与计数仍是原子事实。
  */
-async function releaseEntry(tx, ctx, entry, nextStatus) {
+async function releaseEntry(tx, ctx, entry, nextStatus, extra = null) {
   const userIds = entry.userIds || [];
   const quota = await quotaOf(tx, ctx.meetId, entry.eventKey, entry.collegeId);
   const event = await tx.sportsMeetEvents.getById(entry.eventKey);
@@ -816,7 +839,7 @@ async function releaseEntry(tx, ctx, entry, nextStatus) {
   await touchEvent(tx, entry.eventKey, { bumpEntries: true });
   const now = toIso(ctx.now);
   await tx.sportsMeetEntries.set(entry._id, {
-    ...entry, status: nextStatus, updatedAt: now,
+    ...entry, status: nextStatus, ...(extra || {}), updatedAt: now,
   });
 
   const wasApproved = entry.status === MEET_ENTRY_STATUS.APPROVED;
@@ -874,10 +897,10 @@ async function reviewMeetEntry(payload = {}, ctx) {
     const now = toIso(fresh.now);
     if (decision === 'reject') {
       released = { entryKey: entry._id, eventKey: entry.eventKey, userIds: Array.isArray(entry.userIds) ? [...entry.userIds] : [] };
-      await releaseEntry(tx, fresh, entry, MEET_ENTRY_STATUS.REJECTED);
-      const rejected = await tx.sportsMeetEntries.getById(key);
-      await tx.sportsMeetEntries.set(key, {
-        ...rejected, rejectReason: String(payload.reason || '').slice(0, 100), reviewedBy: fresh.actorId, reviewedAt: now,
+      await releaseEntry(tx, fresh, entry, MEET_ENTRY_STATUS.REJECTED, {
+        rejectReason: String(payload.reason || '').slice(0, 100),
+        reviewedBy: fresh.actorId,
+        reviewedAt: now,
       });
       return ok({ entryKey: key, status: MEET_ENTRY_STATUS.REJECTED });
     }
@@ -908,6 +931,12 @@ async function reviewMeetEntry(payload = {}, ctx) {
 /** 管理员开补报窗口（D27）：覆盖报名时间判断，仍由部长提交 */
 async function openMeetLateWindow(payload = {}, ctx) {
   if (!ctx.meetId) return refused('请指定运动会');
+  const openAt = String(payload.openAt || '').trim();
+  const closeAt = String(payload.closeAt || '').trim();
+  if (!openAt || !closeAt) return refused('请填写补报窗口的开始与结束时间');
+  if (!Number.isFinite(parseMeetTime(openAt)) || !Number.isFinite(parseMeetTime(closeAt))) return refused('请填写有效的补报开始与结束时间');
+  if (parseMeetTime(closeAt) <= parseMeetTime(openAt)) return refused('补报结束必须晚于开始');
+
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以开放补报');
@@ -917,12 +946,6 @@ async function openMeetLateWindow(payload = {}, ctx) {
     if (meet.status === MEET_STATUS.FINISHED || meet.status === MEET_STATUS.ARCHIVED) {
       return refused('运动会已结束，不能开放补报');
     }
-
-    const openAt = String(payload.openAt || '').trim();
-    const closeAt = String(payload.closeAt || '').trim();
-    if (!openAt || !closeAt) return refused('请填写补报窗口的开始与结束时间');
-    if (!Number.isFinite(parseMeetTime(openAt)) || !Number.isFinite(parseMeetTime(closeAt))) return refused('请填写有效的补报开始与结束时间');
-    if (parseMeetTime(closeAt) <= parseMeetTime(openAt)) return refused('补报结束必须晚于开始');
 
     const now = toIso(fresh.now);
     await tx.sportsMeets.set(fresh.meetId, {

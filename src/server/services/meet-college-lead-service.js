@@ -28,7 +28,8 @@ const {
   meetCollegeLeadKey, MEET_COLLEGE_LEAD_STATUS, normalizeCollegeLeadScopes,
 } = require('../../shared/utils/meet-scope.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
-const { canManageMeet, canLeadCollegeMeet, isActiveMeetLead } = require('./meet-permission.js');
+const { canManageMeet, canLeadCollegeMeet, isActiveMeetLead, isLocalActiveMember } = require('./meet-permission.js');
+const { loadColleges } = require('./college-directory.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
 
 // DTO 补 ok:true，与其余三域同形（见 meet-service.js 的说明）。
@@ -181,15 +182,17 @@ async function revokeMeetCollegeLead(payload = {}, ctx) {
 
 /** 本校全部学院部长（管理端用），附带学院名；只读、分页由页面负责。 */
 async function listMeetCollegeLeads(payload = {}, ctx) {
-  const fresh = await buildMeetContext({
-    repo: ctx.repo, actorId: ctx.actorId,
-    scope: { schoolId: ctx.schoolId, meetId: ctx.meetId }, now: ctx.now,
-  });
+  const fresh = ctx && ctx.school
+    ? ctx
+    : await buildMeetContext({
+      repo: ctx.repo, actorId: ctx.actorId,
+      scope: { schoolId: ctx.schoolId, meetId: ctx.meetId }, now: ctx.now,
+    });
   if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以查看学院部长名单');
 
   const [leads, colleges] = await Promise.all([
     ctx.repo.sportsMeetCollegeLeads.listBySchool(fresh.schoolId),
-    ctx.repo.colleges.listBySchool(fresh.schoolId),
+    loadColleges(fresh),
   ]);
   const nameOf = new Map(colleges.map((doc) => [doc.collegeId, doc.name]));
   const active = leads.filter((doc) => doc.schoolId === fresh.schoolId
@@ -226,19 +229,21 @@ async function listMeetCollegeLeads(payload = {}, ctx) {
  */
 async function getMyMeetCollegeLead(payload = {}, ctx) {
   if (!ctx.actorId) return ok({ collegeId: '', collegeName: '', message: '' });
-  const fresh = await buildMeetContext({
-    repo: ctx.repo, actorId: ctx.actorId,
-    scope: { schoolId: ctx.schoolId, meetId: ctx.meetId }, now: ctx.now,
-  });
-  const [leads, colleges] = await Promise.all([
-    ctx.repo.sportsMeetCollegeLeads.listBySchool(fresh.schoolId),
-    ctx.repo.colleges.listBySchool(fresh.schoolId),
-  ]);
-  // 与报名侧同一把尺子：授权记录有效还不够，账号得有效、本校在册、主校就是这里。
-  // 只比对 userId 会让转校后残留的授权继续点亮工作台入口。
-  const mine = leads.find((doc) => canLeadCollegeMeet(fresh, doc, doc.collegeId));
-  if (!mine) return ok({ collegeId: '', collegeName: '', message: '' });
+  const fresh = ctx && ctx.school
+    ? ctx
+    : await buildMeetContext({
+      repo: ctx.repo, actorId: ctx.actorId,
+      scope: { schoolId: ctx.schoolId, meetId: ctx.meetId }, now: ctx.now,
+    });
+  if (!isLocalActiveMember(fresh)) return ok({ collegeId: '', collegeName: '', message: '' });
+  const ownCollege = fresh.schoolMember && fresh.schoolMember.collegeId ? fresh.schoolMember.collegeId : '';
+  if (!ownCollege) return ok({ collegeId: '', collegeName: '', message: '' });
 
+  // 任命强制要求部长属于目标学院，直接按本人学院主键点读即可，非部长不再整表扫授权与学院目录。
+  const mine = await ctx.repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(fresh.schoolId, ownCollege));
+  if (!canLeadCollegeMeet(fresh, mine, ownCollege)) return ok({ collegeId: '', collegeName: '', message: '' });
+
+  const colleges = await loadColleges(fresh);
   const college = colleges.find((doc) => doc.collegeId === mine.collegeId);
   return ok({
     collegeId: mine.collegeId,

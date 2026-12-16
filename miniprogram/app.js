@@ -208,20 +208,21 @@ App({
       return this.globalData.association;
     }
 
+    let changed = false;
     if (target && target !== this.globalData.association) {
       try {
         // 用 applyAssociation 而非 setAssociation：这里要自己等角色重解落定（见下），
         // 不让 setAssociation 再甩一个不等的重解出去
         this.applyAssociation(target);
+        changed = true;
       } catch (err) {
         console.error('[app] 切换默认协会失败', err);
         return this.globalData.association;
       }
     }
 
-    // 协会定了之后按**新协会**重解本人角色，并显式等它落定——否则首屏读到的
-    // 还是 refreshSession 在切换前那个协会里解出的角色（见 refreshViewerRole）
-    await this.refreshViewerRole();
+    // 协会确实切换过才按新协会重解本人角色；未切换时复用 refreshSession 刚取回的会话，不再重拉一次。
+    if (changed) await this.refreshViewerRole();
     return this.globalData.association;
   },
 
@@ -237,9 +238,10 @@ App({
    * @throws {Error} 未知协会（由 association-scope 抛出）
    */
   setAssociation(id) {
+    const prev = this.globalData.association;
     const next = this.applyAssociation(id);
-    // 记录重解 Promise 供 whenViewerRoleReady() 等待；切换本身仍不阻塞。
-    if (this.globalData.userInfo) this._viewerRoleTask = this.refreshViewerRole();
+    // 只有真正切换了协会才重解本人角色，重复选择当前协会不再白刷会话。
+    if (next !== prev && this.globalData.userInfo) this._viewerRoleTask = this.refreshViewerRole();
     return next;
   },
 
@@ -337,7 +339,9 @@ App({
     const association = this.getAssociation() || defaultAssociationId() || LEGACY_ASSOCIATION_ID;
     const session = await identity.forSchoolIdentity({ schoolId, association }).getSchoolIdentitySession();
     if (!session || !session.user) return null;
-    if (session.associationEnabled === false) return { session, profile: null };
+    if (session.associationEnabled === false || typeof session.collegeName === 'string') {
+      return { session, profile: null };
+    }
     let profile = null;
     try {
       const result = await space.forScope({ schoolId, association }).getSchoolMember({ userId: session.user.userId });

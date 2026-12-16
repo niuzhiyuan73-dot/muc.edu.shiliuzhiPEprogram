@@ -167,7 +167,18 @@ async function createSchoolAssociation(payload = {}, ctx) {
   if (!ugc.ok) return ok(refused(ugc.message));
 
   const key = schoolAssociationKey({ schoolId: ctx.schoolId, association: value.id });
-  const existing = await ctx.repo.schoolAssociations.getById(key);
+  let existing = null;
+  let existingCustomCount = 0;
+  if (typeof ctx.repo.schoolAssociations.listBySchool === 'function') {
+    const allDocs = await ctx.repo.schoolAssociations.listBySchool(ctx.schoolId);
+    for (const doc of allDocs || []) {
+      if (!doc || doc.schoolId !== ctx.schoolId) continue;
+      if (doc._id === key || doc.association === value.id) existing = doc;
+      if (doc.origin === 'custom' || isCustomAssociationId(doc.association)) existingCustomCount += 1;
+    }
+  } else {
+    existing = await ctx.repo.schoolAssociations.getById(key);
+  }
   if (existing && existing.schoolId === ctx.schoolId) {
     if (existing.requestId === token) {
       const cfg = resolveAssociationConfig(value.id, existing, getBuiltinAssociation);
@@ -176,17 +187,8 @@ async function createSchoolAssociation(payload = {}, ctx) {
     }
     return ok(refused('项目标识已存在，请更换标识'));
   }
-
-  let existingCustomCount = 0;
-  if (typeof ctx.repo.schoolAssociations.listBySchool === 'function') {
-    const allDocs = await ctx.repo.schoolAssociations.listBySchool(ctx.schoolId);
-    existingCustomCount = (allDocs || []).filter(doc =>
-      doc && doc.schoolId === ctx.schoolId
-      && (doc.origin === 'custom' || isCustomAssociationId(doc.association)),
-    ).length;
-    if (existingCustomCount >= MAX_CUSTOM_ASSOCIATIONS_PER_SCHOOL) {
-      return ok(refused(`单校最多创建 ${MAX_CUSTOM_ASSOCIATIONS_PER_SCHOOL} 个自定义项目`));
-    }
+  if (existingCustomCount >= MAX_CUSTOM_ASSOCIATIONS_PER_SCHOOL) {
+    return ok(refused(`单校最多创建 ${MAX_CUSTOM_ASSOCIATIONS_PER_SCHOOL} 个自定义项目`));
   }
 
   const result = await ctx.repo.transaction(async (tx) => {
@@ -266,6 +268,27 @@ async function updateSchoolAssociation(payload = {}, ctx) {
   const id = String(payload.association || payload.id || '').trim();
   if (!isValidAssociationId(id)) return ok(refused('项目标识无效'));
 
+  const builtin = getBuiltinAssociation(id);
+  if (builtin) {
+    if (payload.engineType !== undefined || payload.sportType !== undefined) {
+      return ok(refused('内置协会的赛制引擎不可修改'));
+    }
+    if (payload.kind !== undefined
+      && payload.kind !== ASSOCIATION_KIND.ASSOCIATION && payload.kind !== ASSOCIATION_KIND.CUP_ONLY) {
+      return ok(refused('项目形态必须为 association 或 cup_only'));
+    }
+    if (payload.candidateSource !== undefined
+      && payload.candidateSource !== CANDIDATE_SOURCE.MEMBERSHIP && payload.candidateSource !== CANDIDATE_SOURCE.SCHOOL) {
+      return ok(refused('选人池来源无效'));
+    }
+    if (payload.sortOrder !== undefined) {
+      const sortOrder = Number(payload.sortOrder);
+      if (!Number.isInteger(sortOrder) || sortOrder < 0 || sortOrder > 9999) {
+        return ok(refused('排序值需为 0–9999 的整数'));
+      }
+    }
+  }
+
   const textPatch = {};
   for (const field of ['name', 'shortName', 'sportName']) {
     if (payload[field] !== undefined) textPatch[field] = String(payload[field] || '').trim();
@@ -275,7 +298,6 @@ async function updateSchoolAssociation(payload = {}, ctx) {
     if (!ugc.ok) return ok(refused(ugc.message));
   }
 
-  const builtin = getBuiltinAssociation(id);
   const key = schoolAssociationKey({ schoolId: ctx.schoolId, association: id });
 
   const result = await ctx.repo.transaction(async (tx) => {

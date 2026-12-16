@@ -40,7 +40,7 @@ const {
 const { freshMeetContext } = require('./meet-context.js');
 const { meetReadable, canManageMeet, canPublishMeetResult, isChiefJudge } = require('./meet-permission.js');
 
-const { unchanged, unchangedDoc, liveMeet, publishedRowsOf, touchScheduleRevision } = require('./meet-consistency.js');
+const { unchangedDoc, liveMeet, publishedRowsOf, touchScheduleRevision } = require('./meet-consistency.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
 
 // DTO 补 ok:true，与其余三域同形（见 meet-service.js 的说明）。
@@ -192,7 +192,8 @@ async function drawMeetHeats(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!liveMeet(fresh)) return refused('运动会不存在或已删除');
-    if (!await unchanged(tx, 'sportsMeetEvents', [event])) return refused('项目数据已变化，请刷新后重试');
+    const currentEvent = await unchangedDoc(tx, 'sportsMeetEvents', event);
+    if (!currentEvent) return refused('项目数据已变化，请刷新后重试');
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以抽签分组');
     const now = toIso(fresh.now);
 
@@ -243,7 +244,6 @@ async function drawMeetHeats(payload = {}, ctx) {
       }
     }
 
-    const currentEvent = await tx.sportsMeetEvents.getById(eventKey);
     await tx.sportsMeetEvents.set(eventKey, {
       ...currentEvent, revision: Number(currentEvent.revision || 0) + 1,
       heatDraw: { seed, heatCount, heatMode, heatCapacity, at: now },
@@ -338,10 +338,11 @@ async function advanceMeetEvent(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!liveMeet(fresh)) return refused('运动会不存在或已删除');
-    if (!await unchanged(tx, 'sportsMeetEvents', [event])) return refused('项目数据已变化，请刷新后重试');
+    // publishMeetResults 必调 touchEvent 递增 event.revision，一次 unchangedDoc 即覆盖并发预赛发布/更正。
+    const currentEvent = await unchangedDoc(tx, 'sportsMeetEvents', event);
+    if (!currentEvent) return refused('项目或预赛成绩已变化，请刷新后重试');
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以推进晋级');
     const now = toIso(fresh.now);
-    if (!await unchanged(tx, 'sportsMeetPublications', publications.filter(row => row.eventKey === eventKey))) return refused('预赛成绩已变化，请刷新后重试');
     const finalKey = meetSessionKey(fresh.meetId, eventKey, 'final', 1);
     const current = await tx.sportsMeetSessions.getById(finalKey);
     if (scores.some(row => row.sessionKey === finalKey)) return refused('决赛已有录分，不能重新晋级');
@@ -363,7 +364,6 @@ async function advanceMeetEvent(payload = {}, ctx) {
       createdAt: (current && current.createdAt) || now,
       updatedAt: now,
     });
-    const currentEvent = await tx.sportsMeetEvents.getById(eventKey);
     await tx.sportsMeetEvents.set(eventKey, {
       ...currentEvent, revision: Number(currentEvent.revision || 0) + 1,
       advanceResult: {
@@ -667,11 +667,11 @@ async function drawMeetBracket(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!liveMeet(fresh)) return refused('运动会不存在或已删除');
-    if (!await unchanged(tx, 'sportsMeetEvents', [event])) return refused('项目数据已变化，请刷新后重试');
+    const currentEvent = await unchangedDoc(tx, 'sportsMeetEvents', event);
+    if (!currentEvent) return refused('项目数据已变化，请刷新后重试');
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以编排赛制');
     const now = toIso(fresh.now);
 
-    const currentEvent = await tx.sportsMeetEvents.getById(eventKey);
     const pendingSessions = [];
     for (const match of matches) {
       const round = match.stage === 'group'

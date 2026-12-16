@@ -1,7 +1,8 @@
 const { parseMeetTime, isCalendarDate } = require('./meet-time.js');
 const {
-  unchanged, liveMeet, scheduleRevisionOf, touchScheduleRevision, updateMeetStandings,
+  unchangedDoc, liveMeet, scheduleRevisionOf, touchScheduleRevision, updateMeetStandings,
 } = require('./meet-consistency.js');
+const { loadColleges } = require('./college-directory.js');
 /**
  * 运动会：草稿、项目运行时配置与报名发布（B4）
  * ============================================================
@@ -365,10 +366,10 @@ async function setMeetEventProcedure(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以设置赛制');
-    if (!await unchanged(tx, 'sportsMeetEvents', [event])) return refused('项目数据已变化，请刷新后重试');
     const meet = fresh.meet;
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
-    const current = await tx.sportsMeetEvents.getById(eventKey);
+    const current = await unchangedDoc(tx, 'sportsMeetEvents', event);
+    if (!current) return refused('项目数据已变化，请刷新后重试');
     if (!isEventAlive(current) || current.meetId !== fresh.meetId) return refused('项目组别不存在或不属于本届运动会');
 
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
@@ -469,7 +470,7 @@ async function listMeetColleges(payload = {}, ctx) {
   if (!canPublishMeetResult(ctx)) return refused('只有校级管理员及以上或本届总裁判可以代报其他学院');
 
   const keyword = String(payload.keyword || '').trim();
-  const docs = await ctx.repo.colleges.listBySchool(ctx.schoolId);
+  const docs = await loadColleges(ctx);
   const items = docs
     .filter((doc) => doc.schoolId === ctx.schoolId && doc.status !== 'inactive')
     .filter((doc) => (keyword ? String(doc.name || '').includes(keyword) : true))
@@ -804,10 +805,12 @@ async function publishMeetRegistration(payload = {}, ctx) {
 
 /** 列表：草稿仅管理者可见；进行中置顶；支持名称/年份/状态/学院筛选与分页。 */
 async function listSportsMeets(payload = {}, ctx) {
-  const fresh = await buildMeetContext({
-    repo: ctx.repo, actorId: ctx.actorId,
-    scope: { schoolId: ctx.schoolId }, now: ctx.now,
-  });
+  const fresh = ctx && ctx.school
+    ? ctx
+    : await buildMeetContext({
+      repo: ctx.repo, actorId: ctx.actorId,
+      scope: { schoolId: ctx.schoolId }, now: ctx.now,
+    });
   if (!meetReadable(fresh)) return refused('请先登录');
 
   const keyword = String(payload.keyword || '').trim();
@@ -863,33 +866,42 @@ async function listSportsMeets(payload = {}, ctx) {
 
 /** 详情：草稿只有管理者能看；同时给出本届项目清单与我的权限标记。 */
 async function getSportsMeet(payload = {}, ctx) {
-  const fresh = await buildMeetContext({
-    repo: ctx.repo, actorId: ctx.actorId,
-    scope: { schoolId: ctx.schoolId, meetId: ctx.meetId || payload.meetId }, now: ctx.now,
-  });
+  const targetMeetId = String((ctx && ctx.meetId) || payload.meetId || '').trim();
+  const fresh = ctx && ctx.school
+    ? ctx
+    : await buildMeetContext({
+      repo: ctx.repo, actorId: ctx.actorId,
+      scope: { schoolId: ctx.schoolId, meetId: targetMeetId }, now: ctx.now,
+    });
   if (!meetReadable(fresh)) return refused('请先登录');
-  if (!fresh.meetId) return refused('请指定运动会');
+  const meetId = targetMeetId || fresh.meetId;
+  if (!meetId) return refused('请指定运动会');
 
-  const met = await ctx.repo.sportsMeets.getById(fresh.meetId);
+  const met = fresh.meet && fresh.meetId === meetId
+    ? fresh.meet
+    : await ctx.repo.sportsMeets.getById(meetId);
   if (!isAlive(met) || met.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
+  const detailCtx = fresh.meetId === meetId && fresh.meet === met
+    ? fresh
+    : { ...fresh, meetId, meet: met };
 
-  const canManage = canManageMeet(fresh);
+  const canManage = canManageMeet(detailCtx);
   if (met.status === MEET_STATUS.DRAFT && !canManage) return refused('运动会尚未发布');
 
-  const ownCollege = fresh.schoolMember ? fresh.schoolMember.collegeId : '';
+  const ownCollege = detailCtx.schoolMember ? detailCtx.schoolMember.collegeId : '';
   const lead = ownCollege
-    ? await ctx.repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(fresh.schoolId, ownCollege))
+    ? await ctx.repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(detailCtx.schoolId, ownCollege))
     : null;
   // 入口标记与报名侧同一把尺子：转校后残留的授权不能继续点亮学院工作台。
-  const collegeId = canLeadCollegeMeet(fresh, lead, ownCollege) ? ownCollege : '';
+  const collegeId = canLeadCollegeMeet(detailCtx, lead, ownCollege) ? ownCollege : '';
 
-  const events = await listEventsOf(ctx.repo, fresh);
+  const events = await listEventsOf(ctx.repo, detailCtx);
   if (canManage) {
     // 管理员要能一眼看到「这个项目收了多少人」：分组、派裁判、写总结都靠这个数。
     // 只数正式名单（approved），意向不占名额（D10）；待审单独给一个数，
     // 因为待审的人还没进名单、不能算进参赛人数。
     const entries = await ctx.repo
-      .forMeet({ schoolId: fresh.schoolId, meetId: fresh.meetId })
+      .forMeet({ schoolId: detailCtx.schoolId, meetId })
       .sportsMeetEntries.list();
     const counts = new Map();
     for (const doc of entries) {
@@ -908,11 +920,11 @@ async function getSportsMeet(payload = {}, ctx) {
 
   return ok({
     // registration 换成人话版（open / 文本时间），页面不必再自己比时间
-    meet: { ...meetSummary(met), registration: registrationView(met, fresh.now) },
+    meet: { ...meetSummary(met), registration: registrationView(met, detailCtx.now) },
     events,
     // canLeadCollege 决定「学院报名工作台」入口给谁看：部长与管理员，其他人不必看到
     permissions: { canManage, collegeId,
-      canLeadCollege: Boolean(collegeId) || canPublishMeetResult(fresh) },
+      canLeadCollege: Boolean(collegeId) || canPublishMeetResult(detailCtx) },
   });
 }
 

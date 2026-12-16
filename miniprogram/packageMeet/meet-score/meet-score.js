@@ -194,9 +194,9 @@ Page(withScoreDraftExperience({
       let result = await this.client().getMeetSessionScores({ sessionKey, judgeId });
       const judges = (result.session && result.session.judges) || [];
       if (this.data.canPublish && !judgeId && judges.length) {
-        const selfId = result.session && result.session.selfJudgeId;
-        if (selfId && judges.some(row => row.judgeId === selfId)) {
-          judgeId = selfId;
+        const picked = result.session && (result.session.selectedJudgeId || result.session.selfJudgeId);
+        if (picked && judges.some(row => row.judgeId === picked)) {
+          judgeId = picked;
         } else {
           judgeId = judges[0].judgeId;
           result = await this.client().getMeetSessionScores({ sessionKey, judgeId });

@@ -120,6 +120,7 @@ Page({
 
   onLoad(options = {}) {
     this.unloaded = false;
+    this.candidatesLoaded = false;
     this.update({
       schoolId: options.schoolId || session.getSchoolId() || 'muc',
       meetId: String(options.meetId || ''),
@@ -188,8 +189,9 @@ Page({
       const schedule = await this.client().getMeetSchedule({});
       let pool = this.data.assignPool || [];
       let judges = this.data.judges || [];
-      if (schedule.canManage) {
+      if (schedule.canManage && !this.candidatesLoaded) {
         const candidates = await this.client().listMeetJudgeCandidates({ keyword: this.data.assignKeyword });
+        this.candidatesLoaded = true;
         pool = candidates.items;
         judges = candidates.items;
         this.update({ assignHasMore: Boolean(candidates.hasMore) });
@@ -515,6 +517,7 @@ Page({
       const result = await this.client().listMeetJudgeCandidates({ keyword, offset: previous.length });
       if (this.unloaded || this.assignRequestId !== requestId
         || keyword !== this.data.assignKeyword) return undefined;
+      this.candidatesLoaded = true;
       const pool = previous.concat(result.items);
       const merged = new Map((this.data.judges || []).map((row) => [row.userId, row]));
       for (const row of result.items) merged.set(row.userId, row);

@@ -20,7 +20,7 @@
  */
 
 const {
-  listAssociationsForView, getAssociation, syncSchoolAssociationCatalog, defaultAssociationId,
+  listAssociationsForView, getAssociation, syncSchoolAssociationCatalog, defaultAssociationId, getCatalogSchoolId,
 } = require('../../shared/utils/associations.js');
 const { resetBranding, themeClassOf, themeStyleOf } = require('../../services/branding.js');
 const associationScope = require('../../services/association-scope.js');
@@ -92,7 +92,7 @@ Page({
    * 装载协会清单。本校取注册表，外校取演示协会；当前全局协会标为 active。
    * @returns {Promise<void>}
    */
-  async refresh() {
+  async refresh({ force = false } = {}) {
     try {
       const session = require('../../services/school-session.js');
       const schoolId = session.getSchoolId();
@@ -101,7 +101,7 @@ Page({
       const demo = runtime.isMockNow()
         ? require('../../services/school-demo.js').schoolAssociations(schoolId)
         : null;
-      if (!demo) {
+      if (!demo && (force || getCatalogSchoolId() !== schoolId)) {
         try {
           const identity = require('../../services/school-identity.js');
           const scopeId = currentId || defaultAssociationId() || 'pkb';
@@ -165,7 +165,7 @@ Page({
 
   /** 下拉刷新 */
   onPullDownRefresh() {
-    return this.refresh().then(() => wx.stopPullDownRefresh());
+    return this.refresh({ force: true }).then(() => wx.stopPullDownRefresh());
   },
 
   /** 点某个协会：先写全局当前协会，再进它的工作台（默认落在协会空间页签） */

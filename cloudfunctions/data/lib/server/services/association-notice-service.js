@@ -131,6 +131,7 @@ async function getAssociationNotice(payload = {}, ctx) {
 
 async function publishAssociationNotice(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以发布通知'));
   const validation = validateAnnouncement(payload);
   if (!validation.ok) return ok(refused(validation.firstError));
   const { title, content, category, pinned } = validation.draft;
@@ -170,6 +171,7 @@ async function publishAssociationNotice(payload = {}, ctx) {
 
 async function updateAssociationNotice(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以编辑通知'));
   if (typeof payload.noticeId !== 'string' || !payload.noticeId) return ok(refused('缺少通知编号'));
   const validation = validateAnnouncement(payload);
   if (!validation.ok) return ok(refused(validation.firstError));
@@ -204,6 +206,7 @@ async function updateAssociationNotice(payload = {}, ctx) {
 
 async function withdrawAssociationNotice(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以撤回通知'));
   if (typeof payload.noticeId !== 'string' || !payload.noticeId) return ok(refused('缺少通知编号'));
   if (!Number.isInteger(payload.expectedRevision) || payload.expectedRevision < 1) {
     return ok(refused('请刷新通知版本后重试'));

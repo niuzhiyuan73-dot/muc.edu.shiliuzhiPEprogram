@@ -181,7 +181,11 @@ Page({
         themeClass: currentThemeClass(),
         themeStyle: currentThemeStyle(),
       });
-      await this.loadLeadsData();
+      if (this.data.activeTab === 'leads') {
+        await this.loadLeadsData();
+      } else {
+        this._leadsLoaded = false;
+      }
       return undefined;
     } catch (err) {
       if (this.unloaded) return undefined;
@@ -231,6 +235,7 @@ Page({
         leadScopeMeet: currentLead ? currentScopes.includes('meet') : true,
         leadScopeCup: currentLead ? currentScopes.includes('cup') : true,
       });
+      this._leadsLoaded = true;
       await this.loadMemberCandidates(true);
     } catch (err) {
       if (this.unloaded) return;
@@ -246,6 +251,56 @@ Page({
         memberCursor: '',
         memberHasMore: false,
       });
+    }
+  },
+
+  async refreshLeadsOnly() {
+    if (!this.data.colleges || this.data.colleges.length === 0) {
+      return this.loadLeadsData();
+    }
+    this.setData({ leadsLoading: true, leadsError: '' });
+    try {
+      const leadRes = await this.meetClient().listMeetCollegeLeads({});
+      if (this.unloaded) return undefined;
+      const leadItems = ((leadRes && leadRes.items) || []).map((row) => ({
+        ...row,
+        scopesText: scopeTextOf(row.scopes),
+      }));
+      const leadByCollege = new Map(leadItems.map((row) => [row.collegeId, row]));
+      const enrichedColleges = (this.data.colleges || []).map((c) => {
+        const lead = leadByCollege.get(c.collegeId) || null;
+        return {
+          ...c,
+          lead,
+          leadSummary: lead ? `${lead.name || lead.userId}（${lead.scopesText}）` : '未任命',
+        };
+      });
+      const selectedCollegeId = this.data.selectedCollegeId && enrichedColleges.some(c => c.collegeId === this.data.selectedCollegeId)
+        ? this.data.selectedCollegeId
+        : (enrichedColleges[0] ? enrichedColleges[0].collegeId : '');
+      const pickedCollege = enrichedColleges.find(c => c.collegeId === selectedCollegeId) || null;
+      const currentLead = pickedCollege ? pickedCollege.lead : null;
+      const currentScopes = currentLead && Array.isArray(currentLead.scopes) && currentLead.scopes.length
+        ? currentLead.scopes : ['meet', 'cup'];
+      this.setData({
+        leadsLoading: false,
+        leadsError: '',
+        colleges: enrichedColleges,
+        leads: leadItems,
+        selectedCollegeId,
+        selectedCollegeName: pickedCollege ? pickedCollege.name : '',
+        currentLead,
+        leadScopeMeet: currentLead ? currentScopes.includes('meet') : true,
+        leadScopeCup: currentLead ? currentScopes.includes('cup') : true,
+      });
+      return undefined;
+    } catch (err) {
+      if (this.unloaded) return undefined;
+      this.setData({
+        leadsLoading: false,
+        leadsError: (err && err.message) || '学院与总领队数据加载失败，请重试',
+      });
+      return undefined;
     }
   },
 
@@ -289,6 +344,10 @@ Page({
   onSwitchTab(event) {
     const tab = event.currentTarget.dataset.tab === 'leads' ? 'leads' : 'projects';
     this.setData({ activeTab: tab, error: '', notice: '' });
+    if (tab === 'leads' && !this._leadsLoaded && this.data.canManage) {
+      return this.loadLeadsData();
+    }
+    return undefined;
   },
 
   onOpenCreate() {
@@ -574,7 +633,7 @@ Page({
       });
       if (this.unloaded) return undefined;
       this.setData({ busy: false, notice: '已保存学院总领队授权' });
-      await this.loadLeadsData();
+      await this.refreshLeadsOnly();
       return { ok: true };
     } catch (err) {
       if (this.unloaded) return undefined;
@@ -590,7 +649,7 @@ Page({
       await this.meetClient().revokeMeetCollegeLead({ collegeId: this.data.selectedCollegeId });
       if (this.unloaded) return undefined;
       this.setData({ busy: false, notice: '已撤销学院总领队授权' });
-      await this.loadLeadsData();
+      await this.refreshLeadsOnly();
       return { ok: true };
     } catch (err) {
       if (this.unloaded) return undefined;

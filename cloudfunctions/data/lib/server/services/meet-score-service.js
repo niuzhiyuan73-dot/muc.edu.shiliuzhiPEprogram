@@ -44,7 +44,7 @@ const {
 } = require('./meet-advance.js');
 const { matchesOf, roundNoOf } = require('./meet-advance-service.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
-const { collegeKey } = require('../../shared/utils/school.js');
+const { loadColleges } = require('./college-directory.js');
 const {
   updateMeetStandings, changedStandingCollegeCount, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment, canOfficiate,
 } = require('./meet-consistency.js');
@@ -209,20 +209,17 @@ function summarizeScores(entries, scores, judgeIds, eventKey, sessionKey) {
  * （listMeetPublishedResults）才按 D95 只显示昵称——两个口径分开，别混。
  */
 async function entryLabels(ctx, entries) {
-  const collegeIds = [...new Set(entries.map((doc) => doc.collegeId).filter(Boolean))];
   const userIds = [...new Set(entries.flatMap(
     (doc) => (Array.isArray(doc.userIds) ? doc.userIds : []),
   ))];
   const [colleges, users] = await Promise.all([
-    Promise.all(collegeIds.map((collegeId) => ctx.repo.colleges.getById(
-      collegeKey(ctx.schoolId, collegeId),
-    ))),
+    loadColleges(ctx),
     userIds.length ? ctx.repo.users.listByIds(userIds) : [],
   ]);
   const collegeName = new Map();
-  collegeIds.forEach((collegeId, index) => {
-    collegeName.set(collegeId, (colleges[index] && colleges[index].name) || collegeId);
-  });
+  for (const row of colleges) {
+    if (row && row.collegeId) collegeName.set(row.collegeId, row.name || row.collegeId);
+  }
   const memberName = new Map();
   for (const user of users) {
     memberName.set(user._id, user.realName || user.nickName || user._id);
@@ -266,25 +263,28 @@ async function getMeetSessionScores(payload = {}, ctx) {
   // 说清楚原因，别让裁判以为点错了场次。
   if (session.voidedAt) return refused('该场次已因重新抽签作废，请刷新后从任务列表进入新场次');
 
-  // 拿到 eventKey 之后才能收窄：本项目的场次 / 报名、本场次的成绩与裁判指派、
-  // 我在本届的全部指派。原来这五处都是「一届全部」，而一届的报名与成绩是
-  // 「项目 × 学院 × 名额 × 裁判」，上千条很常见。
-  const [event, sessions, entries, scores, myAssignments, sessionAssignments] = await Promise.all([
-    listAliveEvents(meetRepo.sportsMeetEvents),
-    meetRepo.sportsMeetSessions.listByProject(session.eventKey),
+  const isAdmin = canPublishMeetResult(ctx);
+  const selfJudgeId = canOfficiate(ctx, session, assignment) ? ctx.actorId : '';
+  // 拿到 eventKey 之后直接按项目读；管理员或本场在任裁判已确认资格，不再额外读同项目其余场次与全部个人指派。
+  const [doc, entries, scores, sessionAssignments, extraAuth] = await Promise.all([
+    meetRepo.sportsMeetEvents.getById(session.eventKey),
     meetRepo.sportsMeetEntries.listByProject(session.eventKey),
     meetRepo.sportsMeetScores.listBySession(sessionKey),
-    ctx.actorId ? meetRepo.sportsMeetJudgeAssignments.listByJudge(ctx.actorId) : Promise.resolve([]),
     meetRepo.sportsMeetJudgeAssignments.listBySession(sessionKey),
+    (!isAdmin && !selfJudgeId && ctx.actorId)
+      ? Promise.all([
+        meetRepo.sportsMeetSessions.listByProject(session.eventKey),
+        meetRepo.sportsMeetJudgeAssignments.listByJudge(ctx.actorId),
+      ])
+      : Promise.resolve(null),
   ]);
-  const doc = event.find((row) => row._id === session.eventKey);
-  if (!doc) return refused('项目组别不存在或已取消');
-  const isAdmin = canPublishMeetResult(ctx);
-  // 本项目有哪些场次：判「我被指派到本项目任一场次」用（连续几个项目同一批裁判
-  // 时不逐场指派，按项目内默认就是同一组人）。
-  const eventSessions = new Map(sessions.map(item => [item._id, item]));
-  const authorized = isAdmin || myAssignments.some(row =>
-    canOfficiate(ctx, eventSessions.get(row.sessionKey), row));
+  if (!isEventAlive(doc) || doc.meetId !== ctx.meetId) return refused('项目组别不存在或已取消');
+  let authorized = Boolean(isAdmin || selfJudgeId);
+  if (!authorized && extraAuth) {
+    const [sessions, myAssignments] = extraAuth;
+    const eventSessions = new Map(sessions.map(item => [item._id, item]));
+    authorized = myAssignments.some(row => canOfficiate(ctx, eventSessions.get(row.sessionKey), row));
+  }
   if (!authorized) {
     return ok({ session: { sessionKey, eventKey: session.eventKey }, items: [], canEnter: false });
   }
@@ -304,39 +304,6 @@ async function getMeetSessionScores(payload = {}, ctx) {
       canEnter: false,
     });
   }
-
-  const docEvent = doc;
-  // 预赛分组的场次只列本组的人：把全项目的人都摆到「预赛第 2 组」的录分页上，
-  // 裁判必然会录错行。没有 entryKeys 的场次（直接决赛）才是全项目。
-  const assigned = Array.isArray(session.entryKeys) && session.entryKeys.length > 0
-    ? new Set(session.entryKeys)
-    : null;
-  // 道次来自场次上的 lanes 映射（Q7）。没有道次的项目（长跑、田赛）记 0，
-  // 排序时排到最后，不影响录分。
-  const lanes = (session.lanes && typeof session.lanes === 'object') ? session.lanes : {};
-  const labels = await entryLabels(ctx, entries.filter(row => row.eventKey === session.eventKey));
-  const own = entries
-    .filter((doc) => doc.eventKey === session.eventKey && doc.status === 'approved'
-      && (assigned ? assigned.has(doc._id) : docEvent.rounds !== 'heat_final'))
-    .map((doc) => {
-      const mine = scores.find((row) => row.entryKey === doc._id
-        && row.sessionKey === sessionKey && row.judgeId === (isAdmin && payload.judgeId ? String(payload.judgeId) : ctx.actorId));
-      const label = labels.get(doc._id) || {};
-      return {
-        entryKey: doc._id,
-        collegeId: doc.collegeId,
-        // 学院名与学生姓名：录分页原先只显示 collegeId（「c01」），裁判在场上
-        // 根本对不出人。姓名取 realName||nickName——这是给执裁人的工作视图，
-        // 不是公开资料页（D95 的昵称口径只约束公开列表，见 listMeetPublishedResults）。
-        collegeName: label.collegeName || doc.collegeId,
-        memberText: label.memberText || '',
-        userIds: doc.userIds,
-        lane: Number(lanes[doc._id]) || 0,
-        myScore: mine ? { text: mine.rawText, state: mine.state } : null,
-      };
-    })
-    // 按道次排：裁判按道点名与记录，不按主键（主键顺序对现场毫无意义）
-    .sort((a, b) => (a.lane || 99) - (b.lane || 99));
 
   // 本场已选裁判（姓名版）：录分页要能看到这场有谁执裁。
   // 名单已经按本场次下推过，这里只需按人去重后点读姓名。
@@ -360,14 +327,50 @@ async function getMeetSessionScores(payload = {}, ctx) {
       judgeId, name: `${judgeNameById.get(judgeId) || judgeId}（已撤换）`, revoked: true,
     })),
   ];
-  const selfJudgeId = canOfficiate(ctx, session, assignment)
-    ? ctx.actorId : '';
+  const requestedJudgeId = isAdmin && payload.judgeId ? String(payload.judgeId) : '';
+  const selectedJudgeId = requestedJudgeId
+    || selfJudgeId
+    || (isAdmin && allJudgeIds.length > 0 ? allJudgeIds[0] : ctx.actorId);
+
+  const docEvent = doc;
+  // 预赛分组的场次只列本组的人：把全项目的人都摆到「预赛第 2 组」的录分页上，
+  // 裁判必然会录错行。没有 entryKeys 的场次（直接决赛）才是全项目。
+  const assigned = Array.isArray(session.entryKeys) && session.entryKeys.length > 0
+    ? new Set(session.entryKeys)
+    : null;
+  // 道次来自场次上的 lanes 映射（Q7）。没有道次的项目（长跑、田赛）记 0，
+  // 排序时排到最后，不影响录分。
+  const lanes = (session.lanes && typeof session.lanes === 'object') ? session.lanes : {};
+  const labels = await entryLabels(ctx, entries.filter(row => row.eventKey === session.eventKey));
+  const own = entries
+    .filter((doc) => doc.eventKey === session.eventKey && doc.status === 'approved'
+      && (assigned ? assigned.has(doc._id) : docEvent.rounds !== 'heat_final'))
+    .map((doc) => {
+      const mine = scores.find((row) => row.entryKey === doc._id
+        && row.sessionKey === sessionKey && row.judgeId === selectedJudgeId);
+      const label = labels.get(doc._id) || {};
+      return {
+        entryKey: doc._id,
+        collegeId: doc.collegeId,
+        // 学院名与学生姓名：录分页原先只显示 collegeId（「c01」），裁判在场上
+        // 根本对不出人。姓名取 realName||nickName——这是给执裁人的工作视图，
+        // 不是公开资料页（D95 的昵称口径只约束公开列表，见 listMeetPublishedResults）。
+        collegeName: label.collegeName || doc.collegeId,
+        memberText: label.memberText || '',
+        userIds: doc.userIds,
+        lane: Number(lanes[doc._id]) || 0,
+        myScore: mine ? { text: mine.rawText, state: mine.state } : null,
+      };
+    })
+    // 按道次排：裁判按道点名与记录，不按主键（主键顺序对现场毫无意义）
+    .sort((a, b) => (a.lane || 99) - (b.lane || 99));
 
   return ok({
     session: {
       sessionKey, eventKey: session.eventKey, round: session.round,
       startAt: session.startAt, venue: session.venue, judgeCount: activeIds.length,
       judges, selfJudgeId,
+      selectedJudgeId: (isAdmin || selfJudgeId) ? selectedJudgeId : '',
     },
     items: own,
     canEnter: isAdmin || Boolean(selfJudgeId),
@@ -962,7 +965,7 @@ async function publishMeetResults(payload = {}, ctx) {
  */
 async function getPublishedResults(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
-  const parent = await ctx.repo.sportsMeets.getById(ctx.meetId);
+  const parent = ctx.meet || await ctx.repo.sportsMeets.getById(ctx.meetId);
   if (!isAlive(parent) || parent.schoolId !== ctx.schoolId || (parent.status === 'draft' && !canManageMeet(ctx))) return refused('运动会不存在或尚未发布');
   const scope = scopeOf(ctx);
   const eventKey = String(payload.eventKey || '').trim();
@@ -1058,7 +1061,7 @@ async function listMeetPublishedResults(payload = {}, ctx) {
   const metadataOnly = Boolean(payload.metadataOnly);
 
   const [meet, events, publications, sessions, scopeRows] = await Promise.all([
-    ctx.repo.sportsMeets.getById(ctx.meetId),
+    ctx.meet ? Promise.resolve(ctx.meet) : ctx.repo.sportsMeets.getById(ctx.meetId),
     listAliveEvents(ctx.repo.forMeet(scope).sportsMeetEvents),
     ctx.repo.forMeet(scope).sportsMeetPublications.list(),
     metadataOnly ? Promise.resolve([]) : ctx.repo.forMeet(scope).sportsMeetSessions.list(),

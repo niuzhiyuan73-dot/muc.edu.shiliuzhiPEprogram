@@ -102,13 +102,11 @@ Page({
   async reload() {
     this.update({ loading: true, error: '' });
     try {
-      const [board, entries, meetDetail] = await Promise.all([
+      const [board, entries] = await Promise.all([
         this.client().listMeetCollegeEvents(this.scopePayload()),
         this.client().listMeetEntries(this.scopePayload()),
-        // 报名窗口状态：截止之后页面不能再写「可报名」，点了才被拒
-        this.client().getSportsMeet({ meetId: this.data.meetId }),
       ]);
-      const canManage = Boolean(meetDetail && meetDetail.permissions && meetDetail.permissions.canManage);
+      const canManage = Boolean(board.canManage);
       const canProxy = Boolean(board.canProxy || board.byAdmin || canManage);
       // 部长名单只有校级管理员能取；非管理员（含总裁判）不再发无权请求
       const leads = canManage
@@ -139,8 +137,8 @@ Page({
         canProxy,
         rows: board.items,
         entries: entries.items,
-        registrationClosed: Boolean(meetDetail.meet && meetDetail.meet.registration && !meetDetail.meet.registration.open
-          && meetDetail.meet.status !== 'draft'),
+        registrationClosed: Boolean(board.registration && !board.registration.open
+          && board.meetStatus !== 'draft'),
         leads: leadRows,
         currentLead,
         leadScopeMeet: currentLead ? currentLead.scopes.includes('meet') : true,

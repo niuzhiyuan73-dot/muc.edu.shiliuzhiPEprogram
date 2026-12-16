@@ -181,7 +181,11 @@ test('总裁判从服务数据获得代录裁判名单，并可按裁判切换�
     }),
     getMeetSessionScores: async (payload) => {
       scoreCalls.push(payload);
-      return { session: { eventKey: 'event-1', judges }, items: [], canEnter: true };
+      return {
+        session: { eventKey: 'event-1', judges, ...(payload.judgeId ? {} : { selectedJudgeId: 'judge-1' }) },
+        items: [],
+        canEnter: true,
+      };
     },
     listMeetEventSessions: async () => ({ items: [] }),
   });
@@ -196,13 +200,12 @@ test('总裁判从服务数据获得代录裁判名单，并可按裁判切换�
   assert.equal(page.data.scoringJudgeIndex, 0);
   assert.deepEqual(scoreCalls, [
     { sessionKey: 'session-1', judgeId: '' },
-    { sessionKey: 'session-1', judgeId: 'judge-1' },
   ]);
 
   await page.onPickScoringJudge({ detail: { value: '1' } });
   assert.equal(page.data.scoringJudgeId, 'judge-2');
   assert.equal(page.data.scoringJudgeIndex, 1);
-  assert.deepEqual(scoreCalls[2], { sessionKey: 'session-1', judgeId: 'judge-2' });
+  assert.deepEqual(scoreCalls[1], { sessionKey: 'session-1', judgeId: 'judge-2' });
 });
 
 test('详情页四个跨校入口编码传递学校范围', async () => withWx(async ({ navigations }) => {
@@ -238,7 +241,10 @@ test('跨校目标页优先采用 options.schoolId，并用该范围请求服务
     listSportsEventTemplates: async () => ({ items: [], categories: [] }),
     getSportsMeet: async () => ({ meet: { status: 'draft', registration: { open: true } }, events: [] }),
     getMeetSchedule: async () => ({ items: [], canManage: false }),
-    listMeetCollegeEvents: async () => ({ collegeId: 'college-1', items: [], byAdmin: false }),
+    listMeetCollegeEvents: async () => ({
+      collegeId: 'college-1', items: [], byAdmin: false,
+      canManage: false, meetStatus: 'registration', registration: { open: true },
+    }),
     listMeetEntries: async () => ({ items: [] }),
     listMeetCollegeLeads: async () => ({ items: [] }),
   };
@@ -252,7 +258,7 @@ test('跨校目标页优先采用 options.schoolId，并用该范围请求服务
   try {
     const cases = [
       { name: 'meet-schedule', options: {}, expected: ['getMeetSchedule'] },
-      { name: 'meet-college', options: {}, expected: ['listMeetCollegeEvents', 'listMeetEntries', 'getSportsMeet'] },
+      { name: 'meet-college', options: {}, expected: ['listMeetCollegeEvents', 'listMeetEntries'] },
       { name: 'meet-setup', options: { step: '1' }, expected: ['getSportsMeet', 'listSportsEventTemplates'] },
       { name: 'meet-setup', options: {}, expected: ['getSportsMeet', 'listSportsEventTemplates'] },
     ];

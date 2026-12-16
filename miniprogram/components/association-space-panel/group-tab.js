@@ -5,6 +5,39 @@ module.exports = {
      * 分组页签
      * ============================================================ */
 
+    /** 懒加载并局部刷新小组列表 */
+    loadGroups() {
+      if (!this.api) return Promise.resolve(false);
+      this.groupLoaded = true;
+      const seq = this.groupSeq = (this.groupSeq || 0) + 1;
+      const stale = () => this.destroyed || seq !== this.groupSeq;
+      this._groupDeniedMessage = '';
+      this._groupFetchError = '';
+      return this.api.listAssociationGroups({ limit: 50 })
+        .then((result) => {
+          if (stale()) return true;
+          const failed = !result || !result.ok;
+          this._groupDeniedMessage = failed ? ((result && result.message) || '协会空间仅对本校在册会员与管理者开放') : '';
+          this._groupFetchError = '';
+          if (failed) {
+            this.setData({ groups: [], canManage: false });
+            return false;
+          }
+          this.setData({
+            groups: (result.groups || []).map((row) => this.describeGroup(row)),
+            canManage: result.canManage === undefined ? this.data.canManage : Boolean(result.canManage),
+          });
+          return true;
+        })
+        .catch((err) => {
+          if (stale()) return false;
+          this._groupDeniedMessage = '';
+          this._groupFetchError = (err && err.message) || '小组加载失败';
+          this.setData({ error: this._groupFetchError });
+          return false;
+        });
+    },
+
     onToggleCreate() {
       if (!this.data.canManage || this.data.groupBusy) return undefined;
       const open = !this.data.showCreate;
@@ -54,10 +87,10 @@ module.exports = {
         this.setData({ error: '小组名称请填 2 到 30 个字' });
         return undefined;
       }
-      return this.write(() => this.api.updateAssociationGroup({
+      return this.writeSub(() => this.api.updateAssociationGroup({
         groupId, name, description: this.data.groupForm.description || '',
         expectedRevision: this.data.editRevision,
-      }), '小组已更新').then(saved => {
+      }), '小组已更新', () => this.loadGroups()).then(saved => {
         if (saved) this.setData({ editingId: '' });
       });
     },
@@ -206,10 +239,10 @@ module.exports = {
         return undefined;
       }
       this.requestId = this.requestId || `ag_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-      return this.write(() => this.api.createAssociationGroup({
+      return this.writeSub(() => this.api.createAssociationGroup({
         requestId: this.requestId, name, description: this.data.groupForm.description || '',
         memberIds: this.data.selectedMemberIds.slice(),
-      }), '小组已创建');
+      }), '小组已创建', () => this.loadGroups());
     },
 
     /** 展开/收起某个小组的成员名册（点第二次收起，不再请求） */
@@ -244,14 +277,14 @@ module.exports = {
     onLeaveGroup(event) {
       const groupId = event.currentTarget.dataset.groupid;
       if (!groupId || this.data.groupBusy) return undefined;
-      return this.write(() => this.api.leaveAssociationGroup({ groupId }), '已退出小组');
+      return this.writeSub(() => this.api.leaveAssociationGroup({ groupId }), '已退出小组', () => this.loadGroups());
     },
 
     onRemoveMember(event) {
       const { groupid: groupId, userid: userId } = event.currentTarget.dataset;
       if (!this.data.canManage || !groupId || !userId || this.data.groupBusy) return undefined;
-      // write 成功后会 refresh 首屏；名册此刻可能已被收起，按需再展开并重拉。
-      return this.write(() => this.api.removeAssociationGroupMember({ groupId, userId }), '已移出该成员')
+      return this.writeSub(() => this.api.removeAssociationGroupMember({ groupId, userId }), '已移出该成员',
+        () => this.loadGroups())
         .then(saved => (saved && this.data.openGroupId === groupId ? this.loadGroupDetail(groupId) : undefined));
     },
 
@@ -259,7 +292,8 @@ module.exports = {
       const groupId = event.currentTarget.dataset.groupid;
       const revision = event.currentTarget.dataset.revision;
       if (!groupId || this.data.groupBusy) return undefined;
-      return this.write(() => this.api.archiveAssociationGroup({ groupId, expectedRevision: revision }), '小组已归档');
+      return this.writeSub(() => this.api.archiveAssociationGroup({ groupId, expectedRevision: revision }),
+        '小组已归档', () => this.loadGroups());
     },
 
     /**
@@ -295,8 +329,8 @@ module.exports = {
       return this.confirmAction('删除后小组与成员关系不再有效，历史活动记录保留。确定删除吗？')
         .then((confirmed) => {
           if (!confirmed || this.destroyed) return undefined;
-          return this.write(() => this.api.deleteAssociationGroup({ groupId, expectedRevision: revision }),
-            '小组已删除').then(saved => {
+          return this.writeSub(() => this.api.deleteAssociationGroup({ groupId, expectedRevision: revision }),
+            '小组已删除', () => this.loadGroups()).then(saved => {
             if (!saved) return undefined;
             // 组已经没了：展开的名单与编辑态一起收掉，否则它们还指着一个查无此物的组
             return this.setData({ openGroupId: '', detailMembers: [], editingId: '' });

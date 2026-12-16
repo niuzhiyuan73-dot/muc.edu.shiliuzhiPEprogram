@@ -21,30 +21,36 @@ module.exports = {
 
     /** 首屏（默认页签）与切回时按当前筛选拉第一页 */
     loadTrainings() {
-      if (!this.api) return Promise.resolve();
+      if (!this.api) return Promise.resolve(false);
       this.trainingLoaded = true;
       // 请求序号：快速切筛选时旧响应不得覆盖新列表（否则高亮「已结束」、
       // 列表却是「进行中」，游标也随之错位）。与成员页签同一写法。
       const seq = this.trainingSeq = (this.trainingSeq || 0) + 1;
       const stale = () => seq !== this.trainingSeq;
+      this._trainingDeniedMessage = '';
+      this._trainingFetchError = '';
       this.setData({ trainingLoading: true, trainingError: '' });
       return this.api.listTrainings({ state: this.data.trainingFilter, limit: TRAINING_PAGE })
         .then((result) => {
           if (stale()) return true;
-          const failed = !result.ok;
+          const failed = !result || !result.ok;
+          this._trainingDeniedMessage = failed ? ((result && result.message) || '没有读取协会空间的权限') : '';
+          this._trainingFetchError = '';
           this.setData({
             trainingLoading: false,
-            trainingError: failed ? (result.message || '训练加载失败') : '',
+            trainingError: failed ? (result?.message || '训练加载失败') : '',
             trainings: failed ? [] : (result.trainings || []).map((row) => this.describeTraining(row)),
             trainingCursor: failed ? '' : (result.nextCursor || ''),
             trainingHasMore: failed ? false : Boolean(result.hasMore),
-            canManage: result.canManage === undefined ? this.data.canManage : Boolean(result.canManage),
+            canManage: result?.canManage === undefined ? this.data.canManage : Boolean(result.canManage),
           });
           return !failed;
         })
         .catch((err) => {
           if (stale()) return false;
-          this.setData({ trainingLoading: false, trainingError: err.message || '训练加载失败' });
+          this._trainingDeniedMessage = '';
+          this._trainingFetchError = (err && err.message) || '训练加载失败';
+          this.setData({ trainingLoading: false, trainingError: this._trainingFetchError });
           return false;
         });
     },
@@ -135,6 +141,14 @@ module.exports = {
         error: '',
         notice: '',
       });
+      if (open && !this.groupLoaded && typeof this.loadGroups === 'function') {
+        return this.loadGroups().then((loaded) => {
+          if (loaded && !this.destroyed && this.data.showTrainingCreate) {
+            this.setData({ audienceGroups: this.buildAudienceOptions(this.data.trainingAudience) });
+          }
+        });
+      }
+      return undefined;
     },
 
     onTrainingField(event) {
@@ -238,7 +252,7 @@ module.exports = {
       const start = beijingParts(row.startAt);
       const end = beijingParts(row.endAt);
       const selected = (row.audienceMode === 'groups' ? row.audienceGroupIds : []) || [];
-      return this.setData({
+      this.setData({
         editingTrainingId: trainingId,
         trainingEditRevision: revision,
         showTrainingCreate: false,
@@ -253,6 +267,14 @@ module.exports = {
         error: '',
         notice: '',
       });
+      if (!this.groupLoaded && typeof this.loadGroups === 'function') {
+        return this.loadGroups().then((loaded) => {
+          if (loaded && !this.destroyed && this.data.editingTrainingId === trainingId) {
+            this.setData({ audienceGroups: this.buildAudienceOptions(this.data.trainingAudience) });
+          }
+        });
+      }
+      return undefined;
     },
 
     onSaveTrainingEdit() {

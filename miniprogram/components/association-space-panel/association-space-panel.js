@@ -38,7 +38,6 @@ const SUB_TABS = [
 ];
 const DEFAULT_SUB = 'training';
 const isKnownSub = (key) => SUB_TABS.some((def) => def.key === key);
-const PICK_POOL = 50;
 
 const pad2 = (value) => String(value).padStart(2, '0');
 Component({
@@ -204,6 +203,7 @@ Component({
       this.destroyed = true;
       this.loadSeq = (this.loadSeq || 0) + 1;
       this.rosterSeq = (this.rosterSeq || 0) + 1;
+      this.groupSeq = (this.groupSeq || 0) + 1;
       this.groupDetailSeq = (this.groupDetailSeq || 0) + 1;
       this.trainingDetailSeq = (this.trainingDetailSeq || 0) + 1;
       this.memberSeq = (this.memberSeq || 0) + 1;
@@ -240,6 +240,11 @@ Component({
     },
 
     onPullDownRefresh() {
+      const active = this.data.activeSub || DEFAULT_SUB;
+      if (active !== 'group') this.groupLoaded = false;
+      if (active !== 'notice') this.noticeLoaded = false;
+      if (active !== 'member') this.memberLoaded = false;
+      if (active !== 'training') this.trainingLoaded = false;
       return this.refresh().then(() => this.refreshOpenTrainingDetail()).finally(() => wx.stopPullDownRefresh());
     },
 
@@ -263,71 +268,86 @@ Component({
       return rest ? `${schoolName}·${rest}` : schoolName;
     },
 
-    /** 装载首屏：学校名 + 分组列表 + 成员名录（供成员页签与建组选人共用） */
+    /** 装载当前激活页签与学校标题（按需懒加载其余页签，首屏不再预拉无关名录与分组） */
     async refresh() {
       const seq = this.loadSeq = (this.loadSeq || 0) + 1;
       try {
         const scope = this.scopeKey();
         this.api = space.forScope(scope);
-        const sessionApi = identity.forSchoolIdentity(scope);
         this.scope = scope;
 
-        let schoolName = '';
-        try {
-          const directory = await sessionApi.getSchoolDirectory();
-          if (this.destroyed || seq !== this.loadSeq) return;
-          const found = directory && directory.ok && (directory.schools || []).find((row) => row.schoolId === scope.schoolId);
-          if (found) schoolName = found.shortName || found.name || '';
-          this.colleges = (directory && directory.colleges) || [];
-        } catch (err) {
-          if (this.destroyed || seq !== this.loadSeq) return;
-          console.error('[space] 学校目录读取失败', err);
-        }
-        // 演示简称只在 mock 数据源下兜底；云端模式读不到就留空，不拿演示数据冒充。
-        schoolName = schoolName || (isMockNow()
-          ? require('../../services/school-demo.js').schoolShortName(scope.schoolId) : '');
-        const associationName = this.resolveAssociationName(scope.association);
+        const schoolNames = this._schoolNameById || (this._schoolNameById = {});
+        const readSchoolName = async () => {
+          if (Object.prototype.hasOwnProperty.call(schoolNames, scope.schoolId)) {
+            return schoolNames[scope.schoolId];
+          }
+          let resolved = '';
+          try {
+            const directory = await identity.forSchoolIdentity(scope).getSchoolDirectory();
+            if (this.destroyed || seq !== this.loadSeq) return '';
+            const found = directory && directory.ok && (directory.schools || []).find((row) => row.schoolId === scope.schoolId);
+            if (found) resolved = found.shortName || found.name || '';
+          } catch (err) {
+            if (this.destroyed || seq !== this.loadSeq) return '';
+            console.error('[space] 学校目录读取失败', err);
+          }
+          // 演示简称只在 mock 数据源下兜底；云端模式读不到就留空，不拿演示数据冒充。
+          resolved = resolved || (isMockNow()
+            ? require('../../services/school-demo.js').schoolShortName(scope.schoolId) : '');
+          schoolNames[scope.schoolId] = resolved;
+          return resolved;
+        };
 
-        const [groupResult, memberResult] = await Promise.all([
-          this.api.listAssociationGroups({ limit: 50 }),
-          this.api.listAssociationMembers({ limit: PICK_POOL }),
-        ]);
+        const activeSub = this.data.activeSub || DEFAULT_SUB;
+        const fetchActive = () => {
+          if (activeSub === 'group') return this.loadGroups();
+          if (activeSub === 'notice') return this.loadNotices();
+          if (activeSub === 'member') {
+            this.memberLoaded = true;
+            return this.loadMembers();
+          }
+          return this.loadTrainings();
+        };
+
+        const associationName = this.resolveAssociationName(scope.association);
+        const [schoolName, mainOk] = await Promise.all([readSchoolName(), fetchActive()]);
         if (this.destroyed || seq !== this.loadSeq) return undefined;
         this.loaded = true;
-        // listAssociationGroups 的 ok:false 只出现在权限判定处（其余失败都抛异常，
-        // 走下面的 catch）。因此这里能确定是「没有读取权」，而非加载故障。
-        const denied = !groupResult.ok;
-        const rosterRows = denied ? [] : (memberResult.members || []).map((row) => this.describeMember(row));
-        const selected = denied ? [] : this.data.selectedMemberIds.slice();
-        this.rememberMemberNames(rosterRows);
+
+        let deniedMsg = '';
+        let fetchErr = '';
+        if (!mainOk) {
+          if (activeSub === 'group') {
+            deniedMsg = this._groupDeniedMessage;
+            fetchErr = this._groupFetchError;
+          } else if (activeSub === 'notice') {
+            deniedMsg = this._noticeDeniedMessage;
+            fetchErr = this._noticeFetchError;
+          } else if (activeSub === 'member') {
+            deniedMsg = this._memberDeniedMessage;
+            fetchErr = this._memberFetchError;
+          } else {
+            deniedMsg = this._trainingDeniedMessage;
+            fetchErr = this._trainingFetchError;
+          }
+        }
+        if (!mainOk && fetchErr && !deniedMsg) {
+          throw new Error(fetchErr);
+        }
+        const denied = Boolean(!mainOk && deniedMsg);
         this.setData({
           loading: false,
           loadError: '',
           error: '',
           noAccess: denied,
-          noAccessNote: denied
-            ? (groupResult.message || '协会空间仅对本校在册会员与管理者开放')
-            : '',
+          noAccessNote: denied ? deniedMsg : '',
           canGoIdentity: denied,
           spaceTitle: this.composeTitle(schoolName, associationName),
           themeClass: currentThemeClass(),
-          groups: denied ? [] : (groupResult.groups || []).map((row) => this.describeGroup(row)),
-          canManage: denied ? false : Boolean(groupResult.canManage),
-          roster: this.markPicked(rosterRows, selected),
-          selectedMembers: this.selectedRowsOf(selected),
-          // 重新装载后选人区回到「无关键词的第一页」：搜索词不跨次保留，
-          // 免得下次点开表单时列表是筛过的、却看不出筛了什么
-          groupKeyword: '',
-          groupLoading: false,
-          groupCursor: denied ? '' : (memberResult.nextCursor || ''),
-          groupHasMore: denied ? false : Boolean(memberResult.hasMore),
-          groupEmptyNote: '',
+          ...(denied ? { canManage: false, groups: [], roster: [], trainings: [], notices: [], members: [] } : {}),
         });
-        // 无权限时不再往下拉数据——训练 / 通知同样是同一道准入线，拉了也是空。
         if (denied) return undefined;
         this.applyKeyword(this.data.keyword);
-        // 训练是默认页签，首屏就得渲染出来；通知按需在首次切过去时再拉。
-        await this.loadTrainings();
       } catch (err) {
         // 与成功分支同一道守卫：旧请求的失败也不能盖掉后一次成功的装载。
         if (this.destroyed || seq !== this.loadSeq) return undefined;
@@ -388,7 +408,8 @@ Component({
         error: '',
       });
       if (sub !== 'training') this.clearTrainingDetailTimer();
-      // 成员 / 通知首次展开时才拉第一页；挂过之后保留状态，来回切不重拉。
+      // 分组 / 成员 / 通知首次展开时才拉第一页；挂过之后保留状态，来回切不重拉。
+      if (sub === 'group' && !this.groupLoaded) return this.loadGroups();
       if (sub === 'member' && !this.memberLoaded) {
         this.memberLoaded = true;
         return this.loadMembers();

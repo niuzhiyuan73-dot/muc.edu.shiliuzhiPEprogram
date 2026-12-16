@@ -40,8 +40,8 @@ const {
 } = require('../../shared/services/association-audience.js');
 const { GROUP_MEMBER_STATUS } = require('./association-group-service.js');
 const {
-  schoolKey, belongsToSchoolScope, associationTrainingKey, trainingRegistrationKey,
-  associationGroupMemberKey,
+  schoolKey, schoolMemberKey, belongsToSchoolScope, associationTrainingKey, trainingRegistrationKey,
+  associationGroupMemberKey, SCHOOL_MEMBER_STATUS, PLATFORM_STATUS,
 } = require('../../shared/utils/school.js');
 const {
   TRAINING_STATUS, TRAINING_STATUS_LABEL, TRAINING_SIGNUP_STATUS,
@@ -94,12 +94,6 @@ const displayName = actor => (actor ? (actor.nickName || actor.realName || actor
 
 const freshContext = (tx, ctx) => buildSchoolContext({
   repo: tx, actorId: ctx.actorId,
-  scope: { schoolId: ctx.schoolId, association: ctx.association }, now: ctx.now,
-});
-
-/** 事务内为**任意用户**（不只是当前登录人）重建上下文，用于校验目标会员的资格。 */
-const contextFor = (tx, ctx, actorId) => buildSchoolContext({
-  repo: tx, actorId,
   scope: { schoolId: ctx.schoolId, association: ctx.association }, now: ctx.now,
 });
 
@@ -221,13 +215,18 @@ function myRegistrationDTO(reg) {
 
 /* --------------------------------------------------- 小组成员关系的读写 */
 
-/** 事务外：列某人当前 active 的小组 ID（用于详情页算报名资格说明） */
-async function activeGroupIdsOf(repo, ctx, userId) {
+/** 事务外：按限组目标批读关系与未删小组（仅用于 audienceMode === 'groups' 时算报名资格说明） */
+async function hasEligibleGroupForAudience(repo, ctx, userId, audienceGroupIds) {
+  if (!userId || !Array.isArray(audienceGroupIds) || audienceGroupIds.length === 0) return false;
   const scoped = repo.forScope(ctx);
-  const rows = await scoped.associationGroupMembers.listByUser(userId);
-  const groups = await Promise.all([...new Set(rows.map(row => row.groupId))].map(id => scoped.associationGroups.getById(id)));
-  const available = new Set(groups.filter(row => row && row.status !== 'deleted').map(row => row._id));
-  return rows.filter(row => row.status === GROUP_MEMBER_STATUS.ACTIVE && available.has(row.groupId)).map(row => row.groupId);
+  const relKeys = audienceGroupIds.map(groupId => associationGroupMemberKey(groupId, userId, ctx));
+  const rels = await scoped.associationGroupMembers.listByIds(relKeys);
+  const activeGroupIds = (rels || [])
+    .filter(rel => rel && rel.status === GROUP_MEMBER_STATUS.ACTIVE)
+    .map(rel => rel.groupId);
+  if (activeGroupIds.length === 0) return false;
+  const groups = await scoped.associationGroups.listByIds(activeGroupIds);
+  return (groups || []).some(group => group && group.status !== 'deleted');
 }
 
 /**
@@ -266,60 +265,23 @@ async function listTrainings(payload = {}, ctx) {
   const limit = Number.isInteger(payload.limit) && payload.limit > 0
     ? Math.min(payload.limit, TRAINING_LIST_MAX) : TRAINING_LIST_LIMIT;
   const after = typeof payload.cursor === 'string' ? payload.cursor : '';
-  if (!payload.state) {
-    let pageResult;
-    try {
-      pageResult = await ctx.repo.forScope(ctx).associationTrainings.listPage({ cursor: after, limit });
-    } catch (err) {
-      if (err && err.code === 'INVALID_CURSOR') {
-        return ok({ ok: false, trainings: [], canManage, nextCursor: '', hasMore: false, message: err.message });
-      }
-      throw err;
+  const state = typeof payload.state === 'string' ? payload.state : '';
+  let pageResult;
+  try {
+    pageResult = await ctx.repo.forScope(ctx).associationTrainings.listPage({
+      state,
+      nowIso: iso(ctx.now),
+      cursor: after,
+      limit,
+    });
+  } catch (err) {
+    if (err && err.code === 'INVALID_CURSOR') {
+      return ok({ ok: false, trainings: [], canManage, nextCursor: '', hasMore: false, message: err.message });
     }
-    const page = (pageResult.rows || []).filter(isTrainingDoc);
-    return ok({ ok: true, canManage, hasMore: Boolean(pageResult.hasMore), nextCursor: pageResult.nextCursor || '',
-      trainings: page.map(row => trainingSummary(row, nowMs)), message: '' });
+    throw err;
   }
-  let rows = (await ctx.repo.forScope(ctx).associationTrainings.list()).filter(isTrainingDoc);
-  if (typeof payload.state === 'string' && payload.state) {
-    rows = rows.filter(row => trainingState(row, nowMs) === payload.state);
-  }
-
-  // 按开始时间升序（最近的排前，过往沉底），同刻按 ID 稳定排序，游标可复现。
-  const sorted = rows.slice().sort((a, b) => {
-    const sa = Date.parse(a.startAt);
-    const sb = Date.parse(b.startAt);
-    if (sa !== sb) return sa - sb;
-    return a._id < b._id ? -1 : 1;
-  });
-  let start = 0;
-  if (after) {
-    if (after.length > 2048) {
-      return ok({ ok: false, trainings: [], canManage, nextCursor: '', hasMore: false, message: '训练分页游标无效，请刷新重试' });
-    }
-    const parts = after.split('|');
-    let decoded;
-    try {
-      decoded = parts.length === 2 ? parts.map(decodeURIComponent) : null;
-    } catch (_) {
-      decoded = null;
-    }
-    if (!decoded || !decoded[1]) {
-      return ok({ ok: false, trainings: [], canManage, nextCursor: '', hasMore: false, message: '训练分页游标无效，请刷新重试' });
-    }
-    const [startAt, id] = decoded;
-    start = sorted.findIndex(row => String(row.startAt || '') > startAt ||
-      (String(row.startAt || '') === startAt && row._id > id));
-    if (start < 0) start = sorted.length;
-  }
-  const page = sorted.slice(start, start + limit);
-  const hasMore = sorted.length > start + limit;
-  const nextCursor = hasMore && page.length
-    ? [encodeURIComponent(String(page[page.length - 1].startAt || '')),
-      encodeURIComponent(page[page.length - 1]._id)].join('|')
-    : '';
-
-  return ok({ ok: true, canManage, hasMore, nextCursor,
+  const page = (pageResult.rows || []).filter(isTrainingDoc);
+  return ok({ ok: true, canManage, hasMore: Boolean(pageResult.hasMore), nextCursor: pageResult.nextCursor || '',
     trainings: page.map(row => trainingSummary(row, nowMs)), message: '' });
 }
 
@@ -352,8 +314,11 @@ async function getTraining(payload = {}, ctx) {
   else if (registered) registerNote = '';
   else if (full) registerNote = '名额已满';
   else {
-    const activeGroupIds = await activeGroupIdsOf(ctx.repo, ctx, ctx.actorId);
-    if (!audienceAllows(training, activeGroupIds)) registerNote = '本次训练仅限指定小组成员报名';
+    const audience = readAudience(training);
+    if (audience.audienceMode === AUDIENCE_MODE.GROUPS
+      && !(await hasEligibleGroupForAudience(ctx.repo, ctx, ctx.actorId, audience.audienceGroupIds))) {
+      registerNote = '本次训练仅限指定小组成员报名';
+    }
   }
   const canRegister = parts && state === TRAINING_STATE.OPEN && !registered && !full &&
     !registerNote;
@@ -408,9 +373,13 @@ async function listTrainingRegistrations(payload = {}, ctx) {
 
   // 普通会员只看有效报名名单（昵称 / 头像），不下发取消记录与任何隐私字段。
   if (!canManage) {
+    if (registeredRows.length === 0) {
+      return ok({ ok: true, canManage: false, hasMore: false, nextCursor: '', members: [],
+        registrations: [], message: '' });
+    }
     // 账号按「已报名的人」批量取，别读全平台 users（2026-10-21 审查 P0-1）。
     const userById = new Map(
-      (await ctx.repo.users.listByIds(registeredRows.map(row => row.userId)))
+      (await ctx.repo.users.listByIds([...new Set(registeredRows.map(row => row.userId).filter(Boolean))]))
         .map(user => [user._id, user]),
     );
     const members = [];
@@ -461,22 +430,23 @@ async function listTrainingRegistrations(payload = {}, ctx) {
     : '';
 
   const registrations = [];
-  const colleges = await loadColleges(ctx);
-  // 学院名走 Map（原先 find 在循环里，2026-10-21 审查 P2-7）。
+  if (page.length === 0) {
+    return ok({ ok: true, canManage: true, hasMore, nextCursor, members: [], registrations, message: '' });
+  }
+  const pageUserIds = [...new Set(page.map(row => row.userId).filter(Boolean))];
+  // 学院目录、账号与学籍并发按当前页批读（2026-10-21 P2-7 / 2026-10-23 X-11）。
+  const [colleges, users, memberRows] = await Promise.all([
+    loadColleges(ctx),
+    ctx.repo.users.listByIds(pageUserIds),
+    ctx.repo.forScope(ctx).schoolMembers.listByIds(pageUserIds.map(id => schoolMemberKey(id, ctx.schoolId))),
+  ]);
   const collegeNameById = new Map(colleges.map(row => [row.collegeId, row.name]));
   const collegeName = id => collegeNameById.get(id) || '';
-  // 同理：账号与学校身份各取一次建索引，页面每条再逐条 getById 是 N+1。
-  // 账号按当前页的人批量取，不读全平台 users（2026-10-21 审查 P0-1）；
-  // 学籍也只取这一页的人（2026-10-23 第三轮 X-11 同型：为几十行读全校名册）。
-  const userById = new Map(
-    (await ctx.repo.users.listByIds(page.map(row => row.userId))).map(user => [user._id, user]),
-  );
-  const memberById = new Map((await ctx.repo.forScope(ctx).schoolMembers
-    .listByIds(page.map(row => schoolKey('sm', ctx.schoolId, row.userId))))
-    .filter(Boolean).map(row => [row._id, row]));
+  const userById = new Map(users.map(user => [user._id, user]));
+  const memberById = new Map(memberRows.filter(Boolean).map(row => [row._id, row]));
   for (const row of page) {
     const user = userById.get(row.userId);
-    const member = memberById.get(schoolKey('sm', ctx.schoolId, row.userId));
+    const member = memberById.get(schoolMemberKey(row.userId, ctx.schoolId));
     registrations.push({
       userId: row.userId,
       // 管理者可看完整值；这里仍走同一把尺子，避免以后把权限放宽时忘记补。
@@ -563,6 +533,7 @@ function buildTrainingDoc(fields, requestId, fresh, at) {
 
 async function publishTraining(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以发布训练'));
   const built = buildTrainingFields(payload, ctx.now.getTime(), true);
   if (!built.ok) return ok(refused(built.message));
   const ugc = await checkUgcContent({
@@ -595,6 +566,7 @@ async function publishTraining(payload = {}, ctx) {
 
 async function updateTraining(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以编辑训练'));
   if (typeof payload.trainingId !== 'string' || !payload.trainingId) return ok(refused('缺少训练编号'));
   if (!Number.isInteger(payload.expectedRevision) || payload.expectedRevision < 1) {
     return ok(refused('请刷新训练版本后重试'));
@@ -658,6 +630,7 @@ async function updateTraining(payload = {}, ctx) {
 /** 取消训练：整体失效，保留记录留痕；对外不再接受报名（§6.1） */
 async function cancelTraining(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以取消训练'));
   if (typeof payload.trainingId !== 'string' || !payload.trainingId) return ok(refused('缺少训练编号'));
   const reason = text(payload.reason, 200, { label: '取消原因' });
   if (!reason.ok) return ok(refused(reason.message));
@@ -690,6 +663,7 @@ async function cancelTraining(payload = {}, ctx) {
 /** 结束训练：必须已过结束时间；不自动批量确认任何 pending（§6.2） */
 async function finishTraining(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以结束训练'));
   if (typeof payload.trainingId !== 'string' || !payload.trainingId) return ok(refused('缺少训练编号'));
 
   const result = await ctx.repo.transaction(async tx => {
@@ -715,6 +689,7 @@ async function finishTraining(payload = {}, ctx) {
 
 async function registerTraining(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canParticipateInAssociation(ctx)) return ok(refused('只有本协会有效会员可以报名'));
   if (typeof payload.trainingId !== 'string' || !payload.trainingId) return ok(refused('缺少训练编号'));
   const userId = ctx.actorId;
 
@@ -817,6 +792,7 @@ async function cancelTrainingRegistration(payload = {}, ctx) {
 /** 管理移除报名：占位者按 registered 递减人数；pending/confirmed 一并撤销签到资格（§8.2） */
 async function removeTrainingRegistration(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以移除报名'));
   if (typeof payload.trainingId !== 'string' || !payload.trainingId) return ok(refused('缺少训练编号'));
   if (typeof payload.userId !== 'string' || !payload.userId) return ok(refused('缺少目标成员'));
   const reason = text(payload.reason, 200, { label: '移除原因' });
@@ -883,6 +859,7 @@ async function loadTrainingAndRegistration(tx, ctx, trainingId, userId) {
  */
 async function requestTrainingCheckIn(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canParticipateInAssociation(ctx)) return ok(refused('只有本协会有效会员可以签到'));
   if (typeof payload.trainingId !== 'string' || !payload.trainingId) return ok(refused('缺少训练编号'));
   const userId = ctx.actorId;
 
@@ -930,9 +907,10 @@ async function requestTrainingCheckIn(payload = {}, ctx) {
  */
 async function confirmTrainingCheckIn(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以确认签到'));
   if (typeof payload.trainingId !== 'string' || !payload.trainingId) return ok(refused('缺少训练编号'));
   if (typeof payload.userId !== 'string' || !payload.userId) return ok(refused('缺少目标成员'));
-  const emptyBeforeWrite = canManageAssociationSpace(ctx) && await proveEmptyPointsBeforeWrite(ctx);
+  const emptyBeforeWrite = await proveEmptyPointsBeforeWrite(ctx);
   let pointsNeedRefresh = false;
 
   const result = await ctx.repo.transaction(async tx => {
@@ -958,9 +936,24 @@ async function confirmTrainingCheckIn(payload = {}, ctx) {
 
     const nowIso = iso(fresh.now);
 
-    // 目标身份复核：失效则拒绝确认，并自动移除其报名（同一事务）。
-    const targetCtx = await contextFor(tx, fresh, payload.userId);
-    if (!canParticipateInAssociation(targetCtx)) {
+    // 目标身份复核：复用 fresh.school 与 fresh.schoolAssociation，不再重建整套上下文；
+    // 失效则拒绝确认，并自动移除其报名（同一事务）。
+    let targetEligible = false;
+    if (payload.userId === fresh.actorId) {
+      targetEligible = canParticipateInAssociation(fresh);
+    } else if (fresh.school && fresh.school.status === 'active'
+      && fresh.schoolAssociation && fresh.schoolAssociation.status === 'active') {
+      const targetUser = await tx.users.getById(payload.userId);
+      const targetMember = await tx.schoolMembers.getById(schoolMemberKey(payload.userId, fresh.schoolId));
+      targetEligible = Boolean(
+        targetUser && targetUser.platformStatus === PLATFORM_STATUS.ACTIVE
+        && targetUser.primarySchoolId === fresh.schoolId
+        && targetMember && targetMember.schoolId === fresh.schoolId
+        && targetMember.userId === payload.userId
+        && targetMember.status === SCHOOL_MEMBER_STATUS.ACTIVE,
+      );
+    }
+    if (!targetEligible) {
       const autoReason = '已失去本协会会员身份，确认时自动移除';
       await tx.trainingRegistrations.set(key, { ...reg, signupStatus: TRAINING_SIGNUP_STATUS.CANCELED,
         canceledAt: nowIso, canceledBy: fresh.actorId, cancelReason: autoReason,
@@ -999,6 +992,7 @@ async function confirmTrainingCheckIn(payload = {}, ctx) {
 /** 负责人退回签到：pending → rejected，必须给出原因；会员可在窗口内重新提交（§6.1）。 */
 async function rejectTrainingCheckIn(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以退回签到'));
   if (typeof payload.trainingId !== 'string' || !payload.trainingId) return ok(refused('缺少训练编号'));
   if (typeof payload.userId !== 'string' || !payload.userId) return ok(refused('缺少目标成员'));
   const reason = text(payload.reason, 200, { required: true, label: '退回原因' });
@@ -1042,6 +1036,7 @@ async function rejectTrainingCheckIn(payload = {}, ctx) {
  */
 async function revokeTrainingCheckIn(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以撤销确认'));
   if (typeof payload.trainingId !== 'string' || !payload.trainingId) return ok(refused('缺少训练编号'));
   if (typeof payload.userId !== 'string' || !payload.userId) return ok(refused('缺少目标成员'));
   let pointsNeedRefresh = false;
