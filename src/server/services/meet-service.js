@@ -366,7 +366,7 @@ async function setMeetEventProcedure(payload = {}, ctx) {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以设置赛制');
     if (!await unchanged(tx, 'sportsMeetEvents', [event])) return refused('项目数据已变化，请刷新后重试');
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
     const current = await tx.sportsMeetEvents.getById(eventKey);
     if (!isEventAlive(current) || current.meetId !== fresh.meetId) return refused('项目组别不存在或不属于本届运动会');
@@ -418,7 +418,7 @@ async function removeMeetEvent(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以删除项目');
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
 
     const event = await tx.sportsMeetEvents.getById(eventKey);
@@ -508,7 +508,7 @@ async function updateMeetDraft(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以修改运动会');
-    const doc = await tx.sportsMeets.getById(fresh.meetId);
+    const doc = fresh.meet;
     if (!isAlive(doc) || doc.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
     if (doc.status !== MEET_STATUS.DRAFT) return refused('已发布报名的运动会不能再改基本规则');
 
@@ -701,7 +701,7 @@ async function configureMeetEvent(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以配置项目');
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
     if (meet.status !== MEET_STATUS.DRAFT) return refused('已发布报名，不能再改项目配置');
 
@@ -774,7 +774,7 @@ async function publishMeetRegistration(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以发布报名');
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
     if (meet.status !== MEET_STATUS.DRAFT) return refused('只有筹备中的运动会可以发布报名');
 
@@ -998,7 +998,7 @@ async function finishSportsMeet(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以结束运动会');
-    const current = await tx.sportsMeets.getById(fresh.meetId);
+    const current = fresh.meet;
     if (!isAlive(current) || current.schoolId !== fresh.schoolId) {
       return refused('运动会不存在或已删除');
     }
@@ -1054,7 +1054,7 @@ async function appointMeetChiefJudge(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以任命总裁判');
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
     if (meet.status === MEET_STATUS.FINISHED || meet.status === MEET_STATUS.ARCHIVED) {
       return refused('运动会已结束，不能再任命总裁判');
@@ -1091,7 +1091,7 @@ async function revokeMeetChiefJudge(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以撤销总裁判');
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
     const chief = meet.chiefJudge;
     if (!chief || chief.status !== 'active') return refused('本届没有在任的总裁判');
@@ -1114,7 +1114,7 @@ async function deleteSportsMeet(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以删除运动会');
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
     await tx.sportsMeets.set(fresh.meetId, {

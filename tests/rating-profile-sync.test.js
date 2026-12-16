@@ -9,7 +9,8 @@ process.env.RATE_LIMIT = 'off';
  *
  * 这里按「谁在什么时机改它」分三组钉住：
  *   1. 建档（首次结算）：起点分按性别算，同时把性别与 active 落库；
- *   2. 每次结算：性别按账号刷新（结算本来就点读了 users，零额外成本）；
+ *   2. 已有评级：副本带性别时直接信任、不读账号（账号性别注册后不可改）；
+ *      只有副本缺性别的历史文档才读账号补齐；
  *   3. 会籍变更：入会通过 → active，转校通过 → 原校各协会标 transferred。
  * ============================================================
  */
@@ -42,7 +43,7 @@ describe('结算路径刷新冗余 gender', () => {
     matchTime: '2026-10-22T02:00:00.000Z', status: 1, competition: 'personal',
   };
 
-  /** 两份已有评级，性别被旧值污染（模拟很久以前建档、之后改过档）。 */
+  /** 两份已有评级（模拟历史文档或首次建档带入的性别）。 */
   function ratingsView() {
     const ratings = new Map([
       ['u1', buildRatingDoc({ userId: 'u1', pool: RATING_POOL.SINGLES, scope: SCOPE, startElo: 1450, gender: 'F', now: NOW })],
@@ -53,7 +54,7 @@ describe('结算路径刷新冗余 gender', () => {
     return ratings;
   }
 
-  test('给了账号档案：每份评级文档的 gender 按 users 刷新', () => {
+  test('显式传入账号档案时：评级文档的 gender 按档案覆盖（新建档 / 缺性别补齐口径）', () => {
     const profileByUser = new Map([['u1', { gender: 'M' }], ['u2', { gender: 'F' }]]);
     const { ratingDocs } = computeSettlement({
       match, eventLevel: undefined, ratingsByUser: ratingsView(), seq: 1, settledAt: NOW, profileByUser,
@@ -114,18 +115,41 @@ describe('结算落库带上冗余档案字段', () => {
     assert.equal(female.startElo, 1300, '起点分仍按性别取，性别冗余不影响定级');
   });
 
-  test('已有评级：第二次结算把性别刷新成账号当前值', async () => {
+  test('已有评级且副本带性别：结算不读账号、不改写副本性别', async () => {
     const repoRef = repo();
     await repoRef.transaction(async (tx) => {
-      const doc = buildRatingDoc({ userId: 'u1', pool: RATING_POOL.SINGLES, scope: SCOPE, startElo: 1450, gender: 'F', now: NOW });
+      for (const [userId, gender] of [['u1', 'F'], ['u2', 'M']]) {
+        const doc = buildRatingDoc({
+          userId, pool: RATING_POOL.SINGLES, scope: SCOPE, startElo: 1450, gender, now: NOW,
+        });
+        await tx.memberRatings.set(doc._id, doc);
+      }
+    });
+    let userReads = 0;
+    await repoRef.transaction(async (tx) => {
+      const original = tx.users.getById.bind(tx.users);
+      tx.users.getById = async (id) => { userReads += 1; return original(id); };
+      await settleMatchInTransaction(tx, { ...SCOPE, now: NOW }, match, {});
+    });
+    assert.equal(userReads, 0, '已有评级且副本带性别时不再点读 users');
+    const doc = await repoRef.memberRatings.getById(memberRatingKey('u1', RATING_POOL.SINGLES, SCOPE));
+    assert.equal(doc.gender, 'F', '账号性别注册后不可改，已有非空副本直接信任');
+    assert.equal(doc.matchCount, 1);
+  });
+
+  test('历史文档副本缺性别：结算读取账号补齐一次', async () => {
+    const repoRef = repo();
+    await repoRef.transaction(async (tx) => {
+      const doc = buildRatingDoc({
+        userId: 'u1', pool: RATING_POOL.SINGLES, scope: SCOPE, startElo: 1450, gender: '', now: NOW,
+      });
       await tx.memberRatings.set(doc._id, doc);
     });
     await repoRef.transaction(async (tx) => {
       await settleMatchInTransaction(tx, { ...SCOPE, now: NOW }, match, {});
     });
     const doc = await repoRef.memberRatings.getById(memberRatingKey('u1', RATING_POOL.SINGLES, SCOPE));
-    assert.equal(doc.gender, 'M', '账号是男，文档要跟上');
-    assert.equal(doc.matchCount, 1);
+    assert.equal(doc.gender, 'M', '缺性别的历史副本由账号补齐');
   });
 });
 

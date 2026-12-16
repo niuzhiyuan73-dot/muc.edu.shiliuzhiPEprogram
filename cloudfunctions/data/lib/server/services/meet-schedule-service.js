@@ -154,7 +154,7 @@ async function saveMeetSession(payload = {}, ctx) {
     const fresh = await freshMeetContext(tx, ctx);
     if (!liveMeet(fresh)) return refused('运动会不存在或已删除');
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以编排赛程');
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (!isAliveMeet(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
 
     if (meet.status === MEET_STATUS.FINISHED || meet.status === MEET_STATUS.ARCHIVED) {
@@ -273,7 +273,7 @@ async function publishMeetSchedule(payload = {}, ctx) {
     const fresh = await freshMeetContext(tx, ctx);
     if (!liveMeet(fresh)) return refused('运动会不存在或已删除');
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以发布赛程');
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (!isAliveMeet(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
     if (meet.status === MEET_STATUS.DRAFT) return refused('请先发布报名，再发布赛程');
     if (meet.status === MEET_STATUS.FINISHED) return refused('运动会已结束，不能重新发布赛程');
@@ -697,7 +697,7 @@ async function startMeetEvent(payload = {}, ctx) {
       ...session, status: SESSION_STATUS.RUNNING, startedAt: now, updatedAt: now,
     });
     await touchEvent(tx, session.eventKey);
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (meet && meet.status !== MEET_STATUS.RUNNING) {
       await tx.sportsMeets.set(fresh.meetId, {
         ...meet, status: MEET_STATUS.RUNNING, updatedAt: now, version: (meet.version || 1) + 1,

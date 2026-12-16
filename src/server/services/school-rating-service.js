@@ -124,14 +124,15 @@ function buildRatingDoc({
     // 我的名次（约 3 个 RPC）。
     //
     // 【怎么保持一致】两个字段各有**唯一**的维护者，不做双向同步：
-    //   · gender：结算与同步都写。结算路径本来就为算起点分点读了 users，
-    //     顺手把 gender 带进文档（零额外读）；改档另走
+    //   · gender：新建档时带入；已有评级且副本带性别时直接信任，不再逐场读账号刷新
+    //     （账号性别注册后不可修改，口径见 school-membership 资料白名单）。
+    //     副本缺性别的历史文档在下次结算时从账号补齐；改档仍走
     //     syncRatingProfileInTransaction。
     //   · memberStatus：**只在会籍变更路径写**，结算路径一概不动它。理由：
     //     结算含「补录旧比赛」，结算那一刻不代表此人当下在册，用它写状态会把
     //     已转出的人改回 active。会籍的 2 处写入点（入会通过、转校通过）都调
     //     syncRatingProfileInTransaction。
-    //   两者仍可能与权威值分叉（历史文档缺字段、直接改库、脚本中断），以
+    //   副本仍可能与权威值分叉（历史文档缺字段、直接改库、脚本中断），以
     //   users.gender / school_members.status 为准重跑回填即可——回填是幂等的，
     //   tools/backfill-rating-profile.js 用的就是这条口径。
     gender: String(gender || ''),
@@ -389,8 +390,9 @@ function computeSettlement({
         lastLedgerId: match._id,
         version: (before.version || 0) + 1,
         algorithmVersion: ALGORITHM_VERSION,
-        // 冗余 gender 按账号**逐场刷新**：结算前已经点读过 users，这里是零成本。
-        // 只在调用方给了档案时才覆盖，纯函数单测（不给 profileByUser）保持原值。
+        // 冗余 gender：仅在调用方给了账号档案时覆盖（新建档 / 副本缺性别的历史文档）。
+        // 已有且带性别的副本不再传入档案：账号性别注册后不可修改，信任副本即免一次读账号。
+        // 纯函数单测（不给 profileByUser）同样保持原值。
         // memberStatus 不在这里写——见 buildRatingDoc 里「怎么保持一致」。
         ...(profile && profile.gender !== undefined
           ? { gender: String(profile.gender || '') }
@@ -505,14 +507,22 @@ async function settleMatchInTransaction(tx, ctx, match, options = {}) {
     if (doc) existingByUser.set(userId, doc);
   }
 
-  // ── 点读参赛者档案：性别；已有评级的选手不读 schoolMembers（起点分用不到）──
+  // ── 点读参赛者档案：性别；已有评级且副本带性别时直接信任，免去逐人点读 users ──
+  // 默认口径：账号性别注册后不可修改（updateSchoolProfile 白名单不含 gender），
+  // 因此已有且非空的副本不会过期；仅新手或缺性别的历史文档读账号取性别 / 初始分。
   const startEloByUser = new Map();
   const profileByUser = new Map();
   for (const userId of userIds) {
+    const existing = existingByUser.get(userId) || null;
+    const storedGender = existing && typeof existing.gender === 'string' ? existing.gender : '';
+    if (storedGender) {
+      startEloByUser.set(userId, { gender: storedGender, startSource: 'gender' });
+      continue;
+    }
     const user = await tx.users.getById(userId);
     const gender = (user && user.gender) || '';
     profileByUser.set(userId, { gender });
-    if (existingByUser.has(userId)) {
+    if (existing) {
       startEloByUser.set(userId, { gender, startSource: 'gender' });
       continue;
     }

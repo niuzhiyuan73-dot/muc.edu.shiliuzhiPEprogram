@@ -22,8 +22,9 @@
  * 【并发与幂等】
  *   · 报名 / 取消 / 移除都在事务内重读训练主记录，人数增减与训练 revision 同步；
  *   · 报名记录用 scope + trainingId + userId 的稳定主键，重复报名是幂等的；
- *   · 报名只读命中小组的关系与主记录，不推进 `membershipRevision`——那个版本
- *     只属于小组成员进出，训练报名推进它会误拒学院名单（B4）；
+ *   · 报名不推进小组主文档的 `membershipRevision`——那个版本只属于小组成员进出，
+ *     训练报名推进它会误拒学院名单（B4）；改为在事务内改写命中小组的本人关系行
+ *     （无业务影响的 updatedAt），与「移出组员 / 退出小组」写同一文档形成共享写冲突点（§9.2）；
  *   · 发布用 requestId 派生稳定 trainingId，同编号重试返回同一条；
  *   · 编辑 / 取消 / 结束带 expectedRevision。
  * ============================================================
@@ -230,21 +231,27 @@ async function activeGroupIdsOf(repo, ctx, userId) {
 }
 
 /**
- * 事务内：按稳定键逐个读取所选小组的本人关系，返回命中的小组 ID。
+ * 事务内：按稳定键逐个读取所选小组的本人关系，返回命中的小组 ID 与关系行。
  * 不做整表查询（事务内不允许），因此循环 getById。
+ * 关系行一并返回，供报名事务写共享冲突点（不推进小组主文档版本）。
  */
 async function hitGroupsInTx(tx, ctx, userId, audience) {
   const normalized = readAudience(audience);
-  if (normalized.audienceMode === AUDIENCE_MODE.ALL) return [];
+  if (normalized.audienceMode === AUDIENCE_MODE.ALL) return { hits: [], relations: [] };
   const hits = [];
+  const relations = [];
   for (const groupId of normalized.audienceGroupIds) {
-    const rel = await tx.associationGroupMembers.getById(associationGroupMemberKey(groupId, userId, ctx));
+    const relationKey = associationGroupMemberKey(groupId, userId, ctx);
+    const rel = await tx.associationGroupMembers.getById(relationKey);
     if (rel && rel.status === GROUP_MEMBER_STATUS.ACTIVE) {
-          const group = await tx.associationGroups.getById(groupId);
-          if (group && group.status !== 'deleted' && belongsToSchoolScope(group, ctx)) hits.push(groupId);
-        }
+      const group = await tx.associationGroups.getById(groupId);
+      if (group && group.status !== 'deleted' && belongsToSchoolScope(group, ctx)) {
+        hits.push(groupId);
+        relations.push({ key: relationKey, doc: rel });
+      }
+    }
   }
-  return hits;
+  return { hits, relations };
 }
 
 /* ------------------------------------------------------------------ 读 */
@@ -726,7 +733,7 @@ async function registerTraining(payload = {}, ctx) {
         training: trainingSummary(training, fresh.now.getTime()), message: '' };
     }
 
-    const hits = await hitGroupsInTx(tx, fresh, userId, training);
+    const { hits, relations } = await hitGroupsInTx(tx, fresh, userId, training);
     if (!audienceAllows(training, hits)) return refused('本次训练仅限指定小组成员报名');
     if (training.capacity !== null && training.capacity !== undefined &&
         Number(training.signupCount || 0) >= Number(training.capacity)) {
@@ -751,6 +758,12 @@ async function registerTraining(payload = {}, ctx) {
       pointEffectiveAt: null, revision: Number(existing && existing.revision || 0) + 1,
     };
     await tx.trainingRegistrations.set(key, registration);
+    // 共享写冲突点（§9.2）：与「管理员移出组员 / 本人退出小组」写同一条关系行，
+    // 让「先移出后报名」的并发只能串行成功，不会双双提交后仍按已失效的组员资格占名额；
+    // 只改关系行、不碰小组主文档的 membershipRevision（避免误拒学院名单）。
+    for (const relation of relations) {
+      await tx.associationGroupMembers.set(relation.key, { ...relation.doc, updatedAt: nowIso });
+    }
     const next = { ...training, signupCount: Number(training.signupCount || 0) + 1,
       audienceLockedAt: training.audienceLockedAt || nowIso,
       revision: training.revision + 1, updatedAt: nowIso };

@@ -482,13 +482,22 @@ test('个人名次：分母取全池，名次与总数由同一趟聚合给出�
   assert.equal(statsPreLookup[1] && statsPreLookup[1].userId, undefined, '统计管道的基础 match 不得再带 userId');
   assertNoRawMongoOperators(calls);
 
-  const skipTotalDb = queuedDb([[row], [{ total: 4, before: 4 }]]);
+  // skipTotal=true（榜单「我的名次」热路径）只要名次：保留 keysetBefore 前置下推的
+  // 单趟 count，联表范围仍是「排在本人之前的行」，不退化成全池 $group。
+  const skipTotalDb = queuedDb([[row], [{ total: 4 }]]);
   const skipped = await readRatingByUser(skipTotalDb.db, strictCommand(), scope,
     { pool: 'singles', userId: 'u1', skipTotal: true });
   assert.equal(skipped.rank, 5);
   assert.equal(skipped.total, 0);
-  const skipLookups = skipTotalDb.calls.filter(call => call[0] === 'lookup' && call[1] && call[1].from === 'users');
-  assert.equal(skipLookups.length, 2, 'skipTotal=true 仍是一趟统计管道，只是不返回 total');
+  const skipLookups = skipTotalDb.calls.map((call, index) => [call, index])
+    .filter(([call]) => call[0] === 'lookup' && call[1] && call[1].from === 'users');
+  assert.equal(skipLookups.length, 2, '取本人一行 + 一趟 keyset count 统计管道');
+  const skipKeyset = skipTotalDb.calls[skipLookups[1][1] - 1];
+  assert.equal(skipKeyset[0], 'match');
+  assert.equal(skipKeyset[1] && skipKeyset[1].cmd, 'or', 'skipTotal 的 keyset 条件应前置在 users lookup 之前');
+  assert.ok(!skipTotalDb.calls.some(call => call[0] === 'group'), 'skipTotal 不应跑全池 $group');
+  assert.ok(skipTotalDb.calls.some(call => call[0] === 'count'), 'skipTotal 用 keyset count 数排在前面的人');
+  assertNoRawMongoOperators(skipTotalDb.calls);
 });
 
 test('等级榜游标翻页前置下推：keysetAfter 落在 $lookup 之前', async () => {

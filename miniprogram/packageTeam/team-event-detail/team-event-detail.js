@@ -157,9 +157,11 @@ Page(withDetailExperience({
 
   onShow() {
     this.hidden = false;
-    if (this.liveSubscription) this.liveSubscription.resume();
-    // 回到前台时重新评估一次订阅窗口：后台期间可能已有场次进入「临近开打」。
+    const previous = this.liveSubscription;
+    // 回到前台先按最新场次状态重算订阅窗口：窗口未变时沿用原订阅并立即补一拍；
+    // 窗口已变时 watchScores 已停旧表并新建订阅（新订阅自带首拍），不得再对旧句柄 resume。
     if (this.liveWatchMatches) this.watchScores(this.liveWatchMatches);
+    if (this.liveSubscription && this.liveSubscription === previous) this.liveSubscription.resume();
     if (this.footballVisited) { this.footballVisited = false; return this.refresh(); }
   },
   onHide() {
@@ -192,6 +194,8 @@ Page(withDetailExperience({
     for (const match of Array.isArray(matches) ? matches : []) {
       if (!match || !match.matchId) continue;
       if (match.status === 'live') { ids.push(match.matchId); continue; }
+      // 无开赛时间的 scheduled 不订阅：无法判断是否临近开打，纳入会把整份签表拿去轮询
+      // （赛前远端场次不轮询的口径由 tests/team-live-pages.test.js 钉住）。
       if (match.status !== 'scheduled' || !match.matchTime) continue;
       const at = Date.parse(match.matchTime);
       // 只订阅「已开打」和「临近开打（前后窗口）」的场次，避免赛前一整天
@@ -199,6 +203,26 @@ Page(withDetailExperience({
       if (Number.isFinite(at) && at >= now - behind && at <= now + ahead) ids.push(match.matchId);
     }
     return [...new Set(ids)];
+  },
+  /** 只要还有可能进入/离开订阅窗口的 scheduled 场次，才需要分钟级重算定时器 */
+  needsLiveWindowTimer() {
+    const now = Date.now();
+    const behind = 2 * 60 * 60 * 1000;
+    return (Array.isArray(this.liveWatchMatches) ? this.liveWatchMatches : []).some(match => {
+      if (!match || match.status !== 'scheduled' || !match.matchTime) return false;
+      const at = Date.parse(match.matchTime);
+      return Number.isFinite(at) && at >= now - behind;
+    });
+  },
+  syncLiveWindowTimer() {
+    if (!this.needsLiveWindowTimer()) {
+      if (this.liveWindowTimer) {
+        clearInterval(this.liveWindowTimer);
+        this.liveWindowTimer = null;
+      }
+      return;
+    }
+    this.ensureLiveWindowTimer();
   },
   ensureLiveWindowTimer() {
     if (this.liveWindowTimer) return;
@@ -224,12 +248,13 @@ Page(withDetailExperience({
     }
     const ids = this.liveWatchIds(this.liveWatchMatches);
     const key = ids.join('|');
+    this.syncLiveWindowTimer();
     if (key === this.liveWatchKey && this.liveSubscription) return;
     this.liveWatchKey = key;
     this.liveSubscription = watchLiveScores(ids, scores => {
       if (this.destroyed) return;
       const byId = new Map(scores.map(score => [score.matchId, score]));
-      this.setData({ rounds: this.data.rounds.map(round => ({ ...round,
+      const rounds = this.data.rounds.map(round => ({ ...round,
         matches: round.matches.map(match => {
           const score = byId.get(match.matchId);
           return score ? { ...match, live: score.live, status: score.status,
@@ -237,7 +262,12 @@ Page(withDetailExperience({
             scoreA: score.scoreA, scoreB: score.scoreB, overtime: score.overtime,
             forfeit: score.forfeit, winner: score.winner } : match;
         }),
-      })) });
+      }));
+      // 同步最新场次快照：分钟级重算订阅窗口必须以开台 / 结束后的状态为准，
+      // 否则沿用开打前的旧快照，会把拖堂中的 live 场次误判成超窗 scheduled 踢出订阅，
+      // 或把已结束的场次重新塞回新订阅。
+      this.liveWatchMatches = rounds.flatMap(round => round.matches || []);
+      this.setData({ rounds });
     }, { fetch: async matchIds => {
       const scores = [];
       for (let i = 0; i < matchIds.length; i += 50) {
@@ -248,7 +278,6 @@ Page(withDetailExperience({
       return scores;
     } });
     if (this.hidden) this.liveSubscription.pause();
-    this.ensureLiveWindowTimer();
   },
 
   onOpenLiveScore(event) {

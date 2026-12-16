@@ -279,9 +279,11 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
             limit: eventFetchLimit,
             offset: 0,
             skipTotal: true,
+            skipTotalAll: true,
           })
           : Promise.resolve({ rows: [] }),
       ]);
+      // 学院赛日程这里只取 rows 做「排名型学院赛」筛选，total / totalAll 都无人消费。
       const docs = (eventPage.rows || []).filter(isIndividualEventDoc);
       const events = docs.map(doc => ({
         _doc: doc,

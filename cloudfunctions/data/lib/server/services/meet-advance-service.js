@@ -1024,7 +1024,7 @@ async function resetMeetDraw(payload = {}, ctx) {
     if (!liveMeet(fresh)) return refused('运动会不存在或已删除');
     const currentEvent = await unchangedDoc(tx, 'sportsMeetEvents', event);
     if (!currentEvent) return refused('项目或成绩已变化，请刷新后重试');
-    if (!canManageMeet(fresh) && !isChiefJudge(fresh, await tx.sportsMeets.getById(fresh.meetId))) {
+    if (!canManageMeet(fresh) && !isChiefJudge(fresh, fresh.meet)) {
       return refused('只有校级管理员及以上或本届总裁判可以重排');
     }
     const now = toIso(fresh.now);

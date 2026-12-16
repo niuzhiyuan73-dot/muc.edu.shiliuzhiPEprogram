@@ -130,7 +130,8 @@ test('结束提交后保持只读、显示等审核；平分结束提示加时',
 test('赛事详情实时计分入口编码编号；轮询更新比分与节次、隐藏/卸载停止更新', () => withWx(async ({ navigations }) => {
   const page = instantiate(detail);
   page.scope = { schoolId: 'muc', association: 'bk' };
-  page.data.rounds = [{ matches: [{ matchId: 'm:1', status: 'live' }] }];
+  page.data.rounds = [{ matches: [{ matchId: 'm:1', status: 'scheduled',
+    matchTime: new Date(Date.now() + 5 * 60 * 1000).toISOString() }] }];
   page.onOpenLiveScore({ currentTarget: { dataset: { matchid: 'm:1' } } });
   assert.match(navigations[0], /team-live-score.*m%3A1/);
   await withApi({ getTeamLiveScores: () => ({ ok: true, scores: [{ matchId: 'm:1',
@@ -140,6 +141,8 @@ test('赛事详情实时计分入口编码编号；轮询更新比分与节次�
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(page.data.rounds[0].matches[0].scoreText, '5 : 3');
     assert.equal(page.data.rounds[0].matches[0].live.periodLabel, '第 2 节');
+    assert.equal(page.liveWatchMatches[0].status, 'live',
+      '轮询回写后场次快照同步更新：窗口重算不得沿用开打前的 scheduled');
     page.onHide();
     page.onUnload();
   });

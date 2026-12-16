@@ -47,12 +47,14 @@ const PAGE_MAX = 99;
  * @param {Array<{field:string, direction:'asc'|'desc'}>} [options.order]
  * @param {number} [options.limit]
  * @param {number} [options.offset]
+ * @param {boolean} [options.skipTotal=false] 调用方不消费过滤后的 total 时跳过条件计数
+ * @param {boolean} [options.skipTotalAll=false] 调用方不消费范围总数 totalAll 时跳过范围计数
  * @returns {Promise<{rows:Array<Object>, total:number, totalAll:number, hasMore:boolean}>}
  */
 async function pageOfCollection(io, scope, key, options = {}) {
   const {
     timeField = 'startTime', statuses = null, timeFrom = '', timeTo = '',
-    order = [], limit = 20, offset = 0, skipTotal = false,
+    order = [], limit = 20, offset = 0, skipTotal = false, skipTotalAll = false,
   } = options;
   const base = { schoolId: scope.schoolId, association: scope.association };
   const conds = [base];
@@ -65,13 +67,19 @@ async function pageOfCollection(io, scope, key, options = {}) {
 
   const size = Math.max(1, Math.min(Number(limit) || 20, PAGE_MAX));
   const skip = Math.max(0, Number(offset) || 0);
+  // 无状态与时间筛选时 where 与 base 完全等价，两次 count 是同一条查询：
+  // 只发一次并复用到 total / totalAll，避免调用方白付一次数据库计数。
+  const whereIsBase = conds.length === 1;
+  const totalTask = skipTotal ? Promise.resolve(0) : io.count(key, where);
+  // totalAll 只按范围数：概况里的「N 场赛事」不能被「只看报名中」的筛选带偏。
+  const totalAllTask = skipTotalAll
+    ? Promise.resolve(0)
+    : (!skipTotal && whereIsBase ? totalTask : io.count(key, base));
   // 多取一条判 hasMore：比再发一次「游标条件的 count」便宜，也不会随数据量变慢。
   const [fetched, total, totalAll] = await Promise.all([
     io.top(key, where, order, size + 1, skip),
-    // 调用方只用 totalAll 时跳过条件计数；返回 0 保持返回形状不变。
-    skipTotal ? Promise.resolve(0) : io.count(key, where),
-    // totalAll 只按范围数：概况里的「N 场赛事」不能被「只看报名中」的筛选带偏。
-    io.count(key, base),
+    totalTask,
+    totalAllTask,
   ]);
   return { rows: fetched.slice(0, size), total, totalAll, hasMore: fetched.length > size };
 }

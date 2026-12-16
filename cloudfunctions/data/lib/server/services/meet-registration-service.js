@@ -337,7 +337,7 @@ async function submitMeetInterest(payload = {}, ctx) {
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (!meet || meet.schoolId !== fresh.schoolId || meet.status === MEET_STATUS.DELETED) {
       return refused('运动会不存在或已删除');
     }
@@ -588,7 +588,7 @@ async function submitMeetCollegeEntry(payload = {}, ctx) {
   let writtenAt = '';
   const result = await ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (!meet || meet.schoolId !== fresh.schoolId || meet.status === MEET_STATUS.DELETED) {
       return refused('运动会不存在或已删除');
     }
@@ -775,7 +775,7 @@ async function withdrawMeetCollegeEntry(payload = {}, ctx) {
     if (!resolved.ok) return refused(resolved.message);
     if (resolved.collegeId !== entry.collegeId) return refused('只能撤回本学院的名单');
 
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     const window = registrationWindow(meet, fresh.now);
     if (!window.open) return refused('当前不在报名时间内');
 
@@ -911,7 +911,7 @@ async function openMeetLateWindow(payload = {}, ctx) {
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以开放补报');
-    const meet = await tx.sportsMeets.getById(fresh.meetId);
+    const meet = fresh.meet;
     if (!meet || meet.status === MEET_STATUS.DELETED) return refused('运动会不存在或已删除');
     if (meet.status === MEET_STATUS.DRAFT) return refused('运动会尚未发布报名，不能开放补报');
     if (meet.status === MEET_STATUS.FINISHED || meet.status === MEET_STATUS.ARCHIVED) {

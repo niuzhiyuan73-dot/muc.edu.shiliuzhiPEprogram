@@ -204,6 +204,10 @@ test('小组限制：仅命中组成员可报名，并集命中任一即可', as
   const groupAfter = await repo.associationGroups.getById(g1.groupId);
   assert.equal(Number(groupAfter.membershipRevision || 0), Number(g1Before.membershipRevision || 0),
     '训练报名不推进小组成员版本，避免误拒学院名单');
+  const relationRow = (await repo.associationGroupMembers.list()).find(row =>
+    row.groupId === g1.groupId && row.userId === 'demo_muc_member');
+  assert.ok(relationRow && relationRow.updatedAt,
+    '命中小组的本人关系行写共享冲突标记（与移出组员 / 退组形成写冲突点）');
 
   const outsider = await call(repo, 'registerTraining', { trainingId: t.trainingId }, { actor: 'demo_muc_admin' });
   assert.equal(outsider.ok, false, '不在组内不能报名');

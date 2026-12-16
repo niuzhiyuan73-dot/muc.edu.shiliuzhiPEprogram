@@ -320,27 +320,33 @@ async function readRatingByUser(db, command, scope, options = {}) {
   // 【物化排序键下推】（2026-11-29 C 路线）：ratingBase 的 project 已产出五段现算键
   // （sortElo/sortWinRate/sortWins/sortLast/userId），与评级文档上物化的同名字段同口径。
   // 【名次与总数合并成一趟】（2026-12-13 复核）原来拆成两趟 count：一趟按
-  // keysetBefore 数「之前多少人」，一趟数全池。两趟都是同一份 ratingBase 管道，
-  // 都要过两次 lookup 后整池累加——合并成一次 `$group` 的两个累加器，语义等价
-  // （before 的条件变成逐行 `$cond`，与榜单分页的 ratingRankGroup 同一写法），
-  // 而个人档案页每打开一次就少一趟全池聚合。`skipTotal` 仍只影响返回值：
-  // 累加器照算，调用方拿 0。
+  // keysetBefore 数「之前多少人」，一趟数全池。合并成一次 `$group` 的两个累加器，
+  // 日常个人档案页（skipTotal 不为 true）每打开一次少一趟全池聚合。
+  // 但榜单「我的名次」热路径传 skipTotal: true，只要名次：此时必须保留
+  // keysetBefore 前置下推到两次 $lookup 之前，只对排在本人之前的行做联表；
+  // 否则联表范围从「之前的行」放大到全池，RPC 次数没省、数据库侧开销反而翻倍。
   // 资格复查（账号 active/本校 + 会籍 active）仍在 ratingBase 的两次 lookup 里保留。
   const countQuery = { ...options, keyword: '' };
   delete countQuery.onlyUserId;
+  const key = ratingKey(row);
+  if (options.skipTotal === true) {
+    const beforeRows = rowsOf(await ratingBase(db, command, scope,
+      { ...countQuery, keysetBefore: key }).count('total').end());
+    return { ...row, rank: num(beforeRows.length ? beforeRows[0].total : 0) + 1, total: 0 };
+  }
   const $ = command.aggregate;
   const counts = rowsOf(await ratingBase(db, command, scope, countQuery).group({
     _id: null,
     total: $.sum(1),
     before: $.sum($.cond({
-      if: compileKeysetExpression($, ratingKey(row), RATING_FIELDS, true), then: 1, else: 0,
+      if: compileKeysetExpression($, key, RATING_FIELDS, true), then: 1, else: 0,
     })),
   }).end());
   const count = counts[0] || {};
   return {
     ...row,
     rank: num(count.before) + 1,
-    total: options.skipTotal === true ? 0 : num(count.total),
+    total: num(count.total),
   };
 }
 
