@@ -334,6 +334,34 @@ test('积分榜带游标翻页：边界键校验、2 路续页计数与空页短
   assert.equal(empty.calls.some(call => call[0] === 'group'), false, '空页短路不跑二次聚合');
 });
 
+test('积分榜名次与游标翻页前置下推：keyset 条件落在 $lookup(users) 之前', async () => {
+  const season = { version: 2, pointsSettledVersion: 2, pointsSchemaVersion: 3, resetTime: '' };
+  const boundary = { userId: 'u1', points: 100, nickName: '张三', realName: '张三' };
+  const cursor = boundaryCursor(
+    JSON.stringify([scope.schoolId, scope.association, '', 2, 2, '']),
+    [100, 'u1'], { nickName: '张*', realName: '张*' },
+  );
+  const pageDb = queuedDb([[boundary], [boundary], [{ total: 10, before: 5 }]]);
+  await readPointsPage(pageDb.db, strictCommand(), scope, { season, cursor, limit: 20 });
+  const pageLookups = pageDb.calls.map((call, index) => [call, index])
+    .filter(([call]) => call[0] === 'lookup' && call[1] && call[1].from === 'users');
+  assert.ok(pageLookups.length >= 2);
+  const pagePre = pageDb.calls[pageLookups[1][1] - 1];
+  assert.equal(pagePre[0], 'match');
+  assert.equal(pagePre[1] && pagePre[1].cmd, 'or', '游标分页条件应前置在 users lookup 之前');
+
+  const posDb = queuedDb([[boundary], [{ total: 5 }]]);
+  await readPointsPosition(posDb.db, strictCommand(), scope, { season, userId: 'u1' });
+  const posLookups = posDb.calls.map((call, index) => [call, index])
+    .filter(([call]) => call[0] === 'lookup' && call[1] && call[1].from === 'users');
+  assert.ok(posLookups.length >= 2);
+  const posPre = posDb.calls[posLookups[1][1] - 1];
+  assert.equal(posPre[0], 'match');
+  assert.equal(posPre[1] && posPre[1].cmd, 'or', '名次计数条件应前置在 users lookup 之前');
+  assertNoRawMongoOperators(pageDb.calls);
+  assertNoRawMongoOperators(posDb.calls);
+});
+
 test('云端仓储 forScope 与 forMeet 的七个新适配器方法均传入合法数据库句柄并可执行', async () => {
   const { createRepo } = require('../cloudfunctions/data/src/adapters/cloud-repo.js');
   const { db, command, calls } = recordingDb();
@@ -405,9 +433,9 @@ test('积分榜表达式：已结算只比代际不再扫会员行、未物化�
   // 逐条取出来再丢 0 行。行级巡检改走 diagnose（auditPointsDrift）。
   assert.equal(calls.some(call => call[0] === 'match' && call[1] && call[1].cmd === 'and'), false,
     '已结算的代际不应再跑会员行巡检');
-  const pointsMatch = calls.find(call => call[0] === 'match' && call[1] && call[1].points);
-  assert.ok(pointsMatch, '物化分页仍按 points 下推');
-  assert.deepEqual(pointsMatch[1].points, { cmd: 'gt', args: [0] }, '物化值仍只取正分');
+  const pointsMatch = calls.find(call => call[0] === 'match' && call[1] && call[1]['seasonPointsByAssociation.pkb']);
+  assert.ok(pointsMatch, '物化分页仍按 seasonPoints 下推正分');
+  assert.deepEqual(pointsMatch[1]['seasonPointsByAssociation.pkb'], { cmd: 'gt', args: [0] }, '物化值仍只取正分');
   assertNoRawMongoOperators(calls);
 
   const unmaterialized = recordingDb();

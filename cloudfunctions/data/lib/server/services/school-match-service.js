@@ -444,6 +444,7 @@ async function getSchoolMatchEntryContext(payload = {}, ctx) {
 }
 
 async function getSchoolMatch(payload = {}, ctx) {
+  if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
   if (typeof payload.matchId !== 'string' || !payload.matchId) return ok(refused('缺少比赛编号'));
   const doc = await ctx.repo.matches.getById(payload.matchId);
@@ -532,14 +533,20 @@ async function submitSchoolMatch(payload = {}, ctx) {
   // 藏入口——藏按钮挡不住直接调接口（见 docs/篮球协会-需求与实施规划.md §7）。
   const blocked = personalScoreBlocker(ctx);
   if (blocked) return ok(refused(blocked));
-
-  const scheduled = payload.matchId ? await ctx.repo.forScope(ctx).matches.getById(payload.matchId) : null;
-  const selected = scheduled || payload;
-  const dir = await buildDirectory(ctx, [...(selected.teamA || []), ...(selected.teamB || []), selected.referee].filter(Boolean));
+  if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
 
   // 既有赛程比赛（个人赛签表 / 学院赛小场）的补录：只补比分，对阵 / 赛制 / 时间
   // 一律取自那条记录本身，走独立通路、不另立新记录（见 submitScheduledMatch）。
-  if (payload.matchId) return ok(await submitScheduledMatch(payload, ctx, dir));
+  // 这条分支不校验新阵容、也不拼成员姓名，只有学院负责人档需要学院关系。
+  if (payload.matchId) {
+    const scheduled = legacyRoleOf(ctx) === ROLE.STAFF
+      ? await ctx.repo.forScope(ctx).matches.getById(payload.matchId)
+      : null;
+    const dir = scheduled ? await recordDirOf(ctx, scheduled) : EMPTY_RECORD_DIR;
+    return ok(await submitScheduledMatch(payload, ctx, dir));
+  }
+
+  const dir = await buildDirectory(ctx, [...(payload.teamA || []), ...(payload.teamB || []), payload.referee].filter(Boolean));
 
   const token = payload.requestId;
   if (typeof token !== 'string' || !REQUEST_ID_PATTERN.test(token)) return ok(refused('录入请求编号无效'));
@@ -716,8 +723,11 @@ async function advanceAfterResolved(ctx, result) {
  */
 async function advanceCollegeAfterResolved(ctx, result) {
   if (!result || !result.ok || !result.match) return result;
+  const rawMatch = result.rawMatch || null;
+  delete result.rawMatch;
   if (result.match.competition !== MATCH_COMPETITION.COLLEGE) return result;
-  const doc = await ctx.repo.matches.getById(result.match.matchId);
+  // 确认/弃权的事务已把写后的比赛文档带出来，直接复用；回放路径没有时才点读。
+  const doc = rawMatch || await ctx.repo.matches.getById(result.match.matchId);
   if (doc) await advanceCollegeAfterLeg(ctx, doc);
   return result;
 }
@@ -739,9 +749,10 @@ async function advanceCollegeAfterResolved(ctx, result) {
  * @param {Object} doc 比赛记录
  * @returns {Promise<string>} 非空即为拒绝理由
  */
-async function scheduledEventBlocker(tx, doc, { allowBeforeStart = false } = {}) {
+async function scheduledEventBlocker(tx, doc, { allowBeforeStart = false, cache = null } = {}) {
   if (typeof doc.eventId === 'string' && doc.eventId) {
     const event = await tx.events.getById(doc.eventId);
+    if (cache) cache.event = event;
     if (event && event.status === EVENT_STATUS.FINISHED) {
       return '赛事已结束，比赛记录不可再改';
     }
@@ -801,12 +812,13 @@ async function rejectSchoolMatch(payload = {}, ctx) {
 async function transition(payload, ctx, spec) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (typeof payload.matchId !== 'string' || !payload.matchId) return ok(refused('缺少比赛编号'));
+  if (!canReadAssociationSpace(ctx)) return ok(refused('账号已停用，或没有本协会的访问权限'));
 
-  // 【2026-10-26 第六轮 D】只要「这场比赛的两队选手 + 操作者」的学院关系。
-  // 原来读全校名册 + 全量账号（2000 人 40 次 RPC），而一场比赛最多涉及 4 个人。
-  // 这里多一次比赛点读是为了拿到参赛者编号——事务内仍会重读一次做权限判定。
-  const snapshot = await ctx.repo.forScope(ctx).matches.getById(payload.matchId);
-  const dir = await recordDirOf(ctx, snapshot);
+  // 学院关系只对「学院负责人」这一档有意义（与 getSchoolMatch 同口径）：
+  // 管理员与参赛者本人在 canConfirm / canRecordScore 里更早就返回了。
+  const dir = legacyRoleOf(ctx) === ROLE.STAFF
+    ? await recordDirOf(ctx, await ctx.repo.forScope(ctx).matches.getById(payload.matchId))
+    : EMPTY_RECORD_DIR;
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
     if (!canReadAssociationSpace(fresh)) return refused('账号已停用，或没有本协会的访问权限');
@@ -838,7 +850,10 @@ async function transition(payload, ctx, spec) {
       return refused('这场比赛还没有比分，请先录入成绩');
     }
     // 先答复「你有没有资格」，再谈「赛事还让不让改」（与下面 precondition 同序）。
-    const terminal = await scheduledEventBlocker(tx, doc, { allowBeforeStart: spec.action === 'reject' });
+    const eventCache = {};
+    const terminal = await scheduledEventBlocker(tx, doc, {
+      allowBeforeStart: spec.action === 'reject', cache: eventCache,
+    });
     if (terminal) return refused(terminal);
 
     const nowIso = iso(ctx.now);
@@ -846,7 +861,10 @@ async function transition(payload, ctx, spec) {
     // 任何一步失败整体回滚，不会出现「分涨了比赛没生效」或反过来。
     let settlement = null;
     if (spec.settle) {
-      const event = doc.eventId ? await tx.events.getById(doc.eventId) : null;
+      // 复用上面终态闸已点读的赛事文档，不再同一事务里重复读一次。
+      const event = doc.eventId
+        ? (eventCache.event !== undefined ? eventCache.event : await tx.events.getById(doc.eventId))
+        : null;
       settlement = (await settleMatchInTransaction(tx, fresh, doc, { event })).settlement;
     }
     const patch = { ...spec.patch(doc), action: spec.action, actor: ctx.actorId, actedAt: nowIso };
@@ -862,7 +880,8 @@ async function transition(payload, ctx, spec) {
     if (next.status === MATCH_STATUS.REVOKED && doc.status !== MATCH_STATUS.REVOKED) {
       await releasePairUsage(tx, fresh, next);
     }
-    return { ok: true, match: matchSummary(next, fresh, dir), message: '' };
+    return { ok: true, match: matchSummary(next, fresh, dir), message: '',
+      ...(spec.settle ? { rawMatch: next } : {}) };
   });
   return ok(result);
 }
@@ -901,7 +920,7 @@ async function forfeitSchoolMatch(payload = {}, ctx) {
     await tx.audit.append({ _id: matchAuditKey(doc._id, 'forfeitMatch', next.revision),
       action: 'forfeitMatch', schoolId: fresh.schoolId, association: fresh.association,
       actorId: fresh.actorId, matchId: doc._id, targetUserId: forfeitBy, at: nowIso });
-    return { ok: true, match: matchSummary(next, fresh, dir), message: '' };
+    return { ok: true, match: matchSummary(next, fresh, dir), message: '', rawMatch: next };
   });
   const resolved = await advanceAfterResolved(ctx, result);
   return ok(await advanceCollegeAfterResolved(ctx, resolved));
@@ -910,11 +929,11 @@ async function forfeitSchoolMatch(payload = {}, ctx) {
 async function assignSchoolMatchReferee(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (typeof payload.matchId !== 'string' || !payload.matchId) return ok(refused('缺少比赛编号'));
+  // 指派裁判仅管理员：0-IO 快拒，不再事务外点读比赛与学院关系。
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有管理员可以指派裁判'));
 
   const refereeId = String(payload.refereeId || '').trim();
-  // 【2026-10-26 第六轮 D】matchSummary 只需要这场比赛的参赛者学院，用 recordDirOf 点读。
-  const snapshot = await ctx.repo.forScope(ctx).matches.getById(payload.matchId);
-  const dir = await recordDirOf(ctx, snapshot);
+  const dir = EMPTY_RECORD_DIR;
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
     // 指派裁判是管理动作：事务内按最新身份重判（请求期间被撤权不予放行，F1/F2 同类）

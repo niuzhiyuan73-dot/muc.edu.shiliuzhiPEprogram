@@ -87,11 +87,15 @@ async function getTeamMatchStats(payload, ctx) {
   const editor = canEdit(ctx, match);
   if (!editor && !match.sportPublished) return ok(refused('这场还没发布，报告暂不可查看'));
   const report = editor ? match.sportDraft || match.sportPublished : match.sportPublished;
+  // 未编辑时 report 与 published 是同一份文档：只克隆一次，避免整份报告重复序列化。
+  const reportCopy = report ? clone(report) : null;
+  const publishedCopy = match.sportPublished
+    ? (match.sportPublished === report ? reportCopy : clone(match.sportPublished)) : null;
   return ok({ ok: true, sportFormat: 'football11', matchId: match._id, eventId: event._id,
     revision: Number(match.revision) || 0, rules: event.rules, format: event.format,
     teamAName: teams[0]?.name || match.teamA, teamBName: teams[1]?.name || match.teamB,
-    report: report ? clone(report) : null,
-    publishedReport: match.sportPublished ? clone(match.sportPublished) : null,
+    report: reportCopy,
+    publishedReport: publishedCopy,
     rosters: { A: entries[0]?.roster || [], B: entries[1]?.roster || [] },
     lineups: editor ? match.sportLineups || {} : {},
     canEdit: editor && event.status !== 'canceled' && match.status !== 'canceled',
@@ -102,17 +106,26 @@ async function getTeamMatchStats(payload, ctx) {
 }
 
 /** 幂等回执随场次保存（最近 32 次），先查回执再比版本；任何拒绝都不写入。 */
-async function mutate(payload, ctx, action, operation, { dependencies = false } = {}) {
+async function mutate(payload, ctx, action, operation, { dependencies = false, sides = ['A', 'B'], loadTeams = false } = {}) {
   if (!canRead(ctx)) return ok(refused('账号或本校在册会员身份已失效'));
   if (!requestPattern.test(payload.requestId || '') || !Number.isInteger(payload.expectRevision)) return ok(refused('缺少请求编号或比赛版本，请刷新后重试'));
-  const outside = await readTarget(payload, ctx);
-  if (!outside.ok) return ok(outside);
+  // 事务外只在「发布改判可能波及下游」时读本场与赛事；其余动作的事务外不预读，
+  // 更不读报名与球队（事务内按动作声明按需读取）。
+  let outsideMatch = null;
+  let outsideEvent = null;
+  if (dependencies && payload.approve === true) {
+    const outsideRepo = ctx.repo.forScope(ctx);
+    outsideMatch = await outsideRepo.teamMatches.getById(payload.matchId);
+    if (!scoped(outsideMatch, ctx)) return ok(refused('比赛不存在，或不在本协会'));
+    outsideEvent = await outsideRepo.teamEvents.getById(outsideMatch.eventId);
+    if (!validEvent(ctx, outsideEvent, outsideMatch)) return ok(refused('赛事运动规则与协会不符'));
+  }
   const needDownstream = Boolean(dependencies && payload.approve === true
-    && outside.match.sportPublished && outside.event.format === 'single_elim');
-  const related = needDownstream ? (await outside.repo.teamMatches.listByEvent(outside.event._id))
-    .filter(m => m._id !== outside.match._id) : [];
+    && outsideMatch && outsideMatch.sportPublished && outsideEvent.format === 'single_elim');
+  const related = needDownstream ? (await ctx.repo.forScope(ctx).teamMatches.listByEvent(outsideEvent._id))
+    .filter(m => m._id !== outsideMatch._id) : [];
   if (related.length > 55) return ok(refused('关联赛程超过单次处理容量，请分届办赛'));
-  const basis = outside.event.revision || 0;
+  const basis = outsideEvent ? (outsideEvent.revision || 0) : 0;
   return ok(await ctx.repo.transaction(async root => {
     const context = await buildSchoolContext({ repo: root, actorId: ctx.actorId, scope: ctx, now: ctx.now });
     const fresh = { ...context, now: new Date(context.now).toISOString() };
@@ -130,11 +143,12 @@ async function mutate(payload, ctx, action, operation, { dependencies = false } 
     if (event.status === 'canceled' || match.status === 'canceled') return refused('赛事或比赛已取消');
     const rosters = {};
     const teams = {};
-    for (const [side, id] of [['A', match.teamA], ['B', match.teamB]]) {
+    for (const side of sides) {
+      const id = side === 'A' ? match.teamA : match.teamB;
       const entry = await tx.teamEventEntries.getById(entryKey(event._id, id));
       if (!entry || entry.status !== 'locked') return refused('请先锁定参赛名单');
       rosters[side] = entry.roster || [];
-      teams[side] = await tx.teams.getById(id);
+      if (loadTeams) teams[side] = await tx.teams.getById(id);
     }
     const downstream = [];
     for (const row of related) {
@@ -153,6 +167,7 @@ async function mutate(payload, ctx, action, operation, { dependencies = false } 
     // operation 仅构建写计划，全部点读结束后才落库。
     for (const doc of output.downstreamWrites || []) await tx.teamMatches.set(doc._id, doc);
     await tx.teamMatches.set(match._id, next);
+    // G3 单栅栏：所有比赛写事务统一推进赛事版本，作为并发判断的唯一锚点。
     await tx.teamEvents.set(event._id, { ...event, ...(output.eventPatch || {}),
       revision: (event.revision || 0) + 1, updatedAt: fresh.now });
     return result;
@@ -192,6 +207,9 @@ async function recordTeamMatch(payload, ctx) {
 }
 
 async function publishTeamMatch(payload, ctx) {
+  // 审核发布仅管理员：0-IO 快拒，避免越权请求白读比赛/报名/球队再被拒。
+  if (!canRead(ctx)) return ok(refused('账号或本校在册会员身份已失效'));
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以审核发布'));
   return mutate(payload, ctx, 'publish', async ({ fresh, match, event, rosters, downstream }) => {
     if (!canManageAssociationSpace(fresh)) return refused('只有协会负责人及以上可以审核发布');
     if (!match.sportDraft) return refused('没有待审核的足球报告');
@@ -255,16 +273,19 @@ async function getTeamMatchLineup(payload, ctx) {
 }
 
 async function saveTeamMatchLineup(payload, ctx) {
+  const side = payload.side;
+  if (requestPattern.test(payload.requestId || '') && Number.isInteger(payload.expectRevision)
+    && !['A', 'B'].includes(side)) {
+    return ok(refused('缺少出场方 A/B'));
+  }
   return mutate(payload, ctx, 'lineup', async ({ fresh, match, event, teams, rosters }) => {
-    const side = payload.side;
-    if (!['A', 'B'].includes(side)) return refused('缺少出场方 A/B');
     if (!canManageAssociationSpace(fresh) && teams[side]?.captainId !== fresh.actorId) return refused('只能定自己队的单场名单');
     if (match.sportDraft || match.sportPublished) return refused('已有赛后报告，名单须随报告更正并审核');
     const { normalizeSide } = require('../../shared/utils/football-report');
     const normalized = normalizeSide(payload.lineup, rosters[side], event.rules, false);
     if (!normalized.ok) return normalized;
     return { ok: true, patch: { sportLineups: { ...match.sportLineups, [side]: normalized.value } } };
-  });
+  }, { sides: side === 'A' ? ['A'] : side === 'B' ? ['B'] : [], loadTeams: true });
 }
 
 function aggregate(matches, userId) {

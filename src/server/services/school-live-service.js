@@ -55,6 +55,20 @@ function mayRecord(doc, ctx, dir) {
   return canRecordScore(doc, ctx.actorId, recordOptions(ctx, dir));
 }
 
+/** 事务外 0-IO 快拒：只查登录、编号、读权限与项目计分规则，不读库。 */
+function precheck(payload, ctx) {
+  if (!ctx.actorId) return '请先登录';
+  if (typeof payload.matchId !== 'string' || !payload.matchId) return '缺少比赛编号';
+  if (!canReadAssociationSpace(ctx)) return '没有读取协会空间的权限';
+  const blockedScore = personalScoreBlocker(ctx);
+  if (blockedScore) return blockedScore;
+  if (payload && payload.scoring === 'tennis') {
+    const payloadModeBlock = scoringModeBlocker(ctx, payload);
+    if (payloadModeBlock) return payloadModeBlock;
+  }
+  return '';
+}
+
 /** 写接口公共入参：登录、比赛编号、读权限、计分权。 */
 async function guard(payload, ctx) {
   if (!ctx.actorId) return { error: '请先登录' };
@@ -95,6 +109,8 @@ async function transactionGuard(tx, payload, ctx) {
 
 async function startSchoolLiveScore(payload = {}, ctx) {
   if (!payload.matchId) return ok(refused('缺少比赛编号', { live: null }));
+  const early = precheck(payload, ctx);
+  if (early) return ok(refused(early, { live: null }));
 
   const id = schoolLiveKey(payload.matchId, ctx);
   const live = await ctx.repo.transaction(async tx => {
@@ -114,9 +130,15 @@ async function startSchoolLiveScore(payload = {}, ctx) {
 
 async function recordSchoolRally(payload = {}, ctx) {
   if (!payload.matchId) return ok(refused('缺少比赛编号', { live: null }));
+  const early = precheck(payload, ctx);
+  if (early) return ok(refused(early, { live: null }));
 
   const id = schoolLiveKey(payload.matchId, ctx);
   const side = payload.side;
+  // 纯参数校验放在事务外：非法判球方不必先读上下文、比赛与实时态再被拒。
+  if (side !== SIDE.A && side !== SIDE.B) {
+    return ok(refused('判球方不合法', { live: null }));
+  }
   // 编号必填且必须合法：它既是幂等去重的依据（缺了就会重复计分），
   // 又会原样落库成文档字段（过长会把整场计分台写死），见 RALLY_ID_PATTERN。
   const rallyId = typeof payload.rallyId === 'string' ? payload.rallyId.trim() : '';
@@ -152,6 +174,8 @@ async function recordSchoolRally(payload = {}, ctx) {
 
 async function undoSchoolRally(payload = {}, ctx) {
   if (!payload.matchId) return ok(refused('缺少比赛编号', { live: null }));
+  const early = precheck(payload, ctx);
+  if (early) return ok(refused(early, { live: null }));
 
   const id = schoolLiveKey(payload.matchId, ctx);
   const result = await ctx.repo.transaction(async tx => {
@@ -185,6 +209,8 @@ async function undoSchoolRally(payload = {}, ctx) {
 
 async function finishSchoolLiveScore(payload = {}, ctx) {
   if (!payload.matchId) return ok(refused('缺少比赛编号', { live: null, match: null }));
+  const early = precheck(payload, ctx);
+  if (early) return ok(refused(early, { live: null, match: null }));
 
   const id = schoolLiveKey(payload.matchId, ctx);
   const matchId = payload.matchId;
@@ -218,7 +244,7 @@ async function finishSchoolLiveScore(payload = {}, ctx) {
     // 盖 finalizedAt 章：此后 undoRally 一律拒绝，实时态转只读。
     const live = { ...current, finalizedAt: ctx.now, updatedBy: ctx.actorId, updatedAt: ctx.now };
     await tx.liveScores.set(id, live);
-    return { ok: true, live, match: matchSummary(nextMatch, ctx, ready.dir), message: '' };
+    return { ok: true, live, match: matchSummary(nextMatch, ready.ctx, ready.dir), message: '' };
   });
   return ok(result);
 }

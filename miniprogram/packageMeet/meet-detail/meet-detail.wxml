@@ -34,7 +34,7 @@
     </view>
 
     <view class="meet-section-title">项目清单</view>
-    <view wx:if="{{!isDraft}}" class="meet-section-hint">点项目查看该项目的成绩</view>
+    <view wx:if="{{!isDraft && (!meet || meet.status !== 'registration')}}" class="meet-section-hint">点项目查看该项目的成绩</view>
     <view wx:if="{{events.length === 0}}" class="empty-state">
       <view class="empty-state-icon">📋</view>
       <view class="empty-state-text">还没有选择项目</view>
@@ -46,7 +46,7 @@
       wx:for="{{events}}"
       wx:key="eventKey"
       class="card meet-event"
-      hover-class="{{isDraft ? '' : 'meet-event-pressed'}}"
+      hover-class="{{isDraft || (meet && meet.status === 'registration') ? '' : 'meet-event-pressed'}}"
       data-event-key="{{item.eventKey}}"
       bindtap="onOpenEventResult"
     >

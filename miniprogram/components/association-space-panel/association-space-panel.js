@@ -240,12 +240,14 @@ Component({
     },
 
     onPullDownRefresh() {
-      const active = this.data.activeSub || DEFAULT_SUB;
-      if (active !== 'group') this.groupLoaded = false;
-      if (active !== 'notice') this.noticeLoaded = false;
-      if (active !== 'member') this.memberLoaded = false;
-      if (active !== 'training') this.trainingLoaded = false;
       return this.refresh().then(() => this.refreshOpenTrainingDetail()).finally(() => wx.stopPullDownRefresh());
+    },
+
+    resetInactiveSubLoaded(activeSub) {
+      if (activeSub !== 'group') this.groupLoaded = false;
+      if (activeSub !== 'notice') this.noticeLoaded = false;
+      if (activeSub !== 'member') this.memberLoaded = false;
+      if (activeSub !== 'training') this.trainingLoaded = false;
     },
 
     /** 组装当前范围（学校 + 协会），并固定成本次的客户端 */
@@ -294,18 +296,16 @@ Component({
           // 演示简称只在 mock 数据源下兜底；云端模式读不到就留空，不拿演示数据冒充。
           resolved = resolved || (isMockNow()
             ? require('../../services/school-demo.js').schoolShortName(scope.schoolId) : '');
-          schoolNames[scope.schoolId] = resolved;
+          if (resolved) schoolNames[scope.schoolId] = resolved;
           return resolved;
         };
 
         const activeSub = this.data.activeSub || DEFAULT_SUB;
+        this.resetInactiveSubLoaded(activeSub);
         const fetchActive = () => {
           if (activeSub === 'group') return this.loadGroups();
           if (activeSub === 'notice') return this.loadNotices();
-          if (activeSub === 'member') {
-            this.memberLoaded = true;
-            return this.loadMembers();
-          }
+          if (activeSub === 'member') return this.loadMembers();
           return this.loadTrainings();
         };
 
@@ -410,10 +410,7 @@ Component({
       if (sub !== 'training') this.clearTrainingDetailTimer();
       // 分组 / 成员 / 通知首次展开时才拉第一页；挂过之后保留状态，来回切不重拉。
       if (sub === 'group' && !this.groupLoaded) return this.loadGroups();
-      if (sub === 'member' && !this.memberLoaded) {
-        this.memberLoaded = true;
-        return this.loadMembers();
-      }
+      if (sub === 'member' && !this.memberLoaded) return this.loadMembers();
       if (sub === 'notice' && !this.noticeLoaded) return this.loadNotices();
       if (sub === 'training') {
         return this.trainingLoaded ? this.refreshOpenTrainingDetail() : this.loadTrainings();

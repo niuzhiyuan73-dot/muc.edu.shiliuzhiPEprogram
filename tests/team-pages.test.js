@@ -337,3 +337,14 @@ test('球队详情 —— 归档失败不返回上一页', async () => {
     });
   } finally { global.wx = previous; }
 });
+
+test('球队详情 —— 院队候选池拉取失败时不打开挑人弹窗并给出提示', () => withApi({
+  getTeam: () => ({ ok: true, team: { ...TEAM, isCollegeTeam: true, canManage: true }, members: [], pendingCount: 0 }),
+  getCollegeTeam: () => ({ ok: false, message: '暂无权限' }),
+}, async () => {
+  const page = instantiate(loadPage('team-detail/team-detail.js'));
+  await page.onLoad({ teamId: 'tm_college' });
+  await page.onOpenPick();
+  assert.equal(page.data.pickOpen, false);
+  assert.match(page.data.notice, /候选名单加载失败/);
+}));

@@ -138,6 +138,18 @@ test('比赛流水 —— 点「加载更多」扩大窗口，且不动 view.rec
   assert.equal(page.data.view.records, all, '不能换成新数组，否则外部持有的引用会失效');
 });
 
+test('比赛面板 —— 下拉刷新清空 viewContext 缓存并重新拉取上下文', async () => {
+  const page = instantiate(config);
+  page.viewContext = { stale: true };
+  page.viewContextKey = 'muc|pkb';
+  let cleared = false;
+  page.refresh = async () => {
+    cleared = page.viewContext === null && page.viewContextKey === '';
+  };
+  await page.onPullDownRefresh();
+  assert.equal(cleared, true, '下拉刷新前必须清掉缓存上下文');
+});
+
 test('比赛流水 —— 不足一屏时不出现「加载更多」', () => {
   const page = instantiate(config);
   const all = makeRecords(8);

@@ -116,12 +116,20 @@ test('删组/赛程调度不写身份文档：不清任何上下文；运动会�
       { protocolVersion: 2, schoolId: 'muc', meetId: 'm1', action: 'publishMeetSchedule', payload: {} },
       { repo: repo(), openId: 'mock_openid_muc_admin', now: NOW },
     );
+    await handleSchoolRequest(
+      { protocolVersion: 2, schoolId: 'muc', meetId: 'm1', action: 'configureMeetEvent', payload: {} },
+      { repo: repo(), openId: 'mock_openid_muc_admin', now: NOW },
+    );
+    await handleSchoolRequest(
+      { protocolVersion: 2, schoolId: 'muc', meetId: 'm1', action: 'removeMeetEvent', payload: {} },
+      { repo: repo(), openId: 'mock_openid_muc_admin', now: NOW },
+    );
   } finally {
     contextCache.invalidateAll = origAll;
     contextCache.invalidateScope = origScope;
     contextCache.invalidateMeet = origMeet;
   }
-  assert.deepEqual(calls.meet, [['muc', 'm1'], ['muc', 'm1']]);
+  assert.deepEqual(calls.meet, [['muc', 'm1'], ['muc', 'm1'], ['muc', 'm1'], ['muc', 'm1']]);
 
   contextCache.__setTtlForTest(5000);
   try {

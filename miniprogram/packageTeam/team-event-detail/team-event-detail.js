@@ -268,6 +268,9 @@ Page(withDetailExperience({
       // 或把已结束的场次重新塞回新订阅。
       this.liveWatchMatches = rounds.flatMap(round => round.matches || []);
       this.setData({ rounds });
+      if (this.liveWatchIds(this.liveWatchMatches).join('|') !== this.liveWatchKey) {
+        this.watchScores(this.liveWatchMatches);
+      }
     }, { fetch: async matchIds => {
       const scores = [];
       for (let i = 0; i < matchIds.length; i += 50) {
@@ -377,7 +380,9 @@ Page(withDetailExperience({
         footballByes: (event.draw?.byes || []).map(id => (result.entries || []).find(row => row.teamId === id)?.teamName || id),
         canManage: event.canManage === true,
       });
-      if (event.supportsMatchData !== false) this.onLoadPlayerStats(seq);
+      // 报名/锁定/无已发布场次阶段没有个人榜可读：只在存在已发布场次时拉取。
+      const hasPublished = (result.matches || []).some(match => match.status === 'published');
+      if (event.supportsMatchData !== false && hasPublished) this.onLoadPlayerStats(seq);
       else this.setData({ playerStats: [], playerStatsError: '' });
       this.watchScores(result.matches || []);
       return undefined;
@@ -780,7 +785,7 @@ Page(withDetailExperience({
   },
 
   async onReopenEntries() {
-    if (this.data.acting) return;
+    if (this.data.busy) return;
     const confirmed = await new Promise(resolve => wx.showModal({
       title: '恢复球队报名', content: '已通过的球队会保留审核结果，报名与审核重新开放。确定继续？',
       success: result => resolve(Boolean(result.confirm)), fail: () => resolve(false),
@@ -1588,7 +1593,7 @@ Page(withDetailExperience({
   async onReopenScore(event) {
     const { matchid } = event.currentTarget.dataset;
     const match = this.matchOf(matchid);
-    if (!match?.canReopenScore || this.data.acting) return;
+    if (!match?.canReopenScore || this.data.busy) return;
     const confirmed = await new Promise(resolve => wx.showModal({
       title: '退回已发布比分',
       content: '原比分与统计会暂时退出公开战绩，重录并审核后重新发布。确定继续？',

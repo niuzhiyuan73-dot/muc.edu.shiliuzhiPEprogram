@@ -109,8 +109,9 @@ function normalizeMemberIds(input, max = MAX_MEMBERS_PER_WRITE) {
  * 事务内只需比对 `fresh.school.rosterRevision`，替代事务内 2N 串行点读。
  * @returns {Promise<{ok:boolean, message?:string, rosterRevision?:number}>}
  */
-async function assertEligibleMembersPreTx(ctx, userIds) {
-  const rosterRevision = Number(ctx.school && ctx.school.rosterRevision || 0);
+async function assertEligibleMembersPreTx(ctx, userIds, { freshSchool = false } = {}) {
+  const school = freshSchool ? await ctx.repo.schools.getById(ctx.schoolId) : ctx.school;
+  const rosterRevision = Number(school && school.rosterRevision || 0);
   if (!Array.isArray(userIds) || userIds.length === 0) return { ok: true, rosterRevision };
   const [users, members] = await Promise.all([
     ctx.repo.users.listByIds(userIds),
@@ -286,7 +287,7 @@ async function createAssociationGroup(payload = {}, ctx) {
   if (!members.ok) return ok(refused(members.message));
   const token = payload.requestId;
   if (typeof token !== 'string' || !REQUEST_ID_PATTERN.test(token)) return ok(refused('创建请求编号无效'));
-  const precheck = await assertEligibleMembersPreTx(ctx, members.ids);
+  const precheck = await assertEligibleMembersPreTx(ctx, members.ids, { freshSchool: true });
   if (!precheck.ok) return ok(refused(precheck.message));
 
   const fingerprint = JSON.stringify([name.value, description.value, [...members.ids].sort()]);
@@ -408,11 +409,20 @@ async function addAssociationGroupMembers(payload = {}, ctx) {
   if (!members.ids.length) return ok(refused('请选择要加入的成员'));
   const precheck = await assertEligibleMembersPreTx(ctx, members.ids);
   if (!precheck.ok) return ok(refused(precheck.message));
+  let rosterRevision = precheck.rosterRevision;
   let added = 0, result;
   // 添加每人四次操作，20 人一批可留出身份、组版本和审计的固定开销。
   for (let offset = 0; offset < members.ids.length; offset += 20) {
-    try { result = await addGroupMemberBatch(payload, ctx, members.ids.slice(offset, offset + 20), precheck.rosterRevision); }
+    const batch = members.ids.slice(offset, offset + 20);
+    try { result = await addGroupMemberBatch(payload, ctx, batch, rosterRevision); }
     catch (error) { return ok(refused('已添加 ' + added + ' 人；添加未完成，请重试，已加入成员不会重复添加', { added, partial: added > 0 })); }
+    if (!result.ok && result.code === 'ROSTER_CHANGED') {
+      const refreshed = await assertEligibleMembersPreTx(ctx, members.ids.slice(offset), { freshSchool: true });
+      if (!refreshed.ok) return ok(refused('已添加 ' + added + ' 人；' + refreshed.message, { added, partial: added > 0 }));
+      rosterRevision = refreshed.rosterRevision;
+      try { result = await addGroupMemberBatch(payload, ctx, batch, rosterRevision); }
+      catch (error) { return ok(refused('已添加 ' + added + ' 人；添加未完成，请重试，已加入成员不会重复添加', { added, partial: added > 0 })); }
+    }
     if (!result.ok) return ok(refused('已添加 ' + added + ' 人；' + result.message, { added, partial: added > 0 }));
     added += result.added || 0;
   }
@@ -424,7 +434,7 @@ async function addGroupMemberBatch(payload, ctx, ids, expectedRosterRevision) {
     const fresh = await freshContext(tx, ctx);
     if (!canManageAssociationSpace(fresh)) return refused('只有协会负责人及以上可以添加成员');
     if (Number(fresh.school && fresh.school.rosterRevision || 0) !== expectedRosterRevision) {
-      return refused('学校名册已变更，请刷新后重试');
+      return refused('学校名册已变更，请刷新后重试', { code: 'ROSTER_CHANGED' });
     }
     const group = await tx.associationGroups.getById(payload.groupId);
     if (!isLiveGroupDoc(group, fresh)) return refused('小组不存在');

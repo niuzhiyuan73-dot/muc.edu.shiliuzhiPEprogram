@@ -7,14 +7,6 @@ function stableJson(doc) {
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
 }
 
-async function unchanged(tx, collection, docs) {
-  for (const doc of docs) {
-    const current = await tx[collection].getById(doc._id);
-    if (stableJson(current) !== stableJson(doc)) return false;
-  }
-  return true;
-}
-
 /** 同 unchanged，但返回事务内重读到的当前文档；变化或缺失返回 null。 */
 async function unchangedDoc(tx, collection, snapshot) {
   if (!snapshot) return null;
@@ -205,6 +197,6 @@ async function updateMeetStandings(tx, { schoolId, meetId, oldRows, newRows, now
 
 module.exports = {
   updateMeetStandings, changedStandingCollegeCount, canOfficiate,
-  unchanged, unchangedDoc, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment,
+  unchangedDoc, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment,
   scheduleRevisionOf, touchScheduleRevision,
 };

@@ -156,7 +156,7 @@ Page(withDetailExperience({
 
   /** 点项目：弹层只看这一个项目的成绩（同项目再次点开命中缓存） */
   onOpenEventResult(event) {
-    if (this.data.isDraft) return undefined;
+    if (this.data.isDraft || (this.data.meet && this.data.meet.status === 'registration')) return undefined;
     const eventKey = event.currentTarget.dataset.eventKey;
     if (!eventKey) return undefined;
     const row = this.data.events.find((item) => item.eventKey === eventKey) || null;

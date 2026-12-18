@@ -6242,13 +6242,22 @@ async function liveScoreMatch(fx) {
 
 test('实时计分台 —— 未登录不开台', async () => {
   const fx = schoolEventFixture();
-  // 演示环境里每个账号都有一个平台身份，「未登录」只能靠换掉身份接口来模拟：
-  // 问不到人时页面就该把人挡在登录这一步（见 live-score.currentActorId）。
-  const identityModule = require('../miniprogram/services/school-identity.js');
-  const original = identityModule.forSchoolIdentity;
+  // 页面现在一次 getSchoolMatch(presentation) 同时取比赛、本人与昵称：
+  // 「未登录」由该视图的 viewer 为空模拟，不再单独问身份会话。
+  const space = require('../miniprogram/services/association-space.js');
+  const original = space.forScope;
   try {
     const matchId = await liveScoreMatch(fx);
-    identityModule.forSchoolIdentity = () => ({ getSchoolIdentitySession: async () => ({ user: null }) });
+    space.forScope = scope => {
+      const api = original(scope);
+      return {
+        ...api,
+        getSchoolMatch: async ({ matchId: id, presentation }) => {
+          const res = await original(scope).getSchoolMatch({ matchId: id, presentation });
+          return { ...res, viewer: null, members: [] };
+        },
+      };
+    };
 
     const page = instantiate(liveScoreConfig);
     await page.onLoad({ matchId });
@@ -6257,7 +6266,7 @@ test('实时计分台 —— 未登录不开台', async () => {
     assert.strictEqual(page.data.error, '');
     assert.strictEqual(page.data.blockReason, '请先登录后再计分');
   } finally {
-    identityModule.forSchoolIdentity = original;
+    space.forScope = original;
     fx.restore();
   }
 });

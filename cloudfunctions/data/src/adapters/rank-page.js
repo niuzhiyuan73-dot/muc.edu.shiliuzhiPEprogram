@@ -469,15 +469,24 @@ function pointsBase(db, command, scope, options, materialized) {
   }
   const pointsPath = 'seasonPointsByAssociation.' + association;
   if (materialized) match[pointsPath] = _.gt(0);
+  // keyset 条件（名次计数 / 游标翻页）在物化分支下压到 $lookup(users) 之前：
+  // 先按积分边界缩小行集，再只对命中的行做账号联表与资格复查。
+  const applyKeyset = (query) => {
+    let next = query;
+    if (options.keysetBefore) next = next.match(keysetQuery(command, options.keysetBefore, POINTS_FIELDS, true));
+    if (options.keysetAfter) next = next.match(keysetQuery(command, options.keysetAfter, POINTS_FIELDS, false));
+    return next;
+  };
   let query = db.collection(COLLECTIONS.schoolMembers).aggregate().match(match);
+  if (materialized) {
+    query = applyKeyset(query.addFields({ points: '$' + pointsPath }));
+  }
   if (!options.userIds) {
     query = query.lookup({ from: COLLECTIONS.users, localField: 'userId', foreignField: '_id', as: 'account' })
       .unwind('$account')
       .match({ 'account.platformStatus': 'active', 'account.primarySchoolId': scope.schoolId });
   }
-  if (materialized) {
-    query = query.addFields({ points: '$' + pointsPath });
-  } else {
+  if (!materialized) {
     const resetTime = validResetTime(options.season && options.season.resetTime)
       ? new Date(options.season.resetTime).toISOString()
       : '';
@@ -549,11 +558,14 @@ function pointsBase(db, command, scope, options, materialized) {
         $.ifNull([$.arrayElemAt(['$eventPoint.total', 0]), 0]),
         $.size('$trainingFacts'),
       ]) });
+    // 未物化分支的 points 是现算字段，keyset 必须排在 addFields 之后。
+    query = applyKeyset(query);
   }
   if (options.userIds) return query.project({ _id: 0, userId: 1, points: 1 });
+  // 物化分支首阶段已按 seasonPoints>0 过滤（addFields 后 points 即该值），不再重复 match。
+  if (!materialized) query = query.match({ points: _.gt(0) });
   const names = options.keyword ? searchNameExpressions($, options) : null;
   return query
-    .match({ points: _.gt(0) })
     .project({
       _id: 0, userId: 1, points: 1,
       nickName: $.ifNull(['$account.nickName', '']),
@@ -599,11 +611,11 @@ async function readPointsPosition(db, command, scope, options = {}) {
   const materialized = pointsMaterialized(query.season);
   const fetched = rowsOf(await pointsBase(db, command, scope,
     { ...query, onlyUserId: options.userId }, materialized)
-    .match({ userId: options.userId }).limit(1).project(POINTS_OUTPUT).end());
+    .limit(1).project(POINTS_OUTPUT).end());
   const row = fetched[0];
   if (!row) return null;
-  const counts = rowsOf(await pointsBase(db, command, scope, query, materialized)
-    .match(keysetQuery(command, pointsKey(row), POINTS_FIELDS, true)).count('total').end());
+  const counts = rowsOf(await pointsBase(db, command, scope,
+    { ...query, keysetBefore: pointsKey(row) }, materialized).count('total').end());
   return { ...row, rank: num(counts.length ? counts[0].total : 0) + 1 };
 }
 
@@ -619,16 +631,16 @@ async function readPointsPage(db, command, scope, options = {}) {
   if (cursor) {
     const boundaryRows = rowsOf(await pointsBase(db, command, scope,
       { ...query, onlyUserId: cursor.k[1] }, materialized)
-      .match({ userId: cursor.k[1] }).limit(1).project(POINTS_OUTPUT).end());
+      .limit(1).project(POINTS_OUTPUT).end());
     const boundary = boundaryRows[0];
     if (!boundary || rankBoundaryHash(boundary, query) !== cursor.b
       || compareQueryKey(pointsKey(boundary), cursor.k, POINTS_FIELDS) !== 0) {
       return { resetRequired: true, rows: [], total: 0, hasMore: false, nextCursor: '' };
     }
   }
-  let pageQuery = pointsBase(db, command, scope, query, materialized);
+  let pageQuery = pointsBase(db, command, scope,
+    cursor ? { ...query, keysetAfter: cursor.k } : query, materialized);
   if (query.keyword) pageQuery = pageQuery.match(command.expr(keywordExpression(command.aggregate, query.keyword)));
-  if (cursor) pageQuery = pageQuery.match(keysetQuery(command, cursor.k, POINTS_FIELDS, false));
   const limit = Math.max(1, Math.min(Number(query.limit) || 20, 50));
   const fetched = rowsOf(await pageQuery.sort({ points: -1, userId: 1 })
     .limit(limit + 1).project(POINTS_OUTPUT).end());

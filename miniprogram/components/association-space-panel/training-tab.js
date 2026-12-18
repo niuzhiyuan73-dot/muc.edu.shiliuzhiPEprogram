@@ -22,7 +22,6 @@ module.exports = {
     /** 首屏（默认页签）与切回时按当前筛选拉第一页 */
     loadTrainings() {
       if (!this.api) return Promise.resolve(false);
-      this.trainingLoaded = true;
       // 请求序号：快速切筛选时旧响应不得覆盖新列表（否则高亮「已结束」、
       // 列表却是「进行中」，游标也随之错位）。与成员页签同一写法。
       const seq = this.trainingSeq = (this.trainingSeq || 0) + 1;
@@ -34,6 +33,7 @@ module.exports = {
         .then((result) => {
           if (stale()) return true;
           const failed = !result || !result.ok;
+          if (!failed) this.trainingLoaded = true;
           this._trainingDeniedMessage = failed ? ((result && result.message) || '没有读取协会空间的权限') : '';
           this._trainingFetchError = '';
           this.setData({

@@ -28,7 +28,7 @@
       <view wx:if="{{team.canApply}}" class="btn btn-primary" bindtap="onApply">申请加入</view>
       <view wx:elif="{{team.pending}}" class="hint-inline">入队申请已提交，等队长审批</view>
       <view wx:if="{{team.isMine && !team.isCaptain}}" class="btn btn-ghost" bindtap="onLeave">退队</view>
-      <view wx:if="{{canPickMembers}}" class="btn btn-primary" bindtap="onOpenPick">添加队员</view>
+      <view wx:if="{{team.isCollegeTeam && team.canManage}}" class="btn btn-primary" bindtap="onOpenPick">添加队员</view>
     </view>
 
     <!-- 院队挑人：候选池 = 本学院在该项目的在册会员 -->
@@ -98,7 +98,7 @@
               bindtap="onTransfer"
             >转队长</view>
             <view
-              wx:elif="{{team.isCollegeTeam && canPickMembers && item.status === 'active'}}"
+              wx:elif="{{team.isCollegeTeam && team.canManage && item.status === 'active'}}"
               class="mini"
               data-userid="{{item.userId}}"
               bindtap="onRemoveMember"

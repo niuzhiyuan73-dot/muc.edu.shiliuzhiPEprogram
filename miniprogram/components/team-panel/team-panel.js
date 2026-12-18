@@ -86,7 +86,7 @@ Component({
       this.loadRequest = request;
       this.setData({ themeClass: currentThemeClass() });
       try {
-        const result = await space.forScope(scope).listTeams({});
+        const result = await space.forScope(scope).listTeams({ limit: PANEL_LIMIT });
         if (request !== this.loadRequest) return undefined;
         this.loaded = true;
         if (!result || result.ok !== true) {
@@ -98,8 +98,8 @@ Component({
           loading: false,
           error: '',
           teams: teams.slice(0, PANEL_LIMIT),
-          total: teams.length,
-          more: Math.max(0, teams.length - PANEL_LIMIT),
+          total: Number.isFinite(Number(result.total)) ? Number(result.total) : teams.length,
+          more: Math.max(0, (Number(result.total) || teams.length) - PANEL_LIMIT),
         });
         return undefined;
       } catch (err) {

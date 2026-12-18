@@ -50,28 +50,6 @@ function listFilter(payload = {}) {
   return filter;
 }
 
-/** 聚合 match 使用原生查询操作符；范围来自服务上下文，客户端不能覆盖。 */
-function matchListWhere(scope, filter, cursor) {
-  const where = {
-    schoolId: scope.schoolId, association: scope.association,
-    teamA: { $type: 'array' }, teamB: { $type: 'array' },
-    // 查询 $type 会检查数组元素，必须排除 status:[0] 这类畸形数据。
-    status: { $type: 'number', $not: { $type: 'array' } },
-    matchTime: { $exists: true, $nin: ['', null, false, 0] },
-  };
-  for (const key of ['pool', 'eventId']) {
-    if (filter[key] !== undefined) where[key] = filter[key];
-  }
-  const and = [where];
-  if (filter.status !== undefined) and.push({ status: filter.status });
-  if (filter.userId) and.push({ $or: [{ teamA: filter.userId }, { teamB: filter.userId }] });
-  if (cursor) and.push({ $or: [
-    { matchTime: { $lt: cursor.matchTime } },
-    { matchTime: cursor.matchTime, _id: { $lt: cursor.id } },
-  ] });
-  return and.length === 1 ? where : { $and: and };
-}
-
 /** 使用 wx-server-sdk db.command 与 _.expr 构造比赛列表聚合匹配条件（无原生 $ 键）。 */
 function matchListCommandFilter(scope, filter = {}, cursor, cmd) {
   const $ = cmd && cmd.aggregate;
@@ -123,5 +101,5 @@ function memoryMatchPage(docs, scope, { filter = {}, limit = 20, offset = 0, cur
 }
 
 module.exports = {
-  isListMatch, listFilter, matchListWhere, matchListCommandFilter, memoryMatchPage, encodeMatchCursor, decodeMatchCursor,
+  isListMatch, listFilter, matchListCommandFilter, memoryMatchPage, encodeMatchCursor, decodeMatchCursor,
 };

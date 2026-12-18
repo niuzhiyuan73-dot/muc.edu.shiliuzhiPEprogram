@@ -54,19 +54,40 @@ test('球队页签直接显示累计，无需跳转独立页；篮球和足球�
   assert.equal(basketball.statCells.find(c => c.field === 'points').totalText, '0');
   assert.equal(basketball.statCells.find(c => c.field === 'points').recordedMatches, 1);
 });
-test('球队页签刷新忽略旧响应，返回详情及重切页签均更新；错误时清除旧成绩', async () => {
+test('球队页签首次装载忽略旧响应；切页签/普通回前台不重拉，进子页返回与手动刷新按需重拉', async () => {
   const { instance, definition } = component('components/team-profile-panel/team-profile-panel.js');
   let release; let attempt = 0;
   await withApi({ getMyTeamProfile: () => {
     if (++attempt === 1) return new Promise(resolve => { release = resolve; });
-    return attempt === 4 ? { ok: false, message: '身份已失效' } : profile('football11');
+    return attempt === 3 ? { ok: false, message: '身份已失效' } : profile('football11');
   } }, async () => {
     const old = instance.refresh(); await instance.refresh();
     release({ ...profile('football11'), name: '旧响应' }); await old;
     assert.equal(instance.data.profile.name, '本人');
-    await definition.pageLifetimes.show.call(instance); assert.equal(attempt, 3);
+    await definition.pageLifetimes.show.call(instance);
+    assert.equal(attempt, 2, '普通切回前台不重拉');
     await definition.properties.active.observer.call(instance, true);
+    assert.equal(attempt, 2, '已装载后切页签不重拉');
+    await withWx(({ navigations }) => {
+      instance.onOpenTeam({ currentTarget: { dataset: { teamid: 'team:1' } } });
+      assert.match(navigations[0], /teamId=team%3A1/);
+    });
+    await definition.pageLifetimes.show.call(instance);
+    assert.equal(attempt, 3, '进子页返回后按需重拉');
     assert.equal(instance.data.profile, null); assert.equal(instance.data.error, '身份已失效');
+    await instance.refresh();
+    assert.equal(attempt, 4, '手动刷新仍生效');
+  });
+
+  const lazy = component('components/team-profile-panel/team-profile-panel.js');
+  let lazyCalls = 0;
+  await withApi({ getMyTeamProfile: () => { lazyCalls += 1; return profile('football11'); } }, async () => {
+    lazy.instance.properties.active = false;
+    await lazy.definition.lifetimes.attached.call(lazy.instance);
+    assert.equal(lazyCalls, 0, '非激活挂载首屏不拉取');
+    lazy.instance.properties.active = true;
+    await lazy.definition.properties.active.observer.call(lazy.instance, true);
+    assert.equal(lazyCalls, 1, '首次切到激活态触发懒加载');
   });
 });
 test('球队页签保留球队/赛事跳转，旧“我的”入口改指向协会页签且模板不再展示旧卡', async () => {

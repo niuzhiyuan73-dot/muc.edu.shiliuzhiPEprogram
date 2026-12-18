@@ -92,7 +92,8 @@ const ACTION_READ_COST = Object.freeze({
   listSchoolEvents: 2,
   listCollegeEvents: 2,
   listSchoolMatches: 3,
-  listTrainings: 10,
+  // 已游标分页：一次只取一页，按轻量分页计
+  listTrainings: 2,
   listMeetPublishedResults: 20,
   listTeamEvents: 20,
   getMyMeetHonors: 3,
@@ -116,7 +117,8 @@ const ACTION_READ_COST = Object.freeze({
 const WRITE_READ_COST = Object.freeze({
   // 结算默认记重算兜底成本（未物化/超批时仍重算）；已物化 ≤25 人时实际走增量更新
   finishSchoolEvent: 20,
-  // 取消训练令整场签到失效，同样走整次重算
+  // 取消训练：增量批次每次处理 24 条签到（每条读写各一次，另加学期/训练文档），
+  // 量级约 50 次读，20 点略保守但接近实际，保持不降。
   cancelTraining: 20,
   // 三条单人事实走增量（正常只读写一行）；物化脏了才退回整次重算
   confirmTrainingCheckIn: 2,
@@ -161,6 +163,14 @@ function readCostOf(action, payload) {
   if (action === 'getSchoolMemberStats' && typeof payload?.keyword === 'string' && payload.keyword.trim()) return 40;
   if (action === 'getSchoolMemberStats' && payload
     && Array.isArray(payload.userIds) && payload.userIds.length > 0) return 2;
+  // 面板积分榜只读赛季 + 一页会员行 + 一次评级批读（不再读整表评级）
+  if (action === 'getSchoolMemberStats' && payload && Number(payload.top) > 0
+    && !(typeof payload.keyword === 'string' && payload.keyword.trim())) return 8;
+  // 首页 / 无筛选的团队赛事列表已下推分页；只有关键词 / 年份回退仍读全表
+  if (action === 'listTeamEvents' && payload
+    && (payload.home === true || (!payload.keyword && !(Number(payload.year) > 0)))) return 4;
+  // 只取已发布赛事元数据（跳过场次、学院与参赛名单）
+  if (action === 'listMeetPublishedResults' && payload && payload.metadataOnly === true) return 4;
   return base;
 }
 

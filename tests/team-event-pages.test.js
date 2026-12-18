@@ -654,8 +654,12 @@ test('统计面板 —— 一个格子都没填时不发请求', () => withApi({
   assert.match(page.data.notice, /还没填/);
 }));
 
-test('球员数据榜 —— 打开详情就拉一次，落到 data 供模板渲染', () => withApi({
-  getTeamEvent: () => detailFixture(),
+const publishedStatsFixture = () => detailFixture({
+  matches: [matchOf(1, 0, { status: 'published', statusLabel: '已发布', scoreA: 80, scoreB: 70, revision: 1 })],
+});
+
+test('球员数据榜 —— 有已发布场次时拉一次，落到 data 供模板渲染', () => withApi({
+  getTeamEvent: () => publishedStatsFixture(),
   getTeamEventPlayerStats: () => ({
     ok: true,
     players: [
@@ -672,7 +676,7 @@ test('球员数据榜 —— 打开详情就拉一次，落到 data 供模板渲
 }));
 
 test('球员数据榜 —— 拉失败只留一句提示，不影响页面其他部分', () => withApi({
-  getTeamEvent: () => detailFixture(),
+  getTeamEvent: () => publishedStatsFixture(),
   getTeamEventPlayerStats: () => ({ ok: false, message: '赛事不存在' }),
 }, async () => {
   const page = instantiate(loadPage('team-event-detail/team-event-detail.js'));
@@ -681,6 +685,16 @@ test('球员数据榜 —— 拉失败只留一句提示，不影响页面其他
   assert.deepEqual(page.data.playerStats, []);
   assert.match(page.data.playerStatsError, /赛事不存在/);
   assert.equal(page.data.error, '', '球员榜失败不该让整页报错');
+}));
+
+test('球员数据榜 —— 报名/锁定/无已发布场次时不发请求', () => withApi({
+  getTeamEvent: () => detailFixture(),
+  getTeamEventPlayerStats: () => ({ ok: true, players: [] }),
+}, async (calls) => {
+  const page = instantiate(loadPage('team-event-detail/team-event-detail.js'));
+  await page.onLoad({ eventId: 'tev_1' });
+  assert.equal(calls.filter(call => call[0] === 'getTeamEventPlayerStats').length, 0);
+  assert.deepEqual(page.data.playerStats, []);
 }));
 
 /* ============================================================
@@ -772,7 +786,7 @@ test('统计面板 —— 审核通过/退回接的是独立接口，不是改�
 }));
 
 test('球员数据榜 —— 模板读服务端给的展示文本，不再把 null 渲染成 0', () => withApi({
-  getTeamEvent: () => detailFixture(),
+  getTeamEvent: () => publishedStatsFixture(),
   getTeamEventPlayerStats: () => ({
     ok: true,
     players: [{

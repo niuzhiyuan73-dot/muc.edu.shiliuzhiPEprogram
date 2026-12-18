@@ -54,6 +54,7 @@ const PAGE_MAX = 99;
 async function pageOfCollection(io, scope, key, options = {}) {
   const {
     timeField = 'startTime', statuses = null, timeFrom = '', timeTo = '',
+    format = null,
     order = [], limit = 20, offset = 0, skipTotal = false, skipTotalAll = false,
   } = options;
   const base = { schoolId: scope.schoolId, association: scope.association };
@@ -61,6 +62,7 @@ async function pageOfCollection(io, scope, key, options = {}) {
   const statusList = Array.isArray(statuses) ? statuses.filter(value => typeof value === 'number') : [];
   if (statusList.length === 1) conds.push({ status: statusList[0] });
   else if (statusList.length > 1) conds.push({ status: io.cmd.in(statusList) });
+  if (typeof format === 'string' && format) conds.push({ format });
   if (timeFrom) conds.push({ [timeField]: io.cmd.gte(timeFrom) });
   if (timeTo) conds.push({ [timeField]: io.cmd.lt(timeTo) });
   const where = conds.length === 1 ? conds[0] : io.cmd.and(conds);

@@ -174,7 +174,8 @@ test('多候选清理分批检查，停用成员不继任，云端事务保持�
   }
   await detachUserFromTeams(f.repo, { schoolId: 'muc', userId: f.oldId, now: NOW, actorId: 'demo_muc_admin' });
   assert.equal((await f.repo.teams.getById(f.id)).captainId, 'candidate_25');
-  assert.ok(f.db.traces.length >= 2);
+  // 继承人在事务外按批读选准，事务内只 O(1) 复核：26 个候选不再需要 2 个事务。
+  assert.equal(f.db.traces.length, 1, '继承人已预选，清理只开一个事务');
   assert.ok(Math.max(...f.db.traces.map(trace => trace.length)) < 100);
 });
 

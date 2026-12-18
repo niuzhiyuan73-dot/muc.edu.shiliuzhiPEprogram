@@ -11,7 +11,6 @@ module.exports = {
     /** 首次切到通知时拉第一页；挂过之后保留状态，来回切不重拉 */
     loadNotices() {
       if (!this.api) return Promise.resolve(false);
-      this.noticeLoaded = true;
       // 请求序号：与成员/训练页签同口径，卸载或重载后旧响应不得回写。
       const seq = this.noticeSeq = (this.noticeSeq || 0) + 1;
       const stale = () => seq !== this.noticeSeq;
@@ -22,6 +21,7 @@ module.exports = {
         .then((result) => {
           if (stale()) return true;
           const failed = !result || !result.ok;
+          if (!failed) this.noticeLoaded = true;
           this._noticeDeniedMessage = failed ? ((result && result.message) || '没有读取协会空间的权限') : '';
           this._noticeFetchError = '';
           this.setData({

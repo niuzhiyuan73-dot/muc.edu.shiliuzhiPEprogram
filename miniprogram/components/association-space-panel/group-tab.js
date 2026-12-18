@@ -8,7 +8,6 @@ module.exports = {
     /** 懒加载并局部刷新小组列表 */
     loadGroups() {
       if (!this.api) return Promise.resolve(false);
-      this.groupLoaded = true;
       const seq = this.groupSeq = (this.groupSeq || 0) + 1;
       const stale = () => this.destroyed || seq !== this.groupSeq;
       this._groupDeniedMessage = '';
@@ -23,6 +22,7 @@ module.exports = {
             this.setData({ groups: [], canManage: false });
             return false;
           }
+          this.groupLoaded = true;
           this.setData({
             groups: (result.groups || []).map((row) => this.describeGroup(row)),
             canManage: result.canManage === undefined ? this.data.canManage : Boolean(result.canManage),

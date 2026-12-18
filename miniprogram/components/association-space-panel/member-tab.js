@@ -22,6 +22,7 @@ module.exports = {
         .then((result) => {
           if (stale()) return true;
           const failed = !result || result.ok === false;
+          if (!failed) this.memberLoaded = true;
           this._memberDeniedMessage = failed ? ((result && result.message) || '没有读取本协会成员名录的权限') : '';
           this._memberFetchError = '';
           this.setData({
@@ -30,6 +31,7 @@ module.exports = {
             members: failed ? [] : (result.members || []).map((row) => this.describeMember(row)),
             memberCursor: failed ? '' : (result.nextCursor || ''),
             memberHasMore: failed ? false : Boolean(result.hasMore),
+            canManage: result?.canManage === undefined ? this.data.canManage : Boolean(result.canManage),
           });
           if (!failed) this.refreshMemberEmptyNote(result.keyword);
           return !failed;

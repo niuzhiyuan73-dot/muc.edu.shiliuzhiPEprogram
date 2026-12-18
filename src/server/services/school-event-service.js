@@ -48,7 +48,9 @@ const {
   personalEventBlocker,
 } = require('./association-space-permission.js');
 // 角色 / 名单的推导收在 school-actor，两套栈只有一份口径。
-const { buildDirectory, legacyActorOf, actorCollegeNameOf, actorDirectory, userDirectory } = require('./school-actor.js');
+const {
+  buildDirectory, legacyActorOf, actorCollegeNameOf, actorDirectory, userDirectory, legacyRoleOf, EMPTY_RECORD_DIR,
+} = require('./school-actor.js');
 const {
   schoolKey, belongsToSchoolScope, schoolEventKey, schoolEventSignupKey,
   associationGroupMemberKey, schoolMemberKey,
@@ -59,7 +61,7 @@ const { GROUP_MEMBER_STATUS } = require('./association-group-service.js');
 const {
   EVENT_STATUS, EVENT_STATUS_LABEL, SIGNUP_STATUS, SIGNUP_STATUS_LABEL,
   MATCH_TYPE, MATCH_TYPE_LABEL, EVENT_LEVEL_LABEL, EVENT_FORMAT_LABEL,
-  MATCH_STATUS, MATCH_COMPETITION,
+  MATCH_STATUS, MATCH_COMPETITION, ROLE,
   DEFAULT_EVENT_FORMAT, GENDER_LABEL, singleGenderOf, disciplineLabelOf,
 } = require('../../shared/utils/constants.js');
 // 表单校验与生命周期判定复用旧栈纯规则：赛事该怎么走，两套栈只有一份口径。
@@ -451,10 +453,11 @@ async function getSchoolEvent(payload = {}, ctx) {
   const canManage = canManageAssociationSpace(ctx);
   const eventBlock = personalEventBlocker(ctx);
   const canParticipate = !eventBlock && canParticipateInAssociation(ctx);
-  const mySignup = ctx.actorId
-    ? await ctx.repo.eventSignups.getById(schoolEventSignupKey(doc._id, ctx.actorId, ctx))
-    : null;
+  // 台账一次读全，本人的报名直接从这份台账取，不再单独点读一次。
   const signups = await ctx.repo.forScope(ctx).eventSignups.listByEvent(doc._id);
+  const mySignup = ctx.actorId
+    ? signups.find(row => row.userId === ctx.actorId && row.eventId === doc._id) || null
+    : null;
 
   const state = signupStateOf(mySignup);
   const tally = tallySignups(signups);
@@ -468,7 +471,8 @@ async function getSchoolEvent(payload = {}, ctx) {
   // 小组限制（B6）：详情页也要算出「能不能报、为什么不能报」，与写入端同一把尺子。
   // 只查**我加入的组**：原来把整个协会的小组成员行读回来再筛自己那几行，
   // 读量随「组数 × 人数」增长（2026-10-22 H-3）。
-  const groupRows = ctx.actorId
+  // 只有限组赛事才需要查「我加入了哪些组」；不限组时不读成员关系。
+  const groupRows = ctx.actorId && readAudience(doc).audienceMode === 'groups'
     ? await ctx.repo.forScope(ctx).associationGroupMembers.listByUser(ctx.actorId) : [];
   const myGroupIds = groupRows
     .filter((row) => row.userId === ctx.actorId && row.status === GROUP_MEMBER_STATUS.ACTIVE)
@@ -499,7 +503,8 @@ async function getSchoolEvent(payload = {}, ctx) {
   // 【2026-10-23 H-4】这里原先调 buildDirectory：只为拿操作者自己的学院名，
   // 却要读全校在册名单 + 这批人的账号（2000 人 = 40 次 RPC）。详情页是每场
   // 赛事都会打开的读接口，换成一个点读。
-  const actorCollege = await actorCollegeNameOf(ctx);
+  // 三个管理能力（开始/抽签/结束）都只认管理员角色，只有学院负责人档才需要学院名。
+  const actorCollege = legacyRoleOf(ctx) === ROLE.STAFF ? await actorCollegeNameOf(ctx) : '';
   const actor = legacyActorOf(ctx, { actorCollege, managedCollegeName: actorCollege });
 
   return ok({
@@ -553,7 +558,7 @@ async function listSchoolEventSignups(payload = {}, ctx) {
   // （1 次 RPC）→ 学院目录（1 页，26 条）。
   const [ledger, actorCollege, colleges] = await Promise.all([
     ctx.repo.forScope(ctx).eventSignups.listByEvent(doc._id),
-    actorCollegeNameOf(ctx),
+    legacyRoleOf(ctx) === ROLE.STAFF ? actorCollegeNameOf(ctx) : Promise.resolve(''),
     loadColleges(ctx),
   ]);
   const actor = legacyActorOf(ctx, { actorCollege, managedCollegeName: actorCollege });
@@ -622,6 +627,8 @@ async function publishSchoolEvent(payload = {}, ctx) {
   if (!audience.ok) return ok(refused(audience.message));
   built.record.audienceMode = audience.audienceMode;
   built.record.audienceGroupIds = audience.audienceGroupIds;
+  // 发布权仅管理员：0-IO 快拒，放在外部 UGC 检测与事务之前。
+  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以发布赛事'));
 
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
@@ -654,6 +661,7 @@ async function signUpSchoolEvent(payload = {}, ctx) {
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少赛事编号'));
   const eventBlock = personalEventBlocker(ctx);
   if (eventBlock) return ok(refused(eventBlock));
+  if (!canParticipateInAssociation(ctx)) return ok(refused('只有本协会有效会员可以报名'));
   const userId = ctx.actorId;
 
   // 本场赛事的报名台账快照：事务内不能列集合，而名额判断必须把「计数与台账分叉」
@@ -698,7 +706,10 @@ async function signUpSchoolEvent(payload = {}, ctx) {
         const rel = await tx.associationGroupMembers.getById(associationGroupMemberKey(groupId, userId, fresh));
         if (rel && rel.status === GROUP_MEMBER_STATUS.ACTIVE) {
           const group = await tx.associationGroups.getById(groupId);
-          if (group && group.status !== 'deleted' && belongsToSchoolScope(group, ctx)) hits.push(groupId);
+          if (group && group.status !== 'deleted' && belongsToSchoolScope(group, ctx)) {
+            hits.push(groupId);
+            break; // 命中一个有效组即可，不再读完其余组
+          }
         }
       }
       if (hits.length === 0) return refused('本次赛事仅限指定小组成员报名');
@@ -795,12 +806,15 @@ async function startSchoolEvent(payload = {}, ctx) {
   const eventBlock = personalEventBlocker(ctx);
   if (eventBlock) return ok(refused(eventBlock));
 
-  // 【2026-10-26 第六轮 D】目录只进身份闸，而 legacyActorOf 从目录里唯一取的就是
-  // actorCollege。原来为此读全校名册 + 全量账号（2000 人的学校 40 次 RPC），
-  // 现在一次点读学院名。
-  const dir = await actorDirectory(ctx);
+  // 开始赛事仅管理员：先读赛事做 0-IO 角色/状态快拒，越权请求不必开事务。
+  const snapshot = await ctx.repo.forScope(ctx).events.getById(payload.eventId);
+  if (!isEventDoc(snapshot) || !belongsToSchoolScope(snapshot, ctx)) return ok(refused('赛事不存在'));
+  if (!canStartEvent(snapshot, legacyActorOf(ctx, EMPTY_RECORD_DIR))) {
+    return ok(refused(snapshot.status !== EVENT_STATUS.SIGNUP
+      ? '这场赛事已经开始了' : '只有协会负责人及以上可以开始赛事'));
+  }
   const result = await ctx.repo.transaction(async tx => {
-    const gate = await freshActorGate(tx, ctx, dir);
+    const gate = await freshActorGate(tx, ctx, EMPTY_RECORD_DIR);
     if (!gate.ok) return refused(gate.message);
     const freshBlock = personalEventBlocker(gate.fresh);
     if (freshBlock) return refused(freshBlock);
@@ -839,16 +853,17 @@ async function drawSchoolEvent(payload = {}, ctx) {
   const eventBlock = personalEventBlocker(ctx);
   if (eventBlock) return ok(refused(eventBlock));
 
-  const drawSignups = await ctx.repo.forScope(ctx).eventSignups.listByEvent(payload.eventId);
-  const dir = await buildDirectory(ctx, drawSignups.map(row => row.userId));
-  const actor = legacyActorOf(ctx, dir);
+  // 抽签仅管理员：先读赛事做 0-IO 角色/状态快拒，越权请求不读报名台账与全校目录。
   const scoped = ctx.repo.forScope(ctx);
-  const doc = await ctx.repo.events.getById(payload.eventId);
+  const doc = await scoped.events.getById(payload.eventId);
   if (!isEventDoc(doc) || !belongsToSchoolScope(doc, ctx)) return ok(refused('赛事不存在'));
-  if (!canDrawEvent(doc, actor)) {
+  if (!canDrawEvent(doc, legacyActorOf(ctx, EMPTY_RECORD_DIR))) {
     return ok(refused(doc.status !== EVENT_STATUS.SIGNUP
       ? '只能在报名阶段抽签' : '只有协会负责人及以上可以抽签'));
   }
+  const drawSignups = await scoped.eventSignups.listByEvent(payload.eventId);
+  const dir = await buildDirectory(ctx, drawSignups.map(row => row.userId));
+  const actor = legacyActorOf(ctx, dir);
 
   const signups = drawSignups;
   if (new Set(signups.filter(row => row.status !== SIGNUP_STATUS.CANCELED).map(row => row.userId)).size > drawCapacityOf(doc)) {
@@ -976,21 +991,24 @@ async function finishSchoolEvent(payload = {}, ctx) {
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少赛事编号'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
 
-  // 【2026-10-26 第六轮 D】目录只进身份闸，而 legacyActorOf 从目录里唯一取的就是
-  // actorCollege。原来为此读全校名册 + 全量账号（2000 人的学校 40 次 RPC），
-  // 现在一次点读学院名。
+  // 结束赛事仅管理员：拿到赛事后立即判存在与状态并做角色快拒，
+  // 越权或已结束的请求不再读报名、对阵与积分诊断。
   const scoped = ctx.repo.forScope(ctx);
   const snapshot = await scoped.events.getById(payload.eventId);
-  const [dir, signups, emptyBeforeWrite, matches] = await Promise.all([
-    actorDirectory(ctx),
+  if (!isEventDoc(snapshot) || !belongsToSchoolScope(snapshot, ctx)) return ok(refused('赛事不存在'));
+  if (!canFinishEvent(snapshot, legacyActorOf(ctx, EMPTY_RECORD_DIR))) {
+    return ok(refused(snapshot.status !== EVENT_STATUS.ONGOING
+      ? '只有进行中的赛事可以录入名次' : '只有协会负责人及以上可以录入名次'));
+  }
+  const [signups, emptyBeforeWrite, matches] = await Promise.all([
     scoped.eventSignups.listByEvent(payload.eventId),
-    canManageAssociationSpace(ctx) && proveEmptyPointsBeforeWrite(ctx),
+    proveEmptyPointsBeforeWrite(ctx),
     scoped.matches.listByEvent(payload.eventId),
   ]);
   const unfinishedCount = matches.filter(row => row.status !== MATCH_STATUS.ACTIVE).length;
 
   const result = await ctx.repo.transaction(async tx => {
-    const gate = await freshActorGate(tx, ctx, dir);
+    const gate = await freshActorGate(tx, ctx, EMPTY_RECORD_DIR);
     if (!gate.ok) return refused(gate.message);
     const actor = gate.actor;
     const doc = await tx.events.getById(payload.eventId);

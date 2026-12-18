@@ -30,7 +30,7 @@ const { buildDirectory, buildCollegeDirectory } = require('./school-actor.js');
 const { buildSchoolContext } = require('./school-context.js');
 const { checkUgcContent } = require('./ugc-safety.js');
 const { canSchoolAction } = require('./school-permission.js');
-const { teamKey, teamMemberKey, collegeTeamKey, schoolMemberKey, schoolKey } = require('../../shared/utils/school.js');
+const { teamKey, teamMemberKey, collegeTeamKey, schoolMemberKey, schoolMembershipKey, schoolKey } = require('../../shared/utils/school.js');
 const {
   TEAM_STATUS, TEAM_STATUS_LABEL, TEAM_TYPE, TEAM_TYPE_LABEL,
   TEAM_MEMBER_STATUS, TEAM_MEMBER_STATUS_LABEL,
@@ -470,6 +470,7 @@ async function reviewTeamApplication(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
+  if (typeof payload.teamId !== 'string' || !payload.teamId) return ok(refused('缺少球队编号'));
   if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以审核建队'));
 
   const approve = payload.approve === true;
@@ -502,6 +503,7 @@ async function applyToJoinTeam(payload = {}, ctx) {
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
   if (isCupOnlyCtx(ctx)) return ok(refused('校级石榴籽杯项目仅支持学院代表队参赛'));
   if (!canParticipateInAssociation(ctx)) return ok(refused('只有本协会在册会员可以加入球队'));
+  if (typeof payload.teamId !== 'string' || !payload.teamId) return ok(refused('缺少球队编号'));
 
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await buildSchoolContext({ repo: tx, actorId: ctx.actorId,
@@ -540,6 +542,8 @@ async function reviewTeamMember(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
+  if (typeof payload.teamId !== 'string' || !payload.teamId) return ok(refused('缺少球队编号'));
+  if (typeof payload.userId !== 'string' || !payload.userId) return ok(refused('缺少会员编号'));
 
   const approve = payload.approve === true;
   const result = await ctx.repo.transaction(async tx => {
@@ -591,6 +595,7 @@ async function leaveTeam(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
+  if (typeof payload.teamId !== 'string' || !payload.teamId) return ok(refused('缺少球队编号'));
 
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await buildSchoolContext({ repo: tx, actorId: ctx.actorId,
@@ -621,6 +626,8 @@ async function transferTeamCaptain(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
+  if (typeof payload.teamId !== 'string' || !payload.teamId) return ok(refused('缺少球队编号'));
+  if (typeof payload.userId !== 'string' || !payload.userId) return ok(refused('缺少会员编号'));
 
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await buildSchoolContext({ repo: tx, actorId: ctx.actorId,
@@ -658,6 +665,7 @@ async function archiveTeam(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
+  if (typeof payload.teamId !== 'string' || !payload.teamId) return ok(refused('缺少球队编号'));
 
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await buildSchoolContext({ repo: tx, actorId: ctx.actorId,
@@ -812,6 +820,34 @@ async function collegeCandidatesPage(ctx, collegeId, dir, options = {}) {
     return { items, hasMore, nextCursor, candidateSource: 'school' };
   }
 
+  // 按编号精确校验（批量加人只关心这几个编号）：只读这批人的会籍，不再扫全院会员。
+  if (Array.isArray(options.userIds) && options.userIds.length > 0) {
+    const wantedIds = [...new Set(options.userIds.filter(id => typeof id === 'string' && id))];
+    const membershipRows = wantedIds.length
+      ? await ctx.repo.forScope(ctx).memberships.listByIds(wantedIds.map(id => schoolMembershipKey(id, ctx)))
+      : [];
+    const validSet = new Set();
+    for (const row of membershipRows || []) {
+      if (row && row.schoolId === ctx.schoolId && row.association === ctx.association
+        && row.status === 'active' && row.collegeId === collegeId && row.userId) {
+        validSet.add(row.userId);
+      }
+    }
+    const ids = wantedIds.filter(id => validSet.has(id));
+    if (ids.length === 0) return { items: [], hasMore: false, nextCursor: '', candidateSource: 'membership' };
+    const exactDir = await buildDirectory(ctx, ids);
+    const platformActive = new Set(exactDir.activeMemberIds || []);
+    const items = (exactDir.members || [])
+      .filter(user => validSet.has(user._id) && platformActive.has(user._id))
+      .filter((user) => {
+        if (!keyword) return true;
+        return [user.nickName, user.realName].some(val => String(val || '').toLowerCase().includes(keyword));
+      })
+      .map(user => ({ userId: user._id, name: user.nickName || user.realName || user._id }))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name), 'zh-Hans-CN'));
+    return { items, hasMore: false, nextCursor: '', candidateSource: 'membership' };
+  }
+
   const memberships = await ctx.repo.forScope(ctx).memberships.listCollegeMembers(collegeId);
   const inCollege = new Set(memberships
     .filter(row => row.status === 'active' && row.collegeId === collegeId)
@@ -893,9 +929,10 @@ async function getCollegeTeam(payload = {}, ctx) {
   const mine = dir.collegeIdOf(ctx.actorId) || (ctx.schoolMember && ctx.schoolMember.collegeId) || '';
   // 三种入口：按学院编号（杯赛页）、按球队编号（球队详情）、不传（本人学院）
   let collegeId = String(payload.collegeId || '');
+  let foundTeam = null;
   if (!collegeId && payload.teamId) {
-    const found = await ctx.repo.forScope(ctx).teams.getById(String(payload.teamId));
-    if (inScope(found, ctx) && isCollegeTeam(found)) collegeId = found.collegeId || '';
+    foundTeam = await ctx.repo.forScope(ctx).teams.getById(String(payload.teamId));
+    if (inScope(foundTeam, ctx) && isCollegeTeam(foundTeam)) collegeId = foundTeam.collegeId || '';
     // 还没落库的院队：编号由学院目录派生，反查一次照样能进（补建交给下面的 ensure）
     if (!collegeId) collegeId = collegeIdOfTeamId(dir, payload.teamId, ctx);
   }
@@ -903,7 +940,10 @@ async function getCollegeTeam(payload = {}, ctx) {
   if (!collegeId) return ok(refused('你还没有归属学院，暂时没有学院代表队'));
   if (!dir.collegeNameById(collegeId)) return ok(refused('学院不存在'));
 
-  const team = await ensureCollegeTeam(ctx, collegeId, dir);
+  // 按球队编号进来时已经点读过这一队，直接复用，不再重复 getById。
+  const team = foundTeam && foundTeam._id === collegeTeamKey(collegeId, ctx) && isCollegeTeam(foundTeam)
+    ? foundTeam
+    : await ensureCollegeTeam(ctx, collegeId, dir);
   if (!team) return ok(refused('学院代表队初始化失败，请稍后重试'));
 
   // 按队下推（2026-10-29 第十一轮审计 P3）：原先是把本协会全部队员读回来再
@@ -912,7 +952,8 @@ async function getCollegeTeam(payload = {}, ctx) {
   const manage = canManageTeam(ctx, team, ctx.actorId);
   const membership = rows.find(row => row.userId === ctx.actorId);
   const active = rows.filter(row => isActiveMember(row));
-  const memberDir = await buildDirectory(ctx, active.map(row => row.userId));
+  // 空名单不必再读一遍目录：teamView 只需要操作者学院（已有）与无队长的空名字。
+  const memberDir = active.length > 0 ? await buildDirectory(ctx, active.map(row => row.userId)) : dir;
   const members = active.map(row => memberRow(row, memberDir))
     .sort((a, b) => String(a.name).localeCompare(String(b.name), 'zh-Hans-CN'));
 
@@ -961,10 +1002,17 @@ async function addCollegeTeamMembers(payload = {}, ctx) {
     return ok(refused(`一次最多添加 ${TEAM_ADD_BATCH_MAX} 名队员，请分几次挑`));
   }
 
-  const dir = await buildDirectory(ctx);
-  const allowed = new Set((await collegeCandidates(ctx, team.collegeId, dir)).map(row => row.userId));
+  // 按编号精确校验候选（不再扫全院名册，也不会被 50 人一页截断）：只认本学院在册会员。
+  const allowed = new Set((await collegeCandidates(ctx, team.collegeId, null, { userIds: wanted })).map(row => row.userId));
   const outside = wanted.filter(id => !allowed.has(id));
   if (outside.length > 0) return ok(refused('只能挑选本学院的在册会员'));
+
+  // 事务外预读本队现有名单，已在队的跳过；事务内只写新入队的行，并用球队版本号复核。
+  const existingRows = await repo.teamMembers.listByTeams([team._id]);
+  const existingByUser = new Map(existingRows.map(row => [row.userId, row]));
+  const toAdd = wanted.filter(userId => !isActiveMember(existingByUser.get(userId)));
+  if (toAdd.length === 0) return ok({ ok: true, added: 0, message: '' });
+  const expectedRevision = Number(team.revision || 1);
 
   const result = await ctx.repo.transaction(async (tx) => {
     const fresh = await buildSchoolContext({ repo: tx, actorId: ctx.actorId,
@@ -972,18 +1020,13 @@ async function addCollegeTeamMembers(payload = {}, ctx) {
     const current = await loadTeam(tx, fresh, payload.teamId);
     if (!current) return refused('球队不存在，或不在本协会');
     if (!canManageTeam(fresh, current, fresh.actorId)) return refused('当前已无挑选队员的权限');
+    if (Number(current.revision || 1) !== expectedRevision) return refused('球队名单刚被改过，请刷新后重试');
 
     const now = fresh.now;
-    const rowsByUser = [];
-    for (const userId of wanted) {
+    for (const userId of toAdd) {
       const key = teamMemberKey(current._id, userId);
-      rowsByUser.push({ userId, key, row: await tx.teamMembers.getById(key) });
-    }
-    let added = 0;
-    for (const { userId, key, row } of rowsByUser) {
-      if (isActiveMember(row)) continue;
       await tx.teamMembers.set(key, {
-        ...(row || {}),
+        ...(existingByUser.get(userId) || {}),
         _id: key, schoolId: fresh.schoolId, association: fresh.association,
         teamId: current._id, userId,
         // 院队没有队长，负责人以「教练/管理」身份留在名单里也只是一个普通队员位
@@ -992,14 +1035,12 @@ async function addCollegeTeamMembers(payload = {}, ctx) {
         source: 'picked',
         joinedAt: now, leftAt: null, updatedAt: now,
       });
-      added += 1;
     }
-    if (added > 0) {
-      await tx.teams.set(current._id, {
-        ...current, memberCount: (Number(current.memberCount) || 0) + added, revision: Number(current.revision || 1) + 1, updatedAt: now,
-      });
-    }
-    return { ok: true, added, message: '' };
+    await tx.teams.set(current._id, {
+      ...current, memberCount: (Number(current.memberCount) || 0) + toAdd.length,
+      revision: Number(current.revision || 1) + 1, updatedAt: now,
+    });
+    return { ok: true, added: toAdd.length, message: '' };
   });
   return ok(result);
 }
@@ -1016,6 +1057,9 @@ async function removeCollegeTeamMember(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
+  if (typeof payload.teamId !== 'string' || !payload.teamId) return ok(refused('缺少球队编号'));
+  const targetUserId = String(payload.userId || '').trim();
+  if (!targetUserId) return ok(refused('缺少会员编号'));
 
   const result = await ctx.repo.transaction(async (tx) => {
     const fresh = await buildSchoolContext({ repo: tx, actorId: ctx.actorId,
@@ -1025,7 +1069,7 @@ async function removeCollegeTeamMember(payload = {}, ctx) {
     if (!isCollegeTeam(team)) return refused('只有学院代表队可以这样移除队员');
     if (!canManageTeam(fresh, team, fresh.actorId)) return refused('只有本学院负责人可以移除队员');
 
-    const key = teamMemberKey(team._id, String(payload.userId || '').trim());
+    const key = teamMemberKey(team._id, targetUserId);
     const row = await tx.teamMembers.getById(key);
     if (!isActiveMember(row)) return refused('他不在学院队里');
     const now = fresh.now;
@@ -1099,67 +1143,85 @@ async function detachUserFromTeams(repo, { schoolId, userId, now, actorId, confi
           break;
         }
         const stamp = team => JSON.stringify([team.revision, team.captainId, team.memberCount, team.updatedAt, team.status]);
-        const candidates = (await scoped.teamMembers.listByTeams([row.teamId]))
-          .filter(item => item.userId !== userId && item.status === TEAM_MEMBER_STATUS.ACTIVE)
-          .sort((a, b) => compareCode(a.joinedAt, b.joinedAt)
-            || compareCode(a.userId, b.userId));
-        // Each transaction checks at most 20 candidates (3 point reads each), below 100 operations.
-        for (let offset = 0; offset < Math.max(1, candidates.length); offset += 20) {
-          const batch = candidates.slice(offset, offset + 20);
-          const last = offset + 20 >= candidates.length;
-          const result = await repo.transaction(async root => {
-            const tx = root.forScope({ schoolId, association });
-            const team = await tx.teams.getById(row.teamId);
-            const current = await tx.teamMembers.getById(row._id);
-            if (!team || !current) return { done: true };
-            if (stamp(team) !== stamp(snapshot)) return { retry: true };
-            const active = current.status === TEAM_MEMBER_STATUS.ACTIVE;
-            if (!active && team.captainId !== userId) return { done: true };
-            let next = null;
-            if (team.captainId === userId) {
-              for (const candidate of batch) {
-                const member = await tx.teamMembers.getById(candidate._id);
-                if (!member || member.status !== TEAM_MEMBER_STATUS.ACTIVE || member.teamId !== team._id) continue;
-                // 事务内禁止 Promise.all 并发读：微信云开发事务要求串行 await。
-                const account = await root.users.getById(member.userId);
-                const schoolMember = await root.schoolMembers.getById(schoolMemberKey(member.userId, schoolId));
-                if (account && account.platformStatus === 'active' && account.primarySchoolId === schoolId
-                    && schoolMember && schoolMember.userId === member.userId && schoolMember.schoolId === schoolId
-                    && schoolMember.status === 'active') { next = member; break; }
-              }
-              if (!next && !last) return { scanNext: true };
+        const isCaptain = snapshot.captainId === userId;
+        // 只有队长离开才需要交接继承人：普通队员不读整队名单。
+        const candidates = isCaptain
+          ? (await scoped.teamMembers.listByTeams([row.teamId]))
+            .filter(item => item.userId !== userId && item.status === TEAM_MEMBER_STATUS.ACTIVE)
+            .sort((a, b) => compareCode(a.joinedAt, b.joinedAt)
+              || compareCode(a.userId, b.userId))
+          : [];
+        // 继承人在事务外一次批读选定（账号 + 学籍仍按最新状态校验），
+        // 事务内只 O(1) 复核这一位；并发变化时整轮重试（最多 3 次）。
+        let successor = null;
+        if (isCaptain && candidates.length > 0) {
+          const candidateIds = candidates.map(candidate => candidate.userId);
+          const [accounts, schoolRows] = await Promise.all([
+            repo.users.listByIds(candidateIds),
+            scoped.schoolMembers.listByIds(candidateIds.map(id => schoolMemberKey(id, schoolId))),
+          ]);
+          const accountById = new Map((accounts || []).map(account => [account._id, account]));
+          const schoolByUser = new Map((schoolRows || []).map(item => [item.userId, item]));
+          successor = candidates.find((candidate) => {
+            const account = accountById.get(candidate.userId);
+            const schoolMember = schoolByUser.get(candidate.userId);
+            return Boolean(account && account.platformStatus === 'active' && account.primarySchoolId === schoolId
+              && schoolMember && schoolMember.userId === candidate.userId
+              && schoolMember.schoolId === schoolId && schoolMember.status === 'active');
+          }) || null;
+        }
+        const result = await repo.transaction(async root => {
+          const tx = root.forScope({ schoolId, association });
+          const team = await tx.teams.getById(row.teamId);
+          const current = await tx.teamMembers.getById(row._id);
+          if (!team || !current) return { done: true };
+          if (stamp(team) !== stamp(snapshot)) return { retry: true };
+          const active = current.status === TEAM_MEMBER_STATUS.ACTIVE;
+          if (!active && team.captainId !== userId) return { done: true };
+          let next = null;
+          if (team.captainId === userId && successor) {
+            const member = await tx.teamMembers.getById(successor._id);
+            if (!member || member.status !== TEAM_MEMBER_STATUS.ACTIVE || member.teamId !== team._id) {
+              return { retry: true };
             }
-            if (active) await tx.teamMembers.set(current._id, {
-              ...current, status: TEAM_MEMBER_STATUS.LEFT, leftAt: now, updatedAt: now,
-            });
-            const patch = { ...team, revision: Number(team.revision || 1) + 1,
-              memberCount: Math.max(0, Number(team.memberCount || 0) - Number(active)),
-              updatedBy: actorId, updatedAt: now };
-            let moved = 0, archived = 0;
-            if (team.captainId === userId) {
-              if (next) {
-                patch.captainId = next.userId;
-                await tx.teamMembers.set(next._id, { ...next, role: 'captain', updatedAt: now });
-                moved = 1;
-              } else {
-                Object.assign(patch, { status: TEAM_STATUS.ARCHIVED, captainId: '', archivedAt: now, archivedReason: 'captain-left' });
-                archived = 1;
-              }
-            }
-            await tx.teams.set(team._id, patch);
-            await root.audit.append({ _id: schoolKey('team-detach', team._id, userId, String(now || '')),
-              action: 'detachUserFromTeams', schoolId, association, userId, actorId,
-              teamId: team._id, detached: Number(active), captainMoved: moved, archived, at: now });
-            return { done: true, detached: Number(active), moved, archived };
-          });
-          if (result.retry) break;
-          if (result.done) {
-            summary.detached += result.detached || 0;
-            summary.captainMoved += result.moved || 0;
-            summary.archived += result.archived || 0;
-            completed = true;
-            break;
+            // 事务内禁止 Promise.all 并发读：微信云开发事务要求串行 await。
+            const account = await root.users.getById(member.userId);
+            const schoolMember = await root.schoolMembers.getById(schoolMemberKey(member.userId, schoolId));
+            if (!(account && account.platformStatus === 'active' && account.primarySchoolId === schoolId
+              && schoolMember && schoolMember.userId === member.userId && schoolMember.schoolId === schoolId
+              && schoolMember.status === 'active')) return { retry: true };
+            next = member;
           }
+          if (active) await tx.teamMembers.set(current._id, {
+            ...current, status: TEAM_MEMBER_STATUS.LEFT, leftAt: now, updatedAt: now,
+          });
+          const patch = { ...team, revision: Number(team.revision || 1) + 1,
+            memberCount: Math.max(0, Number(team.memberCount || 0) - Number(active)),
+            updatedBy: actorId, updatedAt: now };
+          let moved = 0, archived = 0;
+          if (team.captainId === userId) {
+            if (next) {
+              patch.captainId = next.userId;
+              await tx.teamMembers.set(next._id, { ...next, role: 'captain', updatedAt: now });
+              moved = 1;
+            } else {
+              Object.assign(patch, { status: TEAM_STATUS.ARCHIVED, captainId: '', archivedAt: now, archivedReason: 'captain-left' });
+              archived = 1;
+            }
+          }
+          await tx.teams.set(team._id, patch);
+          await root.audit.append({ _id: schoolKey('team-detach', team._id, userId, String(now || '')),
+            action: 'detachUserFromTeams', schoolId, association, userId, actorId,
+            teamId: team._id, detached: Number(active), captainMoved: moved, archived, at: now });
+          return { done: true, detached: Number(active), moved, archived };
+        });
+        if (result.retry) continue;
+        if (result.done) {
+          summary.detached += result.detached || 0;
+          summary.captainMoved += result.moved || 0;
+          summary.archived += result.archived || 0;
+          completed = true;
+          break;
         }
       }
       if (!completed) throw new Error('球队名单正在变化，请重试球队清理');

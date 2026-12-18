@@ -38,7 +38,8 @@ const { buildSchoolContext } = require('./school-context.js');
 const { displayYearOf } = require('../../shared/utils/format.js');
 const { canReadAssociationSpace } = require('./association-space-permission.js');
 // 学院目录（编号 ↔ 全名）与旧栈「账号」的推导收在 school-actor，两套栈只有一份口径。
-const { buildCollegeDirectory, legacyActorOf } = require('./school-actor.js');
+const { buildCollegeDirectory, legacyActorOf, EMPTY_RECORD_DIR } = require('./school-actor.js');
+const { loadColleges } = require('./college-directory.js');
 const { canSchoolAction } = require('./school-permission.js');
 const {
   schoolKey, schoolMemberKey, belongsToSchoolScope, collegeEventKey, collegeEntryKey,
@@ -180,6 +181,17 @@ function resolveCollege(payload = {}, dir) {
   const collegeId = String(payload.collegeId || '').trim()
     || dir.collegeIdByName(String(payload.college || '').trim());
   const college = dir.collegeNameById(collegeId) || String(payload.college || '').trim();
+  return { collegeId, college };
+}
+
+/** 仅管理员写接口用的轻量解析：只读学院目录（带短 TTL 缓存），不读会员名单。 */
+async function resolveCollegeByCatalog(payload = {}, ctx) {
+  const colleges = await loadColleges(ctx);
+  const byId = new Map(colleges.map(item => [item.collegeId, item.name]));
+  const byName = new Map(colleges.map(item => [item.name, item.collegeId]));
+  const collegeId = String(payload.collegeId || '').trim()
+    || byName.get(String(payload.college || '').trim()) || '';
+  const college = byId.get(collegeId) || String(payload.college || '').trim();
   return { collegeId, college };
 }
 
@@ -458,8 +470,7 @@ async function publishCollegeEvent(payload = {}, ctx) {
   const token = payload.requestId;
   if (typeof token !== 'string' || !REQUEST_ID_PATTERN.test(token)) return ok(refused('发布请求编号无效'));
 
-  const dir = await buildCollegeDirectory(ctx);
-  const actor = legacyActorOf(ctx, dir);
+  const actor = legacyActorOf(ctx, EMPTY_RECORD_DIR);
   const rankingOnly = ctx.associationConfig && ctx.associationConfig.engineType === 'ranking_only';
   if (rankingOnly && payload.format !== undefined && payload.format !== EVENT_FORMAT.RANKING_ONLY) {
     return ok(refused('名次公示项目只能发布名次公示赛，请刷新项目配置'));
@@ -472,6 +483,8 @@ async function publishCollegeEvent(payload = {}, ctx) {
   if (!audience.ok) return ok(refused(audience.message));
   built.record.audienceMode = audience.audienceMode;
   built.record.audienceGroupIds = audience.audienceGroupIds;
+  // 发布权仅管理员：0-IO 快拒，放在外部 UGC 检测与事务之前。
+  if (!canManageCollegeEvent(actor)) return ok(refused('只有管理员可以发布学院赛'));
   const ugc = await checkUgcContent({
     title: built.record.title,
     description: built.record.description,
@@ -479,15 +492,15 @@ async function publishCollegeEvent(payload = {}, ctx) {
   }, ctx);
   if (!ugc.ok) return ok(refused(ugc.message));
 
-  const result = await inTransaction(ctx, dir, async (tx, actor) => {
-    const fresh = await freshContext(tx, ctx);
+  // 发布仅管理员，目录对角色判定无影响；inTransaction 已把事务内 fresh 上下文透传出来。
+  const result = await inTransaction(ctx, EMPTY_RECORD_DIR, async (tx, actor, fresh) => {
     if (fresh.associationConfig && fresh.associationConfig.enableCup === false) {
       return refused('该项目未开启石榴籽杯学院赛');
     }
     if (fresh.associationConfig && fresh.associationConfig.engineType === 'ranking_only'
       && built.record.format !== EVENT_FORMAT.RANKING_ONLY) return refused('名次公示项目只能发布名次公示赛');
     // 发布权与旧栈同一门槛：仅管理员（学院负责人 / 会员都不行）。
-    if (!canManageCollegeEvent(legacyActorOf(fresh, dir))) return refused('只有管理员可以发布学院赛');
+    if (!canManageCollegeEvent(actor)) return refused('只有管理员可以发布学院赛');
 
     const eventId = collegeEventKey(schoolKey('ce', fresh.actorId, token), fresh);
     const doc = collegeEventDoc(built.record, eventId, fresh, fingerprintOf(built.record));
@@ -515,23 +528,32 @@ async function submitCollegeEntry(payload = {}, ctx) {
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少学院赛编号'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
 
+  // 先读赛事并做 0-IO 权限/状态快拒，越权或已截止的请求不读 50 人名录。
+  const snapshot = await ctx.repo.forScope(ctx).collegeEvents.getById(payload.eventId);
+  if (!isCollegeEventDoc(snapshot) || !belongsToSchoolScope(snapshot, ctx)) return ok(refused('学院赛不存在'));
+  if (Date.parse(snapshot.startTime) <= ctx.now.getTime()) return ok(refused('已到计划开赛时间，名单提交已截止'));
+  const audience = readAudience(snapshot);
+  const quickCollegeId = String(payload.collegeId || '').trim();
+  if (quickCollegeId && !canSchoolAction(ctx, 'manageCollege', { ...ctx, collegeId: quickCollegeId })) {
+    return ok(refused('只能提交本学院的名单'));
+  }
   // 【为什么不再切片】（第二十二轮 P2）名单人数由 `ROSTER_LIMITS.MAX` 统一收口
   // （`validateCollegeEntry` 里夹取）。原先这里只装前 31 人，32 人以上的名单
   // 会被校验成「查不到的会员」——配置允许 50，提交却永远过不去。
   const dir = await buildCollegeDirectory(ctx, Array.isArray(payload.memberIds) ? payload.memberIds : []);
   const actor = legacyActorOf(ctx, dir);
   const { collegeId, college } = resolveCollege(payload, dir);
+  if (!canSchoolAction(ctx, 'manageCollege', { ...ctx, collegeId })) return ok(refused('只能提交本学院的名单'));
   const members = memberMapOf(dir);
-  const snapshot = await ctx.repo.forScope(ctx).collegeEvents.getById(payload.eventId);
-  const audience = readAudience(snapshot);
   const witnesses = new Map();
   const groups = audience.audienceMode === 'groups'
     ? await Promise.all(audience.audienceGroupIds.map(id => ctx.repo.forScope(ctx).associationGroups.getById(id))) : [];
   const availableGroups = new Set(groups.filter(row => row && row.status !== 'deleted').map(row => row._id));
+  // 限组与不限组都先在事务外校验一遍表单（明显错参不必开事务）。
+  const checked = buildCollegeEntryRecord({ ...payload, college },
+    { event: snapshot, actor, members: dir.members, colleges: dir.collegeNames, now: ctx.now });
+  if (!checked.ok) return ok(refused(checked.message));
   if (audience.audienceMode === 'groups') {
-    const checked = buildCollegeEntryRecord({ ...payload, college },
-      { event: snapshot, actor, members: dir.members, colleges: dir.collegeNames, now: ctx.now });
-    if (!checked.ok) return ok(refused(checked.message));
     // 预读本次报名相关的组：按组读一次（每组一页），不再逐人 listByUser。
     const groupRows = await Promise.all(audience.audienceGroupIds.map(
       id => ctx.repo.forScope(ctx).associationGroupMembers.listByGroup(id),
@@ -621,14 +643,18 @@ async function reviewCollegeEntry(payload = {}, ctx) {
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少学院赛编号'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
 
-  const dir = await buildCollegeDirectory(ctx);
-  const actor = legacyActorOf(ctx, dir);
-  const { collegeId } = resolveCollege(payload, dir);
+  // 审核仅管理员：0-IO 快拒，避免越权请求先读目录与名单。
+  if (!canManageCollegeEvent(legacyActorOf(ctx, EMPTY_RECORD_DIR))) return ok(refused('只有管理员可以审核名单'));
+  const { collegeId } = await resolveCollegeByCatalog(payload, ctx);
   if (!collegeId) return ok(refused('请指定要审核的学院'));
-  const entrySnapshot = await ctx.repo.collegeEntries.getById(collegeEntryKey(payload.eventId, collegeId, ctx));
-  const members = memberMapOf(await buildCollegeDirectory(ctx, entrySnapshot ? entrySnapshot.members : []));
+  const entrySnapshot = await ctx.repo.forScope(ctx).collegeEntries.getById(
+    collegeEntryKey(payload.eventId, collegeId, ctx));
+  // 一次目录读齐（含名单成员姓名）；管理员不需要 actorCollege，空目录即可。
+  const dir = await buildCollegeDirectory(ctx, entrySnapshot ? entrySnapshot.members : []);
+  const actor = legacyActorOf(ctx, dir);
+  const members = memberMapOf(dir);
 
-  const result = await inTransaction(ctx, dir, async (tx, actor) => {
+  const result = await inTransaction(ctx, EMPTY_RECORD_DIR, async (tx, actor) => {
     const doc = await tx.collegeEvents.getById(payload.eventId);
     if (!isCollegeEventDoc(doc) || !belongsToSchoolScope(doc, ctx)) return refused('学院赛不存在');
 
@@ -671,8 +697,7 @@ async function drawCollegeEvent(payload = {}, ctx) {
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少学院赛编号'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
 
-  const dir = await buildCollegeDirectory(ctx);
-  const actor = legacyActorOf(ctx, dir);
+  const actor = legacyActorOf(ctx, EMPTY_RECORD_DIR);
   const event = await ctx.repo.collegeEvents.getById(payload.eventId);
   if (!isCollegeEventDoc(event) || !belongsToSchoolScope(event, ctx)) return ok(refused('学院赛不存在'));
   if (event.format === EVENT_FORMAT.RANKING_ONLY) {
@@ -699,7 +724,7 @@ async function drawCollegeEvent(payload = {}, ctx) {
   const draw = buildCollegeDrawRecord(plan, { drawnAt: ctx.now, drawnBy: ctx.actorId });
   const nowIso = iso(ctx.now);
 
-  const result = await inTransaction(ctx, dir, async (tx, actor) => {
+  const result = await inTransaction(ctx, EMPTY_RECORD_DIR, async (tx, actor) => {
     const current = await tx.collegeEvents.getById(payload.eventId);
     if (!isCollegeEventDoc(current) || !belongsToSchoolScope(current, ctx)) return refused('学院赛不存在');
     if (Number(current.revision || 0) !== Number(event.revision || 0)) return refused('报名名单已变化，请刷新后重试');
@@ -731,8 +756,7 @@ async function startCollegeEvent(payload = {}, ctx) {
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少学院赛编号'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
 
-  const dir = await buildCollegeDirectory(ctx);
-  const actor = legacyActorOf(ctx, dir);
+  const actor = legacyActorOf(ctx, EMPTY_RECORD_DIR);
   const event = await ctx.repo.collegeEvents.getById(payload.eventId);
   if (!isCollegeEventDoc(event) || !belongsToSchoolScope(event, ctx)) return ok(refused('学院赛不存在'));
 
@@ -745,25 +769,15 @@ async function startCollegeEvent(payload = {}, ctx) {
     if (approvedEntries.length < 1) return ok(refused('至少需要 1 个已通过审核的学院名单才能开始赛事'));
 
     const nowIso = iso(ctx.now);
-    const result = await inTransaction(ctx, dir, async (tx, freshActor) => {
+    const result = await inTransaction(ctx, EMPTY_RECORD_DIR, async (tx, freshActor) => {
       const current = await tx.collegeEvents.getById(payload.eventId);
       if (!isCollegeEventDoc(current) || !belongsToSchoolScope(current, ctx)) return refused('学院赛不存在');
       if (current.status !== COLLEGE_EVENT_STATUS.SIGNUP) return refused('这场学院赛已经开始了');
       if (!canManageCollegeEvent(freshActor)) return refused('只有管理员可以开始赛事');
-      // 事务内复核版本与已审核名单：防止开赛与学院重交名单并发交错，导致无已审核学院开赛卡死。
+      // 事务内复核版本：提交 / 审核都会原子递增赛事版本，版本一致即已审核名单未变
+      // （与 drawCollegeEvent 同一把锁），不必再逐条重读名单。
       if (Number(current.revision || 1) !== snapshotRevision) {
         return refused('赛事或报名名单刚发生变化，请刷新后重试');
-      }
-      let activeApprovedCount = 0;
-      for (const row of approvedEntries) {
-        const liveEntry = await tx.collegeEntries.getById(row._id);
-        if (liveEntry && liveEntry.eventId === payload.eventId && liveEntry.status === COLLEGE_ENTRY_STATUS.APPROVED) {
-          activeApprovedCount += 1;
-          break;
-        }
-      }
-      if (activeApprovedCount < 1) {
-        return refused('已通过审核的学院名单已变化，请刷新后重试');
       }
 
       const next = {
@@ -790,7 +804,7 @@ async function startCollegeEvent(payload = {}, ctx) {
   const ties = buildTiesForRound({ event, round: 1, pairs: firstRoundPairsOf(event.draw) });
   const nowIso = iso(ctx.now);
 
-  const result = await inTransaction(ctx, dir, async (tx, actor) => {
+  const result = await inTransaction(ctx, EMPTY_RECORD_DIR, async (tx, actor) => {
     const current = await tx.collegeEvents.getById(payload.eventId);
     if (!isCollegeEventDoc(current) || !belongsToSchoolScope(current, ctx)) return refused('学院赛不存在');
     // 事务内复查：并发的第二次「开始」不再覆盖首轮——只补不覆盖，免得冲掉其间已录的排阵 / 比分。
@@ -928,8 +942,7 @@ async function startCollegeTie(payload = {}, ctx) {
   if (typeof payload.tieId !== 'string' || !payload.tieId) return ok(refused('缺少大场编号'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
 
-  const dir = await buildCollegeDirectory(ctx);
-  const actor = legacyActorOf(ctx, dir);
+  const actor = legacyActorOf(ctx, EMPTY_RECORD_DIR);
   const tie = await ctx.repo.ties.getById(payload.tieId);
   if (!isCollegeTieDoc(tie) || !belongsToSchoolScope(tie, ctx)) return ok(refused('找不到这个大场'));
   const event = await ctx.repo.collegeEvents.getById(tie.eventId);
@@ -942,9 +955,25 @@ async function startCollegeTie(payload = {}, ctx) {
     return ok(refused('只有管理员可以开始大场'));
   }
 
-  // 排阵在事务外一次取全（事务内不允许整表查询）；小场草稿按排阵铺出。
-  // 按赛事下推（2026-10-26 第四轮审查 P-11）：原来读全协会所有学院的排阵再筛本届。
-  const lineups = await ctx.repo.forScope(ctx).lineups.listByEvent(tie.eventId);
+  // 只取本大场双方学院的排阵（确定性主键，2 次点读），不再扫整届所有大场的排阵。
+  // 排阵主键用稳定学院编号，而大场存的是学院全名：先按目录（带缓存）换编号。
+  const colleges = await loadColleges(ctx);
+  const lineupKeyOf = (collegeName) => {
+    const hit = colleges.find(item => item.name === collegeName);
+    return hit ? collegeLineupKey(tie._id, hit.collegeId, ctx) : '';
+  };
+  const [keyA, keyB] = [lineupKeyOf(tie.collegeA), lineupKeyOf(tie.collegeB)];
+  const scopedRepo = ctx.repo.forScope(ctx);
+  let lineups;
+  if (keyA && keyB) {
+    const [lineupA, lineupB] = await Promise.all([
+      scopedRepo.lineups.getById(keyA),
+      scopedRepo.lineups.getById(keyB),
+    ]);
+    lineups = [lineupA, lineupB].filter(Boolean);
+  } else {
+    lineups = await scopedRepo.lineups.listByEvent(tie.eventId);
+  }
   const built = buildLegMatchDrafts({ event, tie, lineups, now: ctx.now, association: ctx.association });
   if (!built.ok) return ok(refused(built.message));
 
@@ -954,7 +983,7 @@ async function startCollegeTie(payload = {}, ctx) {
   }));
   const nowIso = iso(ctx.now);
 
-  const result = await inTransaction(ctx, dir, async (tx, actor) => {
+  const result = await inTransaction(ctx, EMPTY_RECORD_DIR, async (tx, actor) => {
     const current = await tx.ties.getById(payload.tieId);
     if (!isCollegeTieDoc(current) || !belongsToSchoolScope(current, ctx)) return refused('找不到这个大场');
     if (tieStatusOf(current) !== TIE_STATUS.READY) return refused('这个大场已经开始');
@@ -989,8 +1018,7 @@ async function assignCollegeTieReferee(payload = {}, ctx) {
   if (typeof payload.tieId !== 'string' || !payload.tieId) return ok(refused('缺少大场编号'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
 
-  const dir = await buildCollegeDirectory(ctx);
-  const actor = legacyActorOf(ctx, dir);
+  const actor = legacyActorOf(ctx, EMPTY_RECORD_DIR);
   if (!canManageCollegeEvent(actor)) return ok(refused('只有管理员可以指派裁判'));
 
   const tie = await ctx.repo.ties.getById(payload.tieId);
@@ -1000,7 +1028,7 @@ async function assignCollegeTieReferee(payload = {}, ctx) {
 
   const refereeId = String(payload.refereeId || '').trim();
   const nowIso = iso(ctx.now);
-  const result = await inTransaction(ctx, dir, async (tx, actor) => {
+  const result = await inTransaction(ctx, EMPTY_RECORD_DIR, async (tx, actor) => {
     const current = await tx.ties.getById(payload.tieId);
     if (!isCollegeTieDoc(current) || !belongsToSchoolScope(current, ctx)) return refused('找不到这个大场');
     if (!canAssignTieReferee(current)) return refused('这个大场已经结束，不能再改派裁判');
@@ -1039,8 +1067,7 @@ async function finishCollegeEvent(payload = {}, ctx) {
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少学院赛编号'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
 
-  const dir = await buildCollegeDirectory(ctx);
-  const actor = legacyActorOf(ctx, dir);
+  const actor = legacyActorOf(ctx, EMPTY_RECORD_DIR);
   const event = await ctx.repo.collegeEvents.getById(payload.eventId);
   if (!isCollegeEventDoc(event) || !belongsToSchoolScope(event, ctx)) return ok(refused('学院赛不存在'));
   if (event.status === COLLEGE_EVENT_STATUS.FINISHED) return ok(refused('这场学院赛已经结束了'));
@@ -1057,6 +1084,10 @@ async function finishCollegeEvent(payload = {}, ctx) {
   const unfinishedCount = ties.filter(tie => tie.status !== TIE_STATUS.FINISHED).length;
   const checked = validateCollegePlacements(payload.results, { colleges: entries.map(row => row.college) });
   if (!checked.ok) return ok(refused(checked.firstError));
+  // 还有未结束的大场时在外部 UGC 与事务之前就拒（前端弹确认框前固定会触发一次）。
+  if (unfinishedCount && payload.allowUnfinished !== true) {
+    return ok(refused(`还有 ${unfinishedCount} 个大场未结束，结束后将无法补录`, { unfinishedCount }));
+  }
   const scoreTexts = checked.results.map(r => r.scoreText).filter(Boolean);
   if (scoreTexts.length > 0) {
     const ugc = await checkUgcContent({ scoreText: scoreTexts.join(' ') }, ctx);
@@ -1064,7 +1095,7 @@ async function finishCollegeEvent(payload = {}, ctx) {
   }
 
   const nowIso = iso(ctx.now);
-  const result = await inTransaction(ctx, dir, async (tx, actor) => {
+  const result = await inTransaction(ctx, EMPTY_RECORD_DIR, async (tx, actor) => {
     const current = await tx.collegeEvents.getById(payload.eventId);
     if (!isCollegeEventDoc(current) || !belongsToSchoolScope(current, ctx)) return refused('学院赛不存在');
     if (current.status !== COLLEGE_EVENT_STATUS.ONGOING) return refused('这场学院赛已经结束了');
@@ -1110,8 +1141,7 @@ async function forfeitCollegeTieLeg(payload = {}, ctx) {
   if (typeof payload.tieId !== 'string' || !payload.tieId) return ok(refused('缺少大场编号'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
 
-  const dir = await buildCollegeDirectory(ctx);
-  const actor = legacyActorOf(ctx, dir);
+  const actor = legacyActorOf(ctx, EMPTY_RECORD_DIR);
   if (!canManageCollegeEvent(actor)) return ok(refused('只有管理员可以记录弃权'));
 
   const tie = await ctx.repo.ties.getById(payload.tieId);
@@ -1126,13 +1156,13 @@ async function forfeitCollegeTieLeg(payload = {}, ctx) {
   if (!leg.matchId) return ok(refused('这个小项还没有生成比赛'));
   if (leg.winner) return ok(refused('这个小项已经有结果了'));
 
-  const { college } = resolveCollege(payload, dir);
+  const { college } = await resolveCollegeByCatalog(payload, ctx);
   if (college !== tie.collegeA && college !== tie.collegeB) {
     return ok(refused('弃权的必须是本大场的参赛学院'));
   }
 
   const nowIso = iso(ctx.now);
-  const result = await inTransaction(ctx, dir, async (tx, actor) => {
+  const result = await inTransaction(ctx, EMPTY_RECORD_DIR, async (tx, actor) => {
     const match = await tx.matches.getById(leg.matchId);
     if (!isCollegeLegDoc(match) || !belongsToSchoolScope(match, ctx)) return refused('找不到这个小项的比赛');
     if (match.status === MATCH_STATUS.ACTIVE) return refused('这个小项已经生效，不能再记弃权');
@@ -1172,10 +1202,10 @@ async function forfeitCollegeTieLeg(payload = {}, ctx) {
   });
   if (!result.ok) return ok(result);
 
-  // 小场生效后写回大场（可能顺带排出下一轮）。
-  await advanceCollegeAfterLeg(ctx, result.legMatch);
-  const updated = await ctx.repo.ties.getById(payload.tieId);
-  return ok({ ok: true, tie: buildTieRow(updated || tie, { actor }), message: '' });
+  // 小场生效后写回大场（可能顺带排出下一轮）；推进返回写后的大场，不再多读一次。
+  const advanced = await advanceCollegeAfterLeg(ctx, result.legMatch);
+  const updated = (advanced && advanced.tie) || tie;
+  return ok({ ok: true, tie: buildTieRow(updated, { actor }), message: '' });
 }
 
 /* ------------------------------------------------------------ 置顶 */
@@ -1198,10 +1228,13 @@ async function setCollegeEventPinned(payload = {}, ctx) {
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少学院赛编号'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
 
-  const dir = await buildCollegeDirectory(ctx);
+  // 仅管理员：0-IO 快拒，不读学院目录。
+  if (!canManageCollegeEvent(legacyActorOf(ctx, EMPTY_RECORD_DIR))) {
+    return ok(refused('当前账号没有管理学院赛的权限'));
+  }
   return ok(await ctx.repo.transaction(async tx => {
     const fresh = await buildSchoolContext({ repo: tx, actorId: ctx.actorId, scope: ctx, now: ctx.now });
-    const actor = legacyActorOf(fresh, dir);
+    const actor = legacyActorOf(fresh, EMPTY_RECORD_DIR);
     if (!canReadAssociationSpace(fresh) || !canManageCollegeEvent(actor)) {
       return refused('当前账号没有管理学院赛的权限');
     }

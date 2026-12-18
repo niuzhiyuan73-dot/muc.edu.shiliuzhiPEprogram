@@ -84,7 +84,7 @@ Component({
       this.loadRequest = request;
       this.setData({ themeClass: currentThemeClass() });
       try {
-        const result = await space.forScope(scope).listTeamEvents({});
+        const result = await space.forScope(scope).listTeamEvents({ limit: PANEL_LIMIT });
         if (request !== this.loadRequest) return undefined;
         this.loaded = true;
         if (!result || result.ok !== true) {

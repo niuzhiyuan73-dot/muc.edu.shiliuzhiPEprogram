@@ -567,4 +567,68 @@ test('Batch A 安全与状态机止血：已结束学院赛锁小场、总裁判
     const content = fs.readFileSync(file, 'utf8');
     assert.match(content, /properties\s*:\s*\{[\s\S]*?\bactive\s*:/, `${panel} 应声明 active 属性`);
   }
+
+  // 7. 协会空间面板：学校名失败不写负缓存、onShow 复位非当前页签、成员页签同步 canManage
+  const { instantiate, loadPage, withApi } = require('./helpers/page-harness');
+  const space = require('../miniprogram/services/association-space.js');
+  const identity = require('../miniprogram/services/school-identity.js');
+  const runtime = require('../miniprogram/services/runtime-mode.js');
+  let spaceDef;
+  const prevComp = global.Component;
+  global.Component = (def) => { spaceDef = def; };
+  try {
+    const id = require.resolve('../miniprogram/components/association-space-panel/association-space-panel.js');
+    delete require.cache[id];
+    require(id);
+  } finally {
+    global.Component = prevComp;
+  }
+  const sp = instantiate({ data: spaceDef.data, ...spaceDef.methods });
+  const origScope = space.forScope;
+  const origIdScope = identity.forSchoolIdentity;
+  const origMock = runtime.isMockNow;
+  let dirCalls = 0;
+  let managed = false;
+  runtime.isMockNow = () => false;
+  identity.forSchoolIdentity = () => ({
+    getSchoolDirectory: async () => {
+      dirCalls += 1;
+      if (dirCalls === 1) throw new Error('网络抖动');
+      return { ok: true, schools: [{ schoolId: 'muc', shortName: '民大' }] };
+    },
+  });
+  space.forScope = () => ({
+    listTrainings: async () => ({ ok: true, trainings: [], canManage: managed }),
+    listAssociationMembers: async () => ({ ok: true, members: [], canManage: managed, keyword: '' }),
+    listAssociationGroups: async () => ({ ok: true, groups: [], canManage: managed }),
+    listAssociationNotices: async () => ({ ok: true, notices: [], canManage: managed }),
+  });
+  try {
+    await sp.refresh();
+    assert.equal(Object.prototype.hasOwnProperty.call(sp._schoolNameById, 'muc'), false, '学校目录失败不锁死空串负缓存');
+    sp.groupLoaded = true;
+    managed = true;
+    await sp.onShow();
+    assert.equal(sp.groupLoaded, false, 'onShow 重刷应复位非当前页签加载标记');
+    assert.match(sp.data.spaceTitle, /民大/, '下次刷新应能重拉出学校简称');
+
+    sp.setData({ activeSub: 'member', canManage: false });
+    await sp.loadMembers();
+    assert.equal(sp.data.canManage, true, '成员页签刷新应同步 canManage');
+  } finally {
+    space.forScope = origScope;
+    identity.forSchoolIdentity = origIdScope;
+    runtime.isMockNow = origMock;
+  }
+
+  // 8. live-score：云端未登录提示映射为 blockReason
+  const liveScoreConfig = loadPage('packageTeam/live-score/live-score.js');
+  await withApi({
+    getSchoolMatch: async () => ({ ok: false, message: '请先登录' }),
+  }, async () => {
+    const ls = instantiate(liveScoreConfig);
+    await ls.onLoad({ matchId: 'm_unauth' });
+    assert.equal(ls.data.blockReason, '请先登录后再计分');
+    assert.equal(ls.data.error, '');
+  });
 });

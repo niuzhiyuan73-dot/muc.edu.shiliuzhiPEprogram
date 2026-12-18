@@ -56,6 +56,7 @@ async function change(payload, ctx, roundMode) {
   const event = await repo.teamEvents.getById(targets[0].eventId);
   if (!scoped(event, ctx) || teamSportStrategyFor(ctx.association, event)?.sportFormat !== 'football11') return ok(fail('赛事规则不匹配'));
   const writes = [];
+  const changedRoles = new Set();
   const shift = Number(payload.shiftMinutes);
   if (roundMode && (!Number.isInteger(shift) || !shift || Math.abs(shift) > 240)) return ok(fail('顺延需为非零整数，一次不超过 240 分钟'));
   for (const match of targets) {
@@ -78,6 +79,8 @@ async function change(payload, ctx, roundMode) {
           if (payload[key] != null && typeof payload[key] !== 'string') return ok(fail('场地或人员格式不正确'));
           patch[key] = (payload[key] || '').trim();
           if (key === 'location' && patch[key].length > 40) return ok(fail('场地名称不超过 40 字'));
+          if (key === 'refereeId') changedRoles.add('referee');
+          if (key === 'recorderId') changedRoles.add('recorder');
         }
       }
       if (!Object.keys(patch).length) return ok(fail('没有要修改的内容'));
@@ -94,8 +97,10 @@ async function change(payload, ctx, roundMode) {
   const candidates = await repo.teamMatches.listScheduleCandidates(writes);
   const writeIds = new Set(writes.map(m => m._id));
   const planned = [...candidates.filter(m => !writeIds.has(m._id)), ...writes];
-  const events = await repo.teamEvents.listByIds([...new Set(planned.map(m => m.eventId))]);
-  const conflict = conflicts(planned, events);
+  // 本场赛事已经读过，只补读同资源冲突涉及的其它赛事，不再重复点读 event._id。
+  const otherEventIds = [...new Set(planned.map(m => m.eventId))].filter(id => id !== event._id);
+  const otherEvents = otherEventIds.length ? await repo.teamEvents.listByIds(otherEventIds) : [];
+  const conflict = conflicts(planned, [event, ...otherEvents]);
   if (conflict) return ok(fail(conflict));
   return ok(await ctx.repo.transaction(async root => {
     const context = await buildSchoolContext({ repo: root, actorId: ctx.actorId, scope: ctx, now: ctx.now });
@@ -112,6 +117,8 @@ async function change(payload, ctx, roundMode) {
       const current = await tx.teamMatches.getById(doc._id);
       if (!current || current.revision !== doc.revision - 1 || (!roundMode && current.revision !== payload.expectRevision)) return fail('比赛刚被改过，请刷新后重试');
       if (!roundMode) for (const role of ['referee', 'recorder']) {
+        // 只复核本次真正改动的角色：仅改场地/时间不重读未改动的裁判与记录员。
+        if (!changedRoles.has(role)) continue;
         const id = doc[`${role}Id`];
         if (!id) { doc[`${role}Name`] = ''; continue; }
         const user = await root.users.getById(id);

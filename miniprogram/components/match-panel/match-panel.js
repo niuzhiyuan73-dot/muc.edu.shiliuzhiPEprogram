@@ -190,6 +190,8 @@ Component({
 
     /** 下拉刷新 */
     onPullDownRefresh() {
+      this.viewContext = null;
+      this.viewContextKey = '';
       return this.refresh().then(() => this.stopPullDown());
     },
 
@@ -224,7 +226,13 @@ Component({
       this.members = null;
       this.setData({ action: { ...this.data.action, open: false }, referee: { ...this.data.referee, open: false } });
       try {
-        const view = await loadSchoolMatchView(api, this.currentTab, { matchId: this.data.focusMatchId });
+        // 名录与权限在同一页面生命周期内不变：切页签/写后续页时复用已装载的上下文，
+        // 避免每次都重拉 getSchoolMatchEntryContext（整赛季台账 + 全校名录分页）。
+        const contextKey = `${scope.schoolId}|${scope.association}`;
+        const view = await loadSchoolMatchView(api, this.currentTab, {
+          matchId: this.data.focusMatchId,
+          context: this.viewContextKey === contextKey ? this.viewContext : null,
+        });
         if (request !== this.request) return;
         this.viewer = view.context.viewer;
         this.members = view.context.members.map(m => ({ id: m.userId, name: m.nickName || m.userId, realName: m.realName }));
@@ -234,6 +242,7 @@ Component({
         // setData 等于每次刷新都跨线程搬一次全量名册，白白拖慢首屏。这里保留
         // viewer/canRecord 等标量，把 members 清空；续页要用的原件存在实例属性上，
         // 不进 data（组件重渲染不需要它）。
+        this.viewContextKey = contextKey;
         this.viewContext = view.context || null;
         this.loaded = true;
         const records = view.records || [];
@@ -254,6 +263,7 @@ Component({
         this.viewer = null;
         // 上下文跟着清：否则换协会/换学校失败后，续页会拿着上一份名册去解析姓名
         this.viewContext = null;
+        this.viewContextKey = '';
         this.loaded = true;
         this.setData({ loading: false, switching: false, view: {}, auth: { loggedIn: false, canRecord: false },
           error: error.message || '比赛数据加载失败，请下拉重试', themeClass: currentThemeClass(),

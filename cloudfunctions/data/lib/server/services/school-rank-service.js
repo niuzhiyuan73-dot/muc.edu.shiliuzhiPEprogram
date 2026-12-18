@@ -26,7 +26,7 @@
 
 const { canReadAssociationSpace } = require('./association-space-permission.js');
 const { loadColleges } = require('./college-directory.js');
-const { legacyActorOf, legacyRoleOf, buildDirectory, actorDirectory } = require('./school-actor.js');
+const { legacyActorOf, legacyRoleOf, EMPTY_RECORD_DIR } = require('./school-actor.js');
 const { permissionOf, permissionLabelOf, canSchoolAction } = require('./school-permission.js');
 const { displayRating, adjustMemberRating } = require('./school-rating-service.js');
 const { aggregatePoints, collectEventPointFacts, mountEventPointDeltas } = require('./school-points-service.js');
@@ -654,8 +654,9 @@ async function getSchoolRanking(payload = {}, ctx) {
     { keepAllRealNames: canReview }).slice(0, RANK_PREVIEW_LIMIT);
   let myRow = allRows.find(row => row.isMe) || null;
 
-  // 榜外才补查「我」的一行：已在预览前 N 里时直接复用，避免每次默认加载多跑 2 次全校聚合。
-  const myDoc = myId && !myRow ? await scopeRepo.memberRatings.getEffectiveRating({
+  // 榜外才补查「我」的一行：已在预览前 N 里、或整榜已被预览覆盖（total ≤ 50）时直接跳过，
+  // 避免每次默认加载（含空榜）都白跑一次全校聚合。
+  const myDoc = myId && !myRow && total > RANK_PREVIEW_LIMIT ? await scopeRepo.memberRatings.getEffectiveRating({
     userId: myId, pool, gender, viewerId: myId,
     canSeeAllRealNames: true, privacyMaskEnabled: isPrivacyMaskEnabled(),
     skipTotal: true,
@@ -773,7 +774,8 @@ async function getSchoolMemberStats(payload = {}, ctx) {
         viewerId: ctx.actorId, canSeeAllRealNames: canSeeRealName,
         privacyMaskEnabled: isPrivacyMaskEnabled(),
       }));
-      const me = !search && page.ok && page.total > 0 && ctx.actorId
+      // 整榜已被当前页覆盖（total ≤ 页长）且我不在页内时，我必然没有正积分：不必再查名次。
+      const me = !search && page.ok && page.total > page.rows.length && ctx.actorId
           && !page.rows.some(row => row.userId === ctx.actorId)
         ? await scopeRepo.schoolMembers.getPointsPosition({
           season: current, association: ctx.association, userId: ctx.actorId,
@@ -791,22 +793,21 @@ async function getSchoolMemberStats(payload = {}, ctx) {
     const picked = page.rows.map((row) => ({ ...row, _id: row.userId, ratings: {} }));
     // 名次按会员编号对齐，不按数组下标：后续任何一层过滤都不会把名次串位。
     const rankByUser = new Map(page.rows.map((row) => [row.userId, row.rank]));
-    await fillRatings(ctx, picked);
     if (search) {
+      await fillRatings(ctx, picked);
       return ok({ ...page, rows: picked.map((member) => ({
         ...memberStatsRow(member, keepRealNameFor(member)), rank: rankByUser.get(member._id),
       })) });
     }
     const inTop = ctx.actorId ? picked.find((member) => member._id === ctx.actorId) : null;
+    const meMember = !inTop && me ? { ...me, _id: me.userId, ratings: {} } : null;
+    // 前 N 与「我」合并成一次批读补评级，不再分两趟串行查。
+    await fillRatings(ctx, meMember ? [...picked, meMember] : picked);
     let meDto = null;
     if (inTop) {
       meDto = { ...memberStatsRow(inTop, true), rank: rankByUser.get(inTop._id) };
-    } else if (me) {
-      const meMember = me ? { ...me, _id: me.userId, ratings: {} } : null;
-      if (meMember) {
-        await fillRatings(ctx, [meMember]);
-        meDto = { ...memberStatsRow(meMember, true), rank: me.rank };
-      }
+    } else if (meMember) {
+      meDto = { ...memberStatsRow(meMember, true), rank: me.rank };
     }
     return ok({
       ok: true,
@@ -1077,38 +1078,44 @@ async function getSchoolMemberProfile(payload = {}, ctx) {
     });
   };
 
-  // 项目（与旧栈 getMyProjects 同口径）：出场过的、按性别过滤的单打 + 双打
-  const projects = [];
-  for (const project of ALL_RANK_PROJECTS) {
-    const { pool, gender } = RANK_PROJECT_CONFIG[project];
-    if (gender && member.gender !== gender) continue;
-    const bucket = getPoolRating(member, pool);
-    if (!bucket || bucket.matchCount === 0) continue;
-    let rank = null;
-    let total = 0;
-    let beatPercent = 0;
-    // 名次必须与榜单同一套五段键（elo → 胜率 → 胜场 → 最近比赛 → 编号）。
-    // 原先用 countRanked（只按 elo、`gt` 让同分并列），同分时个人页与榜单会给出
-    // 不同名次；这里直接复用榜单的有效评级查询，rank / total 都从同一处来。
-    const effective = await scopeRepo.memberRatings.getEffectiveRating({
+  // 项目（与旧栈 getMyProjects 同口径）：出场过的、按性别过滤的单打 + 双打。
+  // 名次查询彼此独立，并行发出（原来按项目逐个串行等待）。
+  const projectDefs = ALL_RANK_PROJECTS
+    .map((project) => {
+      const { pool, gender } = RANK_PROJECT_CONFIG[project];
+      if (gender && member.gender !== gender) return null;
+      const bucket = getPoolRating(member, pool);
+      if (!bucket || bucket.matchCount === 0) return null;
+      return {
+        project, pool, gender, label: RANK_PROJECT_LABEL[project],
+        elo: bucket.elo, startElo: bucket.startElo, delta: bucket.elo - bucket.startElo,
+        matchCount: bucket.matchCount, wins: bucket.wins, losses: bucket.losses,
+      };
+    })
+    .filter(Boolean);
+  // 名次必须与榜单同一套五段键（elo → 胜率 → 胜场 → 最近比赛 → 编号）。
+  // 原先用 countRanked（只按 elo、`gt` 让同分并列），同分时个人页与榜单会给出
+  // 不同名次；这里直接复用榜单的有效评级查询，rank / total 都从同一处来。
+  const effectiveRows = await Promise.all(projectDefs.map(({ pool, gender }) =>
+    scopeRepo.memberRatings.getEffectiveRating({
       pool, gender, userId, viewerId: userId, canSeeAllRealNames: true,
       privacyMaskEnabled: isPrivacyMaskEnabled(),
-    });
-    if (effective) {
-      rank = effective.rank;
-      total = Number(effective.total) || 0;
-    }
+    })));
+  const projects = projectDefs.map((item, index) => {
+    const effective = effectiveRows[index];
+    const rank = effective ? effective.rank : null;
+    const total = effective ? (Number(effective.total) || 0) : 0;
     // 分母用 total（第 1 名显示「超过 99%」与 percentileFromBoard 同口径）。
-    beatPercent = total > 0
+    const beatPercent = total > 0
       ? Number(((Math.max(0, total - Math.min(rank, total)) / total) * 100).toFixed(1))
       : 0;
-    projects.push({
-      project, pool, label: RANK_PROJECT_LABEL[project],
-      elo: bucket.elo, startElo: bucket.startElo, delta: bucket.elo - bucket.startElo,
-      matchCount: bucket.matchCount, wins: bucket.wins, losses: bucket.losses,
+    return {
+      project: item.project, pool: item.pool, label: item.label,
+      elo: item.elo, startElo: item.startElo, delta: item.delta,
+      matchCount: item.matchCount, wins: item.wins, losses: item.losses,
       rank, total, beatPercent,
-    });
-  }
+    };
+  });
   projects.sort((a, b) => b.matchCount - a.matchCount);
   const active = projects.find(item => item.project === payload.project) || sortProjectsForDisplay(projects)[0] || null;
   const poolFilter = active ? active.pool : null;
@@ -1210,10 +1217,9 @@ async function getSchoolSeason(payload = {}, ctx) {
  */
 async function resetSchoolSeason(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
-  // 【2026-10-26 第六轮 D】目录只喂给 legacyActorOf（它只取 actorCollege），
-  // 不再为一次「能不能重置赛季」读全校名册。
-  const dir = await actorDirectory(ctx);
-  if (!canResetSeason(legacyActorOf(ctx, dir))) return ok(refused('只有管理员可以开始新赛季'));
+  // 重置赛季仅管理员（canResetSeason 只看角色）：0-IO 快拒，不读学院目录。
+  if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取协会空间的权限'));
+  if (!canResetSeason(legacyActorOf(ctx, EMPTY_RECORD_DIR))) return ok(refused('只有管理员可以开始新赛季'));
 
   // 分界点由客户端传入，但必须是个能解析的时间。NaN 会顺着 resetTime 流进
   // 积分切分与交手名额计数，报错点离现场很远（2026-10-17 只读审计 C6）。
@@ -1230,7 +1236,7 @@ async function resetSchoolSeason(payload = {}, ctx) {
     const fresh = await require('./school-context.js').buildSchoolContext({
       repo: tx, actorId: ctx.actorId, scope: ctx, now: ctx.now,
     });
-    if (!canReadAssociationSpace(fresh) || !canResetSeason(legacyActorOf(fresh, dir))) {
+    if (!canReadAssociationSpace(fresh) || !canResetSeason(legacyActorOf(fresh, EMPTY_RECORD_DIR))) {
       return refused('只有当前有效的管理员可以开始新赛季');
     }
     const existing = await tx.seasons.getById(id);

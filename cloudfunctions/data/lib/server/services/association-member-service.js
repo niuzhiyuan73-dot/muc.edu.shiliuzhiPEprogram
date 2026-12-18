@@ -36,7 +36,7 @@ async function listAssociationMembers(payload = {}, ctx) {
 
   const keyword = normalizeKeyword(payload.keyword);
   if (typeof payload.cursor === 'string' && payload.cursor.length > 1000) {
-    return ok({ ok: false, members: [], nextCursor: '', hasMore: false, message: '搜索关键词或游标过长' });
+    return ok({ ok: false, members: [], nextCursor: '', hasMore: false, message: '分页游标过长' });
   }
   const canSeeAllNames = canManageAssociationSpace(ctx);
   const scoped = ctx.repo.forScope(ctx);
@@ -82,7 +82,7 @@ async function listAssociationMembers(payload = {}, ctx) {
   });
 
   return ok({ ok: true, members, nextCursor: page.nextCursor, hasMore: page.hasMore,
-    keyword: page.keyword, message: '' });
+    keyword: page.keyword, canManage: canSeeAllNames, message: '' });
 }
 
 module.exports = { listAssociationMembers };

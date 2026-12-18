@@ -153,4 +153,11 @@ test('已发布索引只给有成绩的项目打标，草稿期点项目不弹�
   page.update({ isDraft: true });
   await page.onOpenEventResult(tap('e_400'));
   assert.equal(page.data.resultPopup.visible, false, '草稿期还没有成绩，不该弹出空弹层');
+
+  const regClient = fakeClient({ e_400: { published: false, rounds: [] } });
+  page.client = () => regClient;
+  page.update({ isDraft: false, meet: { status: 'registration' } });
+  await page.onOpenEventResult(tap('e_400'));
+  assert.equal(page.data.resultPopup.visible, false, '报名期不可能有已发布成绩，不该弹出空弹层');
+  assert.deepEqual(regClient.calls, [], '报名期点击项目不发 getPublishedResults 请求');
 });

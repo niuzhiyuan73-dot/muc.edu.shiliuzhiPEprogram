@@ -676,10 +676,14 @@ test('赛事列表只批读翻页后那几条本人报名，取消和未报名�
  * 读回来再筛自己那几行。它在「组数 × 每组人数」上线性增长：6 个协会、每组几十
  * 人时是数百行（4 页 RPC），而真正用得上的只是自己加入的那一两条。
  */
-test('赛事详情只查我加入的小组，不整表读成员关系', async () => {
+test('赛事详情只查我加入的小组，不整表读成员关系；不限组赛事不查成员关系', async () => {
   const repo = fixture();
-  const created = await call(repo, 'publishSchoolEvent', valid({ requestId: 'detail_group_scope' }));
+  const groupId = await makeGroup(repo, 'detail_group_scope_g', ['demo_muc_admin']);
+  const created = await call(repo, 'publishSchoolEvent', valid({
+    requestId: 'detail_group_scope', audienceMode: 'groups', audienceGroupIds: [groupId],
+  }));
   assert.equal(created.ok, true, created.message);
+  const plain = await publish(repo, 'detail_plain_scope');
 
   const originalForScope = repo.forScope;
   const asked = [];
@@ -698,10 +702,15 @@ test('赛事详情只查我加入的小组，不整表读成员关系', async ()
   try {
     const detail = await call(repo, 'getSchoolEvent', { eventId: created.event.eventId });
     assert.equal(detail.ok, true, detail.message);
+    assert.deepEqual(asked, ['demo_muc_admin'], '限组赛事只按当前登录人查他加入的组');
+
+    asked.length = 0;
+    const plainDetail = await call(repo, 'getSchoolEvent', { eventId: plain.eventId });
+    assert.equal(plainDetail.ok, true, plainDetail.message);
+    assert.deepEqual(asked, [], '不限组赛事不查成员关系');
   } finally {
     repo.forScope = originalForScope;
   }
-  assert.deepEqual(asked, ['demo_muc_admin'], '只按当前登录人查他加入的组');
 });
 
 /**

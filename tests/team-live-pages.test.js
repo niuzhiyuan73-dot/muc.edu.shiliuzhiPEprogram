@@ -148,6 +148,32 @@ test('赛事详情实时计分入口编码编号；轮询更新比分与节次�
   });
 }));
 
+test('纯进行中场次打完转待审核后，实时订阅自动收口停表', () => withWx(async () => {
+  const page = instantiate(detail);
+  page.scope = { schoolId: 'muc', association: 'bk' };
+  page.data.rounds = [{ matches: [{ matchId: 'm:live1', status: 'live' }] }];
+  let polls = 0;
+  await withApi({
+    getTeamLiveScores: () => {
+      polls += 1;
+      return {
+        ok: true,
+        scores: [{
+          matchId: 'm:live1', status: 'reviewing', statusLabel: '待审核', revision: 5,
+          scoreText: '40 : 38', live: null, pointsA: null, pointsB: null, finished: false,
+        }],
+      };
+    },
+  }, async () => {
+    page.watchScores(page.data.rounds[0].matches);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(polls, 1);
+    assert.equal(page.liveWatchKey, '', '全部场次离开 live/scheduled 窗口后应自动停表');
+    assert.equal(page.data.rounds[0].matches[0].status, 'reviewing');
+    page.onUnload();
+  });
+}));
+
 test('实时订阅只包含进行中与临近开打的场次，赛前远端场次不再轮询', () => {
   const page = instantiate(detail);
   const now = Date.now();

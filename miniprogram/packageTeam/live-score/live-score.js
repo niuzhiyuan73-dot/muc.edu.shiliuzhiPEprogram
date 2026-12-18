@@ -45,7 +45,6 @@ const { currentThemeClass, currentThemeStyle } = require('../../services/brandin
 const schoolSession = require('../../services/school-session.js');
 const associationScope = require('../../services/association-scope.js');
 const space = require('../../services/association-space.js');
-const identity = require('../../services/school-identity.js');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 
 const { pageScope, toast } = require('../../utils/page-helpers.js');
@@ -149,33 +148,20 @@ Page({
   },
 
   /**
-   * 把路由里的 matchId 解析成真实编号：先原值、再解码值（见 utils/route-query.js）。
-   * 全部未命中时返回原值，交由后续读取按「不存在」处理。
+   * 把路由里的 matchId 解析成真实编号，并顺手取回 presentation 视图（比赛 + 本人 + 相关人员）。
+   * 先原值、再解码值（见 utils/route-query.js）；全部未命中时返回原值与 null。
    */
   async resolveMatchId(raw, api) {
-    if (!raw) return '';
+    if (!raw) return { id: '', result: null };
     const { routeIdCandidates } = require('../../utils/route-query.js');
+    let failure = null;
     for (const id of routeIdCandidates(raw)) {
       // eslint-disable-next-line no-await-in-loop —— 候选最多两个
-      const found = await api.getSchoolMatch({ matchId: id });
-      if (found && found.ok) return id;
+      const found = await api.getSchoolMatch({ matchId: id, presentation: true });
+      if (found && found.ok) return { id, result: found };
+      if (!failure && found) failure = found;
     }
-    return raw;
-  },
-
-  /**
-   * 本次身份会话里的操作者编号，只用来把「去登录」与「没权限」分开。
-   * 拿不到（没有账号，或身份接口报错）就按访客处理，绝不猜一个身份出来。
-   */
-  async currentActorId() {
-    try {
-      const session = await identity.forSchoolIdentity(this.scope || this.currentScope())
-        .getSchoolIdentitySession();
-      return (session && session.user && session.user.userId) || null;
-    } catch (err) {
-      console.error('[live-score] 读取学校身份失败', err);
-      return null;
-    }
+    return { id: raw, result: null, failure };
   },
 
   /** 轻提示。测试环境里可能没有这个 API */
@@ -190,24 +176,21 @@ Page({
   async init() {
     this.setData({ themeClass: currentThemeClass(), themeStyle: currentThemeStyle() });
     this.scope = this.currentScope();
-    const actorId = await this.currentActorId();
-    if (!actorId) {
-      this.setData({ loading: false, blockReason: '请先登录后再计分' });
-      return;
-    }
-    this.actor = actorId;
 
     try {
       const api = this.api();
-      // 路由编号兼容（见 utils/route-query.js）：开发者工具把 query 原样透传，
-      // 未解码的 matchId 直接查会「这场比赛不存在」，这里先探测出真实编号
-      this.matchId = await this.resolveMatchId(this.matchId, api);
-      const found = await api.getSchoolMatch({ matchId: this.matchId });
-      if (!found || !found.ok) {
-        // 读端被拒的原因有两种：没有本协会的读权限（未入会 / 账号停用），或者
-        // 比赛真的不在了。前者要提示「权限」，后者才是「不存在」——两者都用
-        // blockReason / error 两个不同的位置显示，页面才知道该不该引导入会。
-        const message = String((found && found.message) || '');
+      // 一次 getSchoolMatch(presentation) 同时完成路由编号探测、比赛读取、操作者识别与昵称补齐；
+      // 不再串行发身份会话 + 2 次比赛 + 名录共 4 次重复 RPC。
+      const resolved = await this.resolveMatchId(this.matchId, api);
+      this.matchId = resolved.id;
+      const found = resolved.result;
+      if (!found) {
+        // 读端被拒有两种：未登录、没有本协会读权限，或比赛真的不在了。
+        const message = String((resolved.failure && resolved.failure.message) || '');
+        if (/登录/.test(message)) {
+          this.setData({ loading: false, blockReason: '请先登录后再计分' });
+          return;
+        }
         if (/权限|会员/.test(message)) {
           this.setData({ loading: false, blockReason: message });
           return;
@@ -216,27 +199,16 @@ Page({
         return;
       }
       const record = found.match;
-
-      // 【只批读这一场的人】（2026-10-29 第十二轮审计）
-      // 计分台要把双方与裁判的编号换成昵称。原先为这件事读整校名录 + 全部账号
-      // （2000 人的学校约 40 次 RPC），而实际只需要场上的这十来个人。
-      const personIds = [...new Set([
-        ...(Array.isArray(record.teamA) ? record.teamA : []),
-        ...(Array.isArray(record.teamB) ? record.teamB : []),
-        record.referee,
-      ].map(String).filter(Boolean))];
-      const roster = personIds.length
-        ? await api.listSchoolMembers({ userIds: personIds })
-        : { ok: true, members: [] };
-      // 读不到名录＝本协会的读权限没有：把话说明白，别让人以为是比赛没了
-      if (!roster || !roster.ok) {
-        this.setData({ loading: false, blockReason: (roster && roster.message) || '没有读取本协会成员名录的权限' });
+      const actorId = found.viewer && found.viewer.userId;
+      if (!actorId) {
+        this.setData({ loading: false, blockReason: '请先登录后再计分' });
         return;
       }
+      this.actor = actorId;
 
-      // 编号 → 昵称，供个人赛显示队员姓名
+      // 编号 → 昵称，由 presentation 视图一次带回（仅本场选手与裁判）。
       this.nameById = {};
-      (roster.members || []).forEach((item) => {
+      (found.members || []).forEach((item) => {
         this.nameById[item.userId] = item.nickName || item.userId;
       });
 
@@ -264,6 +236,10 @@ Page({
       });
       this.applyLive(opened.live);
     } catch (err) {
+      if (/登录/.test(String((err && err.message) || ''))) {
+        this.setData({ loading: false, blockReason: '请先登录后再计分' });
+        return;
+      }
       console.error('[live-score] 初始化失败', err);
       this.setData({ loading: false, error: '计分台加载失败，请返回重试' });
     }

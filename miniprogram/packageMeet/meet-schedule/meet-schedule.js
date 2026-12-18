@@ -131,7 +131,11 @@ Page({
   onHide() { this.needsRefresh = true; },
 
   onShow() {
-    if (this.needsRefresh) { this.needsRefresh = false; return this.reload(); }
+    if (this.needsRefresh) {
+      this.needsRefresh = false;
+      this.candidatesLoaded = false;
+      return this.reload();
+    }
   },
 
   onUnload() {

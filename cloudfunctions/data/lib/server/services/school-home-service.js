@@ -233,7 +233,6 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
           : { rows: [], total: 0, totalAll: 0 };
         const collegeDocs = (collegePage.rows || []).filter(isCollegeEventDoc);
         const events = collegeDocs.map(doc => ({
-          _doc: doc,
           eventId: doc._id,
           eventKind: 'college',
           association: assoc.id,
@@ -276,6 +275,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
               { field: 'startTime', direction: 'asc' },
               { field: '_id', direction: 'asc' },
             ],
+            format: EVENT_FORMAT.RANKING_ONLY,
             limit: eventFetchLimit,
             offset: 0,
             skipTotal: true,
@@ -286,7 +286,6 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
       // 学院赛日程这里只取 rows 做「排名型学院赛」筛选，total / totalAll 都无人消费。
       const docs = (eventPage.rows || []).filter(isIndividualEventDoc);
       const events = docs.map(doc => ({
-        _doc: doc,
         eventId: doc._id,
         eventKind: 'individual',
         association: assoc.id,
@@ -303,7 +302,6 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
         .filter(doc => isCollegeEventDoc(doc) && doc.format === EVENT_FORMAT.RANKING_ONLY);
       rankingOnlyDocs.forEach((doc) => {
         events.push({
-          _doc: doc,
           eventId: doc._id,
           eventKind: 'college',
           association: assoc.id,
@@ -338,18 +336,28 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
     .sort((a, b) => (timeValue(a.startTime) || Infinity) - (timeValue(b.startTime) || Infinity))
     .slice(0, eventLimit);
 
-  // 仅为最终展示的 ≤ eventLimit 条个人赛点读当前用户的报名状态
+  // 仅为最终展示的 ≤ eventLimit 条个人赛批读当前用户的报名状态（按协会各一次 listByIds）。
   const individualTargets = mergedUpcoming.filter(item => item.eventKind === 'individual');
-  const signupDocs = await Promise.all(
-    individualTargets.map(item => ctx.repo.eventSignups.getById(
-      schoolEventSignupKey(item.eventId, ctx.actorId, { schoolId: ctx.schoolId, association: item.association }),
-    )),
-  );
-  const signupByEvent = new Map(individualTargets.map((item, idx) => [item.eventId, signupDocs[idx]]));
+  const signupByEvent = new Map();
+  if (ctx.actorId && individualTargets.length > 0) {
+    const byAssoc = new Map();
+    for (const item of individualTargets) {
+      if (!byAssoc.has(item.association)) byAssoc.set(item.association, []);
+      byAssoc.get(item.association).push(item);
+    }
+    const pairs = await Promise.all([...byAssoc.entries()].map(async ([association, items]) => {
+      const scope = { schoolId: ctx.schoolId, association };
+      const repo = ctx.repo.forScope(scope);
+      const keys = items.map(item => schoolEventSignupKey(item.eventId, ctx.actorId, scope));
+      const rows = await repo.eventSignups.listByIds(keys);
+      const byId = new Map((rows || []).map(row => [row && row._id, row]));
+      return items.map((item, index) => [item.eventId, byId.get(keys[index]) || null]);
+    }));
+    for (const [eventId, row] of pairs.flat()) signupByEvent.set(eventId, row);
+  }
 
   const upcomingEvents = mergedUpcoming.map(item => {
     const out = { ...item };
-    delete out._doc;
     if (out.eventKind === 'individual') {
       const signup = signupByEvent.get(out.eventId);
       const signed = Boolean(signup && signup.status !== SIGNUP_STATUS.CANCELED);

@@ -178,7 +178,12 @@ Page({
     try {
       // presentation 会带回本场选手与裁判的昵称：首屏只取了一页名录，
       // 签表里的人可能不在这一页里，靠这份补齐 nameById。
-      const result = await this.api.getSchoolMatch({ matchId: this.matchId, presentation: true });
+      // 路由探测时已经取过一次就复用；之后 onShow 再刷新时仍重新读取。
+      const cached = this.resolvedMatchResult;
+      this.resolvedMatchResult = null;
+      const result = cached && cached.match && cached.match.matchId === this.matchId
+        ? cached
+        : await this.api.getSchoolMatch({ matchId: this.matchId, presentation: true });
       if (!result.ok) throw new Error(result.message || '找不到这场比赛');
       if (Array.isArray(result.members)) {
         const merged = new Map(Object.entries(this.nameById || {}));
@@ -255,8 +260,11 @@ Page({
     const { routeIdCandidates } = require('../../utils/route-query.js');
     for (const id of routeIdCandidates(raw)) {
       // eslint-disable-next-line no-await-in-loop —— 候选最多两个
-      const result = await this.api.getSchoolMatch({ matchId: id });
-      if (result && result.ok) return id;
+      const result = await this.api.getSchoolMatch({ matchId: id, presentation: true });
+      if (result && result.ok) {
+        this.resolvedMatchResult = result; // 首屏 refreshScheduled 直接复用，不再查第二遍
+        return id;
+      }
     }
     return raw;
   },

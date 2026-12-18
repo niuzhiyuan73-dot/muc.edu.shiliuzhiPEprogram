@@ -432,3 +432,40 @@ test('非组员查看小组详情不扫整组关系，删除清理只扫 active 
     repo.forScope = rawForScope;
   }
 });
+
+test('多批添加小组成员：批间发生无关全校名册版本递增时自动重验一次并完成全部批次', async () => {
+  const seed = createSchoolDemoSeed();
+  const extraIds = [];
+  for (let i = 0; i < 25; i += 1) {
+    const id = `batch_u_${i}`;
+    extraIds.push(id);
+    seed.users.push({
+      _id: id, openId: `open_${id}`, nickName: `批量${i}`,
+      platformStatus: 'active', platformRole: 'member', primarySchoolId: 'muc',
+    });
+    seed.schoolMembers.push({
+      _id: schoolMemberKey(id, 'muc'), userId: id, schoolId: 'muc', collegeId: 'c01',
+      studentId: `B${String(i).padStart(4, '0')}`, status: 'active',
+    });
+  }
+  const repo = createSchoolMemoryRepo(seed);
+  const group = await createGroup(repo, { name: '多批测试组', requestId: 'multi_batch' });
+  const rawTx = repo.transaction.bind(repo);
+  let txCount = 0;
+  repo.transaction = async (fn) => {
+    txCount += 1;
+    if (txCount === 2) {
+      const school = await repo.schools.getById('muc');
+      await repo.schools.set('muc', { ...school, rosterRevision: Number(school.rosterRevision || 0) + 1 });
+    }
+    return rawTx(fn);
+  };
+  try {
+    const added = await call(repo, 'addAssociationGroupMembers', { groupId: group.groupId, memberIds: extraIds });
+    assert.equal(added.ok, true, added.message);
+    assert.equal(added.added, 25);
+    assert.equal(await countOf(repo, group.groupId), 25);
+  } finally {
+    repo.transaction = rawTx;
+  }
+});

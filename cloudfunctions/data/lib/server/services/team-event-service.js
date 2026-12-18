@@ -395,12 +395,29 @@ async function getTeamEvent(payload = {}, ctx) {
   const manage = canManageAssociationSpace(ctx);
   if (event.status === TEAM_EVENT_STATUS.DRAFT && !manage) return ok(refused('赛事尚未发布'));
 
+  const strategy = teamSportStrategyFor(ctx.associationConfig || ctx.association, event);
+  if (!strategy) return ok(refused('赛事运动规则与协会不符'));
+  const isCollegeCup = event.cupMode === CUP_MODE.COLLEGE;
+
   const entries = await repo.teamEventEntries.listByEvent(event._id);
-  const [teams, dir] = await Promise.all([repo.teams.list(), buildDirectory(ctx)]);
+  const matches = isRoundRobinDrawLocked(event, strategy.adapter) ? []
+    : (await repo.teamMatches.listByEvent(event._id))
+      .sort((a, b) => (Number(a.round) - Number(b.round)) || (Number(a.slot) - Number(b.slot)));
+  // 学院赛要学院目录现拼院队名与报名候选；普通赛事不读目录。
+  const dir = isCollegeCup ? await buildDirectory(ctx) : null;
+  // 非报名阶段不查候选队：按本页实际涉及的球队批读，不再整表扫球队。
+  const needAllTeams = event.status === TEAM_EVENT_STATUS.REGISTRATION && !isCollegeCup;
+  const allTeams = needAllTeams ? await repo.teams.list() : null;
+  const teamIds = [...new Set([
+    ...entries.map(entry => entry.teamId),
+    ...matches.flatMap(match => [match.teamA, match.teamB]),
+  ].filter(Boolean))];
+  const teams = allTeams || await repo.teams.listByIds(teamIds);
+  const teamById = new Map(teams.map(team => [team._id, team]));
   const teamName = new Map(teams.map(team => [team._id, team.name]));
   // 院队名按学院目录现拼：报名记录指向的院队即使还没落库（历史数据 / 惰性预置），
   // 也不该显示成「已归档球队」
-  const collegeNameByTeamId = new Map((dir.colleges || [])
+  const collegeNameByTeamId = new Map(((dir && dir.colleges) || [])
     .map(college => [collegeTeamKey(college.collegeId, ctx), college.name]));
   const collegeNameOfTeam = new Map(teams
     .filter(team => team.type === TEAM_TYPE.COLLEGE)
@@ -421,11 +438,6 @@ async function getTeamEvent(payload = {}, ctx) {
       placement: event.status === TEAM_EVENT_STATUS.FINISHED ? Number(entry.placement) || null : null,
     }));
 
-  const strategy = teamSportStrategyFor(ctx.associationConfig || ctx.association, event);
-  if (!strategy) return ok(refused('赛事运动规则与协会不符'));
-  const matches = isRoundRobinDrawLocked(event, strategy.adapter) ? []
-    : (await repo.teamMatches.listByEvent(event._id))
-      .sort((a, b) => (Number(a.round) - Number(b.round)) || (Number(a.slot) - Number(b.slot)));
   // 积分表对所有人可见（它就是赛程的一部分），名次只认赛事上已结算的那份
   const table = strategy.computeTable({
     entries: entries
@@ -435,15 +447,16 @@ async function getTeamEvent(payload = {}, ctx) {
   });
 
   // 哪些比赛的统计还有未审核的新版本：赛程列表上要能看见「统计待审核」，
-  // 否则管理员得逐场点开才发现有人改过统计
-  const statDocs = await repo.teamMatchStats.listByEvent(event._id);
+  // 否则管理员得逐场点开才发现有人改过统计。无场次或不支持统计时不读。
+  const statDocs = strategy.supportsMatchData && matches.length > 0
+    ? await repo.teamMatchStats.listByEvent(event._id) : [];
   const pendingStatMatches = new Set(
     statDocs.filter(row => row.status === TEAM_STAT_STATUS.PENDING).map(row => row.matchId)
   );
 
   const rightsOf = match => {
     const captain = [match.teamA, match.teamB].some(
-      teamId => (teams.find(team => team._id === teamId) || {}).captainId === ctx.actorId
+      teamId => (teamById.get(teamId) || {}).captainId === ctx.actorId
     );
     const active = ![TEAM_EVENT_STATUS.FINISHED, TEAM_EVENT_STATUS.CANCELED].includes(event.status)
       && ![TEAM_MATCH_STATUS.PUBLISHED, TEAM_MATCH_STATUS.CANCELED, TEAM_MATCH_STATUS.LIVE].includes(match.status);
@@ -477,51 +490,54 @@ async function getTeamEvent(payload = {}, ctx) {
   );
   const entryMin = Number(event.entryMin) || 5;
   const entryMax = Number(event.entryMax) || 12;
-  const isCollegeCup = event.cupMode === CUP_MODE.COLLEGE;
-  const collegeScope = isCollegeCup ? collegeEntryScope(ctx, dir, manage) : null;
-  const candidateTeamIds = isCollegeCup
-    ? collegeScope.colleges.map(college => collegeTeamKey(college.collegeId, ctx))
-    : teams
-      .filter(team => inScope(team, ctx)
-        && team.status === TEAM_STATUS.ACTIVE
-        && !entered.has(team._id)
-        && team.type !== TEAM_TYPE.COLLEGE
-        && (manage || team.captainId === ctx.actorId))
-      .map(team => team._id);
-  const memberRows = candidateTeamIds.length
-    ? await repo.teamMembers.listByTeams(candidateTeamIds) : [];
-  const activeCount = new Map();
-  memberRows
-    .filter(row => row.status === TEAM_MEMBER_STATUS.ACTIVE)
-    .forEach((row) => {
-      activeCount.set(row.teamId, (activeCount.get(row.teamId) || 0) + 1);
-    });
-  const submitCandidates = event.status === TEAM_EVENT_STATUS.REGISTRATION
-    ? (isCollegeCup
+  let submitCandidates = [];
+  if (event.status === TEAM_EVENT_STATUS.REGISTRATION) {
+    if (isCollegeCup) {
       // 学院赛：候选由**学院目录**派生，不依赖 teams 集合里有没有这条记录
-      ? collegeEntryCandidates({
+      const collegeScope = collegeEntryScope(ctx, dir, manage);
+      const candidateTeamIds = collegeScope.colleges.map(college => collegeTeamKey(college.collegeId, ctx));
+      const memberRows = candidateTeamIds.length
+        ? await repo.teamMembers.listByTeams(candidateTeamIds) : [];
+      const activeCount = new Map();
+      memberRows
+        .filter(row => row.status === TEAM_MEMBER_STATUS.ACTIVE)
+        .forEach((row) => {
+          activeCount.set(row.teamId, (activeCount.get(row.teamId) || 0) + 1);
+        });
+      submitCandidates = collegeEntryCandidates({
         ctx, dir, activeCount, entered, entryMin,
-      })
-      : teams
+      });
+    } else {
+      const candidateTeams = (allTeams || teams)
         .filter(team => inScope(team, ctx)
           && team.status === TEAM_STATUS.ACTIVE
           && !entered.has(team._id)
           // 普通赛事只列自由球队：院队与自由球队互不串门
           && team.type !== TEAM_TYPE.COLLEGE
-          && (manage || team.captainId === ctx.actorId))
-        .map((team) => {
-          const count = activeCount.get(team._id) || 0;
-          return {
-            teamId: team._id,
-            name: team.name,
-            isCollegeTeam: false,
-            memberCount: count,
-            enough: count >= entryMin,
-            need: entryMin,
-            metaText: `${count} / ${entryMin} 人`,
-          };
-        }))
-    : [];
+          && (manage || team.captainId === ctx.actorId));
+      const candidateTeamIds = candidateTeams.map(team => team._id);
+      const memberRows = candidateTeamIds.length
+        ? await repo.teamMembers.listByTeams(candidateTeamIds) : [];
+      const activeCount = new Map();
+      memberRows
+        .filter(row => row.status === TEAM_MEMBER_STATUS.ACTIVE)
+        .forEach((row) => {
+          activeCount.set(row.teamId, (activeCount.get(row.teamId) || 0) + 1);
+        });
+      submitCandidates = candidateTeams.map((team) => {
+        const count = activeCount.get(team._id) || 0;
+        return {
+          teamId: team._id,
+          name: team.name,
+          isCollegeTeam: false,
+          memberCount: count,
+          enough: count >= entryMin,
+          need: entryMin,
+          metaText: `${count} / ${entryMin} 人`,
+        };
+      });
+    }
+  }
 
   return ok({
     ok: true,
@@ -1099,6 +1115,8 @@ async function submitTeamEntry(payload = {}, ctx) {
   // 预留 13 次固定读写，小名单每人最多 4（学校池）或 5（协会池）次。
   const schoolPool = ctx.associationConfig?.candidateSource === CANDIDATE_SOURCE.SCHOOL;
   const staged = isCollegeTeam && roster.length > (schoolPool ? 21 : 17);
+  // 大名单分批补员已在事务外批读校验账号/学籍；最终事务只比校级名册版本号。
+  let rosterRevision = Number((ctx.school && ctx.school.rosterRevision) || 0);
   const prepared = [];
   let teamRevision = Number(team.revision || 0);
 
@@ -1113,6 +1131,78 @@ async function submitTeamEntry(payload = {}, ctx) {
     lockedAt: null,
     ...(resubmitted ? { reviewedBy: null, reviewedAt: null } : {}),
   };
+  const runSubmitTx = (expectedRosterRevision) => ctx.repo.transaction(async root => {
+    const fresh = await freshContext(root, ctx);
+    if (!canReadAssociationSpace(fresh)) return refused('账号或本校身份已失效');
+    const tx = root.forScope(fresh);
+    const currentEvent = await tx.teamEvents.getById(event._id);
+    const currentTeam = await tx.teams.getById(team._id);
+    const currentEntry = await tx.teamEventEntries.getById(key);
+    if (!currentEvent || currentEvent.status !== TEAM_EVENT_STATUS.REGISTRATION) return refused('赛事当前不开放报名');
+    if (strictEntry && Number(currentEvent.revision || 0) !== Number(event.revision || 0)) {
+      return refused('赛事或报名刚被改过，请刷新后重试');
+    }
+    if (currentEntry && currentEntry.status === TEAM_ENTRY_STATUS.LOCKED) return refused('名单已锁定，不能再改');
+    if (isCollegeTeam) {
+      if (!canEnterCollegeTeam(fresh, currentTeam)) return refused('当前无报名权限');
+      if (currentTeam.collegeId !== team.collegeId
+        || (fresh.associationConfig.candidateSource === CANDIDATE_SOURCE.SCHOOL) !== schoolPool
+        || Number(currentTeam.revision || 0) !== teamRevision
+        || currentEntry?.status !== previous?.status) {
+        return refused('院队、报名或选人规则已变化，请刷新后重试');
+      }
+    } else if (!currentTeam || currentTeam.type === TEAM_TYPE.COLLEGE || currentTeam.status !== TEAM_STATUS.ACTIVE
+      || (currentTeam.captainId !== fresh.actorId && !canManageAssociationSpace(fresh))) {
+      return refused('当前无报名权限');
+    }
+    if (staged && Number((fresh.school && fresh.school.rosterRevision) || 0) !== expectedRosterRevision) {
+      return refused('名单成员资格已变化，请刷新后重试', { code: 'ROSTER_CHANGED' });
+    }
+    const additions = [];
+    for (const { userId } of roster) {
+      // 分批补员已逐一检查在队状态，离队/加人/其他报名均改变队伍版本。
+      if (!staged) {
+        const memberKey = teamMemberKey(team._id, userId);
+        const previousMember = await tx.teamMembers.getById(memberKey);
+        if (!previousMember || previousMember.status !== TEAM_MEMBER_STATUS.ACTIVE) {
+          if (!isCollegeTeam) return refused('名单里有人已不在本队，请刷新后重试');
+          additions.push({ key: memberKey, userId, previous: previousMember });
+        }
+      }
+      if (strictEntry || isCollegeTeam) {
+        if (staged) {
+          // 账号状态与在册状态由补员批次复核并由 rosterRevision 锚定；
+          // 学院归属仍按确定性主键复核 1 次（转院/转校会改变报名单位，不能只靠版本）。
+          const member = await root.schoolMembers.getById(schoolMemberKey(userId, fresh.schoolId));
+          if (!member || member.userId !== userId || member.schoolId !== fresh.schoolId
+            || member.status !== 'active'
+            || (isCollegeTeam && member.collegeId !== currentTeam.collegeId)) {
+            return refused('名单中有球员已转离本学院，请刷新后重选');
+          }
+          // 协会池（非学校池）还需按最新会籍复核这一条（1 读/人），不再重读账号。
+          if (isCollegeTeam && !schoolPool && roster.length <= 28) {
+            const membership = await root.memberships.get(schoolMembershipKey(userId, fresh));
+            if (!membership || membership.schoolId !== fresh.schoolId || membership.association !== fresh.association
+              || membership.userId !== userId || membership.status !== 'active'
+              || membership.collegeId !== currentTeam.collegeId) {
+              return refused('名单中有球员已不在本学院协会名册内，请刷新后重试');
+            }
+          }
+        } else {
+          // 学校池满额 30 人仍逐一复核账号、学籍和学院。超大协会名单已在补员批次复核会籍。
+          const error = await checkRosterIdentity(root, fresh, userId, isCollegeTeam ? currentTeam.collegeId : '',
+            isCollegeTeam && !schoolPool && roster.length <= 28);
+          if (error) return refused(error);
+        }
+      }
+    }
+    if (isCollegeTeam) await addPickedMembers(tx, currentTeam, additions, fresh.now);
+    await tx.teamEventEntries.set(key, nextEntry);
+    await tx.teamEvents.set(event._id, { ...currentEvent,
+      revision: (Number(currentEvent.revision) || 0) + 1, updatedAt: fresh.now });
+    return { ok: true, eventId: event._id, teamId: team._id, status: TEAM_ENTRY_STATUS.SUBMITTED,
+      rosterCount: roster.length, resubmitted, message: '' };
+  });
   let submitted;
   try {
     if (staged) {
@@ -1123,55 +1213,22 @@ async function submitTeamEntry(payload = {}, ctx) {
         prepared.push(...batch.additions);
       }
     }
-    submitted = await ctx.repo.transaction(async root => {
-      const fresh = await freshContext(root, ctx);
-      if (!canReadAssociationSpace(fresh)) return refused('账号或本校身份已失效');
-      const tx = root.forScope(fresh);
-      const currentEvent = await tx.teamEvents.getById(event._id);
-      const currentTeam = await tx.teams.getById(team._id);
-      const currentEntry = await tx.teamEventEntries.getById(key);
-      if (!currentEvent || currentEvent.status !== TEAM_EVENT_STATUS.REGISTRATION) return refused('赛事当前不开放报名');
-      if (strictEntry && Number(currentEvent.revision || 0) !== Number(event.revision || 0)) {
-        return refused('赛事或报名刚被改过，请刷新后重试');
+    submitted = await runSubmitTx(rosterRevision);
+    if (staged && submitted && !submitted.ok && submitted.code === 'ROSTER_CHANGED') {
+      const [freshSchool, users] = await Promise.all([
+        ctx.repo.schools.getById(ctx.schoolId),
+        ctx.repo.users.listByIds(roster.map(row => row.userId)),
+      ]);
+      const userById = new Map((users || []).map(user => [user._id, user]));
+      const allValid = roster.every(({ userId }) => {
+        const user = userById.get(userId);
+        return Boolean(user && user.platformStatus === PLATFORM_STATUS.ACTIVE && user.primarySchoolId === ctx.schoolId);
+      });
+      if (allValid) {
+        rosterRevision = Number((freshSchool && freshSchool.rosterRevision) || 0);
+        submitted = await runSubmitTx(rosterRevision);
       }
-      if (currentEntry && currentEntry.status === TEAM_ENTRY_STATUS.LOCKED) return refused('名单已锁定，不能再改');
-      if (isCollegeTeam) {
-        if (!canEnterCollegeTeam(fresh, currentTeam)) return refused('当前无报名权限');
-        if (currentTeam.collegeId !== team.collegeId
-          || (fresh.associationConfig.candidateSource === CANDIDATE_SOURCE.SCHOOL) !== schoolPool
-          || Number(currentTeam.revision || 0) !== teamRevision
-          || currentEntry?.status !== previous?.status) {
-          return refused('院队、报名或选人规则已变化，请刷新后重试');
-        }
-      } else if (!currentTeam || currentTeam.type === TEAM_TYPE.COLLEGE || currentTeam.status !== TEAM_STATUS.ACTIVE
-        || (currentTeam.captainId !== fresh.actorId && !canManageAssociationSpace(fresh))) {
-        return refused('当前无报名权限');
-      }
-      const additions = [];
-      for (const { userId } of roster) {
-        // 分批补员已逐一检查在队状态，离队/加人/其他报名均改变队伍版本。
-        if (!staged) {
-          const memberKey = teamMemberKey(team._id, userId);
-          const previous = await tx.teamMembers.getById(memberKey);
-          if (!previous || previous.status !== TEAM_MEMBER_STATUS.ACTIVE) {
-            if (!isCollegeTeam) return refused('名单里有人已不在本队，请刷新后重试');
-            additions.push({ key: memberKey, userId, previous });
-          }
-        }
-        if (strictEntry || isCollegeTeam) {
-          // 学校池满额 30 人仍逐一复核账号、学籍和学院。超大协会名单已在补员批次复核会籍。
-          const error = await checkRosterIdentity(root, fresh, userId, isCollegeTeam ? currentTeam.collegeId : '',
-            isCollegeTeam && !schoolPool && roster.length <= 28);
-          if (error) return refused(error);
-        }
-      }
-      if (isCollegeTeam) await addPickedMembers(tx, currentTeam, additions, fresh.now);
-      await tx.teamEventEntries.set(key, nextEntry);
-      await tx.teamEvents.set(event._id, { ...currentEvent,
-        revision: (Number(currentEvent.revision) || 0) + 1, updatedAt: fresh.now });
-      return { ok: true, eventId: event._id, teamId: team._id, status: TEAM_ENTRY_STATUS.SUBMITTED,
-        rosterCount: roster.length, resubmitted, message: '' };
-    });
+    }
   } finally {
     if (!submitted || !submitted.ok) await revertCollegeRosterMembers(ctx, team, prepared);
   }
@@ -1397,7 +1454,7 @@ async function getTeamMatchLineup(payload = {}, ctx) {
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
   if (!supportsMatchData(ctx, event, match)) return ok(refused('赛事运动规则与协会不符，或统计功能尚未开放'));
 
-  const teams = await repo.teams.list();
+  const teams = await repo.teams.listByIds([match.teamA, match.teamB]);
   const teamById = new Map(teams.map(team => [team._id, team]));
   const manage = canManageAssociationSpace(ctx);
   const captainOfMatch = [match.teamA, match.teamB].some(
@@ -1467,10 +1524,6 @@ async function saveTeamMatchLineup(payload = {}, ctx) {
     : null;
   if (!players) return ok(refused('缺少出场名单'));
 
-  const teamName = new Map(
-    (await ctx.repo.forScope(ctx).teams.list()).map(team => [team._id, team.name])
-  );
-
   const result = await ctx.repo.transaction(async (root) => {
     const tx = root.forScope({ schoolId: ctx.schoolId, association: ctx.association });
     const fresh = await freshContext(root, ctx);
@@ -1493,8 +1546,13 @@ async function saveTeamMatchLineup(payload = {}, ctx) {
     }
 
     const teamId = side === 'A' ? match.teamA : match.teamB;
+    const otherTeamId = side === 'A' ? match.teamB : match.teamA;
     const team = await tx.teams.getById(teamId);
     if (!inScope(team, ctx)) return refused('球队不存在，或不在本协会');
+    const otherTeam = await tx.teams.getById(otherTeamId);
+    const teamName = new Map();
+    if (team) teamName.set(team._id, team.name);
+    if (otherTeam) teamName.set(otherTeam._id, otherTeam.name);
     if (!canManageAssociationSpace(fresh) && team.captainId !== fresh.actorId) {
       return refused('只能定自己队的出场名单');
     }
@@ -1735,16 +1793,19 @@ async function listTeamMatches(payload = {}, ctx) {
     return ok({ ok: true, rounds: 0, matches: [], canManage: canManageAssociationSpace(ctx), message: '' });
   }
 
-  const teams = await repo.teams.list();
-  const teamName = new Map(teams.map(team => [team._id, team.name]));
   const manage = canManageAssociationSpace(ctx);
   // 按赛事下推（`eventId` 已在 EVENT_SCOPED 索引内，2026-10-26 第四轮审查 P-4）：
   // 原来读本协会**历年全部**团队比赛再内存过滤，赛程页每打开一次就翻若干页 RPC。
   const rows = (await repo.teamMatches.listByEvent(event._id))
-    .sort((a, b) => (Number(a.round) - Number(b.round)) || (Number(a.slot) - Number(b.slot)))
+    .sort((a, b) => (Number(a.round) - Number(b.round)) || (Number(a.slot) - Number(b.slot)));
+  const teamIds = [...new Set(rows.flatMap(match => [match.teamA, match.teamB]).filter(Boolean))];
+  const teams = await repo.teams.listByIds(teamIds);
+  const teamById = new Map(teams.map(team => [team._id, team]));
+  const teamName = new Map(teams.map(team => [team._id, team.name]));
+  const matches = rows
     .map(match => {
       const captain = [match.teamA, match.teamB].some(
-        teamId => (teams.find(team => team._id === teamId) || {}).captainId === ctx.actorId
+        teamId => (teamById.get(teamId) || {}).captainId === ctx.actorId
       );
       const isRecorder = match.recorderId === ctx.actorId;
       return matchView(match, teamName, {
@@ -1760,7 +1821,7 @@ async function listTeamMatches(payload = {}, ctx) {
   return ok({
     ok: true,
     rounds: event.draw && event.draw.roundCount ? event.draw.roundCount : 1,
-    matches: rows,
+    matches,
     canManage: manage,
     message: '',
   });
@@ -1775,14 +1836,16 @@ function toScore(value) {
   return n;
 }
 
-async function canRecordTeamMatch(match, ctx, repo) {
+async function canRecordTeamMatch(match, ctx, repo, cache = null) {
   if (!ctx.actorId || !canReadAssociationSpace(ctx)) return false;
   if (canManageAssociationSpace(ctx)) return true;
   // 被指派为这一场的记录员，就负责录这一场——指派了却录不了，等于白指派
   if (ctx.actorId && match.recorderId && match.recorderId === ctx.actorId) return true;
-  const teamA = await repo.teams.getById(match.teamA);
+  const teamA = cache && cache.teamA !== undefined ? cache.teamA : await repo.teams.getById(match.teamA);
+  if (cache) cache.teamA = teamA;
   if (inScope(teamA, ctx) && teamA.captainId === ctx.actorId) return true;
-  const teamB = await repo.teams.getById(match.teamB);
+  const teamB = cache && cache.teamB !== undefined ? cache.teamB : await repo.teams.getById(match.teamB);
+  if (cache) cache.teamB = teamB;
   return inScope(teamB, ctx) && teamB.captainId === ctx.actorId;
 }
 
@@ -2299,7 +2362,7 @@ async function reviewTeamMatchStats(payload = {}, ctx) {
  *   · 候选里保留「为什么不给选」的原因，页面直接显示，不在前端重新推一遍
  *     规则——推两遍迟早分叉。
  */
-async function schedulePeople(ctx, match, query = {}) {
+async function schedulePeople(ctx, match, query = {}, loaded = null) {
   const repo = ctx.repo.forScope(ctx);
   // 【按需读，不整表】（2026-10-29 第十一轮审计 P3-10）
   // 原实现无条件读三份整表：目录、本协会全部会籍、本协会全部球队。
@@ -2307,10 +2370,14 @@ async function schedulePeople(ctx, match, query = {}) {
   // （足球按账号口径判有效成员），足球路径整份读回来是纯浪费。
   const adapter = getSportAdapterFor(ctx.associationConfig || ctx.association);
   const useSchoolRoster = Boolean(adapter && adapter.meta.schedulePeopleSource === 'school');
-  const [dir, teamA, teamB] = await Promise.all([
+  const teamA = loaded && loaded.teamA !== undefined
+    ? loaded.teamA : (match.teamA ? repo.teams.getById(match.teamA) : null);
+  const teamB = loaded && loaded.teamB !== undefined
+    ? loaded.teamB : (match.teamB ? repo.teams.getById(match.teamB) : null);
+  const [dir, teamADoc, teamBDoc] = await Promise.all([
     buildDirectory(ctx, { page: query, userIds: [match.refereeId, match.recorderId].filter(Boolean) }),
-    match.teamA ? repo.teams.getById(match.teamA) : null,
-    match.teamB ? repo.teams.getById(match.teamB) : null,
+    teamA,
+    teamB,
   ]);
   const userById = new Map(dir.members.map(user => [user._id, user]));
   const roles = useSchoolRoster ? [] : await repo.memberships.listByIds(dir.members.map(user => schoolMembershipKey(user._id, ctx)));
@@ -2322,7 +2389,7 @@ async function schedulePeople(ctx, match, query = {}) {
       .map(row => row.userId)
   );
   const captainIds = new Set(
-    [teamA, teamB].filter(Boolean).map(team => team.captainId).filter(Boolean)
+    [teamADoc, teamBDoc].filter(Boolean).map(team => team.captainId).filter(Boolean)
   );
   const people = [...activeIds]
     .filter(userId => userById.has(userId))
@@ -2363,9 +2430,12 @@ async function getTeamMatchSchedule(payload = {}, ctx) {
   const event = await repo.teamEvents.getById(match.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
 
-  const teams = await repo.teams.list();
+  const teams = await repo.teams.listByIds([match.teamA, match.teamB]);
   const teamName = new Map(teams.map(team => [team._id, team.name]));
-  const people = await schedulePeople(ctx, match, payload);
+  const people = await schedulePeople(ctx, match, payload, {
+    teamA: teams.find(team => team._id === match.teamA) || null,
+    teamB: teams.find(team => team._id === match.teamB) || null,
+  });
 
   const scheduleAdapter = getSportAdapterFor(ctx.associationConfig || ctx.association, event);
   const eventActive = event.status !== TEAM_EVENT_STATUS.FINISHED && event.status !== TEAM_EVENT_STATUS.CANCELED;
@@ -2398,11 +2468,6 @@ async function updateTeamMatchSchedule(payload = {}, ctx) {
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
   if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以排赛程'));
 
-  // 队名要在事务外读（事务内不能整表列）；只用于返回体的展示
-  const teamName = new Map(
-    (await ctx.repo.forScope(ctx).teams.list()).map(team => [team._id, team.name])
-  );
-
   const result = await ctx.repo.transaction(async (root) => {
     const tx = root.forScope({ schoolId: ctx.schoolId, association: ctx.association });
     const fresh = await freshContext(root, ctx);
@@ -2422,6 +2487,13 @@ async function updateTeamMatchSchedule(payload = {}, ctx) {
       && payload.expectRevision !== (Number(match.revision) || 0)) {
       return refused('这场比赛刚被改过，请刷新后重试');
     }
+
+    // 只取本场两队的队名（返回体展示用），不再整表扫球队。
+    const teamA = await tx.teams.getById(match.teamA);
+    const teamB = await tx.teams.getById(match.teamB);
+    const teamName = new Map();
+    if (teamA) teamName.set(teamA._id, teamA.name);
+    if (teamB) teamName.set(teamB._id, teamB.name);
 
     const has = key => Object.prototype.hasOwnProperty.call(payload, key);
     const patch = {};
@@ -2488,6 +2560,7 @@ async function updateTeamMatchSchedule(payload = {}, ctx) {
       scheduleUpdatedAt: fresh.now,
     };
     await tx.teamMatches.set(match._id, next);
+    // G3 单栅栏：赛事版本是比赛写事务的并发锚点，改期也必须同步推进。
     await tx.teamEvents.set(event._id, {
       ...event, revision: Number(event.revision || 1) + 1, updatedAt: fresh.now,
     });
@@ -2714,7 +2787,11 @@ async function settleTeamEvent(payload = {}, ctx) {
 
   const entries = (await repo.teamEventEntries.listByEvent(event._id))
     .filter(entry => entry.status === TEAM_ENTRY_STATUS.LOCKED);
-  const teams = await repo.teams.list();
+  const teamIds = [...new Set([
+    ...entries.map(entry => entry.teamId),
+    ...matches.flatMap(match => [match.teamA, match.teamB]),
+  ].filter(Boolean))];
+  const teams = await repo.teams.listByIds(teamIds);
   const teamName = new Map(teams.map(team => [team._id, team.name]));
 
   const decisionCheck = adapter.meta.supportsRankingDecisions
@@ -2938,23 +3015,23 @@ async function getTeamMatchStats(payload = {}, ctx) {
     || getSportAdapterFor(ctx.associationConfig || ctx.association)?.meta.sportFormat;
   const { fields: statFields = STAT_FIELDS } = statSchemaOf(statFormat);
 
-  // 两处都按赛事下推（2026-10-26 第四轮审查 P-4）：原来读本协会全年的报名与
-  // **全部**技术统计再筛这一场，统计集合是只增不减的，越到赛季后段越慢。
-  const entries = await repo.teamEventEntries.listByEvent(match.eventId);
-  const teams = await repo.teams.list();
+  // 先鉴权：只看这两支队（点读），未发布时非编辑者连报名与统计都不读。
+  const teams = await repo.teams.listByIds([match.teamA, match.teamB]);
+  const teamById = new Map(teams.map(team => [team._id, team]));
   const teamName = new Map(teams.map(team => [team._id, team.name]));
-  const stats = (await repo.teamMatchStats.listByEvent(match.eventId))
-    .filter(row => row.matchId === match._id);
   const manage = canManageAssociationSpace(ctx);
   const captain = [match.teamA, match.teamB].some(
-    teamId => (teams.find(team => team._id === teamId) || {}).captainId === ctx.actorId
+    teamId => (teamById.get(teamId) || {}).captainId === ctx.actorId
   );
   const editor = manage || captain || match.recorderId === ctx.actorId;
   const published = match.status === TEAM_MATCH_STATUS.PUBLISHED;
   if (!editor && !published) return ok(refused('这场还没发布，统计暂不可查看'));
 
-  const sides = [match.teamA, match.teamB].map((teamId) => {
-    const entry = entries.find(row => row.eventId === event._id && row.teamId === teamId);
+  // 本场两队的报名与统计都是确定性主键：鉴权通过后按主键点读，不再扫整届。
+  const sides = [];
+  for (const teamId of [match.teamA, match.teamB]) {
+    const entry = await repo.teamEventEntries.getById(entryKey(event._id, teamId));
+    const doc = (await repo.teamMatchStats.getById(statDocKey(match._id, teamId))) || null;
     const side = teamId === match.teamA ? 'A' : 'B';
     const lineup = lineupOf(match, side);
     const fullRoster = ((entry && entry.roster) || []).map(row => ({
@@ -2964,7 +3041,6 @@ async function getTeamMatchStats(payload = {}, ctx) {
     const roster = lineup.length > 0
       ? fullRoster.filter(row => lineup.includes(row.userId))
       : fullRoster;
-    const doc = stats.find(row => row.teamId === teamId) || null;
     const effective = effectiveStatOf(doc, { editor });
     const mode = effective ? effective.mode : STAT_MODE.BASIC;
     // 历史数据可能残留同一人的重复行（旧版保存侧没有唯一性校验）：
@@ -2973,7 +3049,7 @@ async function getTeamMatchStats(payload = {}, ctx) {
     const savedPlayers = uniqueRows((effective && effective.players) || [], STAT_MODE.BASIC);
     // 详细模式的合计由各行算出（按人）；基础模式直接取存好的合计
     const perPlayer = mode === STAT_MODE.DETAILED ? totalsByPlayer(rows, statFields) : new Map();
-    return {
+    sides.push({
       teamId,
       teamName: teamName.get(teamId) || '已归档球队',
       players: roster.map((row) => {
@@ -3001,8 +3077,8 @@ async function getTeamMatchStats(payload = {}, ctx) {
       pendingReview: Boolean(doc && doc.status === TEAM_STAT_STATUS.PENDING),
       publishedRevision: Number(doc && doc.publishedRevision) || 0,
       hasPublished: Boolean(doc && doc.published),
-    };
-  });
+    });
+  }
 
   return ok({
     ok: true,
@@ -3264,10 +3340,13 @@ async function getTeamEventPlayerStats(payload = {}, ctx) {
   // 把本协会**历年**比赛、统计与报名全部读回来再筛本届，随赛季线性变慢。
   const matches = (await repo.teamMatches.listByEvent(event._id))
     .filter(match => match.status === TEAM_MATCH_STATUS.PUBLISHED);
+  if (matches.length === 0) return ok({ ok: true, players: [], matchCount: 0, message: '' });
   const publishedIds = new Set(matches.map(match => match._id));
-  const stats = (await repo.teamMatchStats.listByEvent(event._id))
-    .filter(row => publishedIds.has(row.matchId) && row.published);
-  const entries = await repo.teamEventEntries.listByEvent(event._id);
+  const [statDocs, entries] = await Promise.all([
+    repo.teamMatchStats.listByEvent(event._id),
+    repo.teamEventEntries.listByEvent(event._id),
+  ]);
+  const stats = statDocs.filter(row => publishedIds.has(row.matchId) && row.published);
 
   const byPlayer = new Map();
   for (const doc of stats) {
@@ -3861,6 +3940,22 @@ function ensureLiveCourt(state, context) {
     side.players.slice(0, 5).map(player => player.userId)])) };
 }
 
+/** 个人统计行是否逐字段一致（替代每次点击两次全量 JSON.stringify）。 */
+const LIVE_ROW_FIELDS = ['side', 'userId', 'period', ...Object.keys(STAT_FIELDS)];
+function samePlayerRows(left, right) {
+  const a = Array.isArray(left) ? left : [];
+  const b = Array.isArray(right) ? right : [];
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i] || {};
+    const y = b[i] || {};
+    for (const field of LIVE_ROW_FIELDS) {
+      if (x[field] !== y[field]) return false;
+    }
+  }
+  return true;
+}
+
 /** 比分、统计与撤销一起提交。草稿沿用既有发布审核链路，不直接更新个人榜。 */
 async function writeLiveStats(tx, match, state, context, fresh) {
   const revision = Math.max(...context.map(side => Number(side.doc && side.doc.revision) || 0)) + 1;
@@ -3900,8 +3995,9 @@ async function liveWriteTarget(root, ctx, matchId) {
     || (match.sportFormat !== undefined && match.sportFormat !== strategy.sportFormat)) {
     return { error: '该运动不支持实时计分' };
   }
-  if (!(await canRecordTeamMatch(match, fresh, tx))) return { error: '你无权为这场比赛计分' };
-  return { fresh, tx, match, event };
+  const teamCache = {};
+  if (!(await canRecordTeamMatch(match, fresh, tx, teamCache))) return { error: '你无权为这场比赛计分' };
+  return { fresh, tx, match, event, teamCache };
 }
 
 /** 建立 / 恢复计分台。一场一份实时态，仍放在独立的团队比赛集合。 */
@@ -3922,8 +4018,9 @@ async function startTeamLiveScore(payload = {}, ctx) {
     // 事务内不并发：云开发要求对同一事务对象的操作串行，Promise.all 会同时发起两次读。
     // 本地内存仓储是同步 Map，照不出问题；云端可能撞事务冲突，而这条路径正是「开计分台」
     // 的第一步，失败就进不去（2026-10-28 审计 2 C-2）。
-    const teamA = await tx.teams.getById(match.teamA);
-    const teamB = await tx.teams.getById(match.teamB);
+    const cached = target.teamCache || {};
+    const teamA = cached.teamA !== undefined ? cached.teamA : await tx.teams.getById(match.teamA);
+    const teamB = cached.teamB !== undefined ? cached.teamB : await tx.teams.getById(match.teamB);
     const statContext = await liveStatContext(tx, match, event);
     let state = match.liveScore;
     if (match.status === TEAM_MATCH_STATUS.SCHEDULED || !state) {
@@ -3977,7 +4074,10 @@ async function updateTeamLiveScore(payload = {}, ctx) {
       return refused('比分已变化，请重新载入后再操作', { code: 'LIVE_CONFLICT' });
     }
     if ((current.operationIds || []).length >= 4000 && payload.type !== 'finish') return refused('本场操作次数已达上限，请联系管理员');
-    const statContext = await liveStatContext(tx, match, event);
+    // 普通加分/撤销不需要名单快照：只有首次整合、补场上名单或涉及具体球员时才读。
+    const needsStatContext = !current.statsIntegrated || !current.onCourt
+      || Boolean(payload.userId) || payload.type === 'substitute';
+    let statContext = needsStatContext ? await liveStatContext(tx, match, event) : null;
     if (!current.statsIntegrated) current = integrateLiveStats(current, event, statContext);
     current = ensureLiveCourt(current, statContext);
     if (payload.userId) {
@@ -4014,8 +4114,10 @@ async function updateTeamLiveScore(payload = {}, ctx) {
     next.operationIds = [...(current.operationIds || []), payload.operationId];
     next.updatedBy = fresh.actorId;
     next.updatedAt = fresh.now;
-    if (JSON.stringify(next.playerRows) !== JSON.stringify(current.playerRows)) {
-      await writeLiveStats(tx, match, next, statContext, fresh);
+    if (!samePlayerRows(next.playerRows, current.playerRows)) {
+      // 撤销等不带 userId 的操作也可能改到个人统计：这里才需要读名单快照。
+      const contextForWrite = statContext || await liveStatContext(tx, match, event);
+      await writeLiveStats(tx, match, next, contextForWrite, fresh);
     }
     // 实时计分不推进 teamEvents.revision：每次点击都多写一份赛事文档，计分台承受不起；
     // 而「已开台」本身就让抽签/晋级前置判定失败（见 commitEventChange 的成立前提）。

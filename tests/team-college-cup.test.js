@@ -394,7 +394,7 @@ test('球队详情：院队不显示申请与归档，负责人有「添加队�
   const wxml = fs.readFileSync(path.join(__dirname, '../miniprogram/packageTeam/team-detail/team-detail.wxml'), 'utf8');
   assert.ok(/onOpenPick/.test(wxml) && /onSavePick/.test(wxml), '院队挑人面板没接上');
   assert.ok(/onRemoveMember/.test(wxml), '院队缺「移出」');
-  assert.ok(/team\.isCollegeTeam && canPickMembers/.test(wxml), '挑人入口必须同时受院队与负责人两个条件约束');
+  assert.ok(/team\.isCollegeTeam && team\.canManage/.test(wxml), '挑人入口必须同时受院队与负责人两个条件约束');
   assert.ok(/!team\.isCollegeTeam/.test(wxml), '院队的「归档球队」没有关掉');
 
   // 页面在院队时额外取候选池；普通球队不打这个接口
@@ -409,11 +409,14 @@ test('球队详情：院队不显示申请与归档，负责人有「添加队�
       candidates: [{ userId: 'u1', name: '张三', inTeam: false }] }),
   }, async (calls) => {
     await page.refresh();
+    assert.equal(page.data.canPickMembers, false, '首屏不再预拉候选池');
+    assert.equal(page.data.candidates.length, 0);
+    assert.equal(calls.some(call => call[0] === 'getCollegeTeam'), false, '首屏不发 getCollegeTeam');
+
+    await page.onOpenPick();
     assert.equal(page.data.canPickMembers, true);
     assert.equal(page.data.candidates.length, 1);
-    assert.ok(calls.some(call => call[0] === 'getCollegeTeam'), '院队详情应取候选池');
-
-    page.onOpenPick();
+    assert.ok(calls.some(call => call[0] === 'getCollegeTeam'), '点挑人才按需取候选池');
     assert.equal(page.data.pickOpen, true);
     page.onTogglePick({ currentTarget: { dataset: { userid: 'u1' } } });
     assert.equal(page.data.pickedCount, 1);

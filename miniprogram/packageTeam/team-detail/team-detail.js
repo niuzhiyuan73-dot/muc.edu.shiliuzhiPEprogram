@@ -71,8 +71,9 @@ Page({
     this.loadEpoch = (this.loadEpoch || 0) + 1;
   },
 
-  async refresh() {
+  async refresh(options = {}) {
     const epoch = this.loadEpoch = (this.loadEpoch || 0) + 1;
+    if (options.resetCandidates !== false) this.candidatesLoaded = false;
     this.setData({ loading: true, error: '' });
     try {
       const result = await space.forScope(this.scope).getTeam({ teamId: this.data.teamId });
@@ -87,11 +88,12 @@ Page({
         team: result.team,
         members: result.members || [],
         pendingCount: Number(result.pendingCount) || 0,
+        ...(options.resetCandidates !== false ? { candidates: [], visibleCandidates: [] } : {}),
       });
-      // 战绩与名单互不依赖：单独取，失败也不该把整页打成加载失败
-      this.loadRecord(epoch);
-      // 院队要额外拿候选池（本院会员），普通球队不需要
-      this.loadCandidates(result.team, epoch);
+      // 战绩与名单互不依赖：单独取，失败也不该把整页打成加载失败。
+      // 名单写操作不改变历史战绩，只在首屏（options.record !== false）拉一次。
+      if (options.record !== false) this.loadRecord(epoch);
+      // 候选池改为点「挑人」时按需加载（仅院队负责人），不再首屏预拉。
       return undefined;
     } catch (err) {
       if (this.unloaded || epoch !== this.loadEpoch) return undefined;
@@ -144,14 +146,14 @@ Page({
    * 放在 getTeam 里一起下发，等于每次看任何一支队都要多查一遍会员与在册状态。
    */
   async loadCandidates(team, epoch = this.loadEpoch) {
-    if (!team || !team.isCollegeTeam) {
+    if (!team || !team.isCollegeTeam || !team.canManage) {
       this.setData({ collegeTeam: null, canPickMembers: false, candidates: [], visibleCandidates: [] });
-      return undefined;
+      return false;
     }
     try {
       const result = await space.forScope(this.scope).getCollegeTeam({ teamId: this.data.teamId });
-      if (this.unloaded || epoch !== this.loadEpoch) return undefined;
-      if (!result || result.ok !== true) return undefined;
+      if (this.unloaded || epoch !== this.loadEpoch) return false;
+      if (!result || result.ok !== true) return false;
       const candidates = result.candidates || [];
       this.setData({
         collegeTeam: result.team,
@@ -159,10 +161,11 @@ Page({
         candidates,
         visibleCandidates: this.filterCandidates(candidates, this.data.pickKeyword),
       });
-      return undefined;
+      this.candidatesLoaded = true;
+      return true;
     } catch (err) {
       console.error('[team-detail] 候选池加载失败', err);
-      return undefined;
+      return false;
     }
   },
 
@@ -172,9 +175,21 @@ Page({
     return candidates.filter(row => String(row.name || '').toLowerCase().includes(kw));
   },
 
-  onOpenPick() {
+  async onOpenPick() {
+    const team = this.data.team;
+    if (!team || !team.isCollegeTeam || !team.canManage) return undefined;
+    const epoch = this.loadEpoch;
+    if (!this.candidatesLoaded) {
+      const loaded = await this.loadCandidates(team, epoch);
+      if (this.unloaded || epoch !== this.loadEpoch) return undefined;
+      if (!loaded) {
+        this.setData({ notice: '候选名单加载失败，请稍后重试', noticeError: true });
+        return undefined;
+      }
+    }
     this.setData({ pickOpen: true, pickKeyword: '', picking: false, pickedCount: 0,
       visibleCandidates: this.filterCandidates(this.data.candidates, '') });
+    return undefined;
   },
 
   onClosePick() {
@@ -218,7 +233,7 @@ Page({
       }
       this.setData({ picking: false, pickOpen: false, pickKeyword: '', pickedCount: 0,
         notice: `已加入 ${result.added} 名队员`, noticeError: false });
-      await this.refresh();
+      await this.refresh({ record: false });
       return undefined;
     } catch (err) {
       console.error('[team-detail] 添加队员失败', err);
@@ -244,7 +259,7 @@ Page({
         return false;
       }
       this.setData({ busy: false, notice: successText, noticeError: false });
-      await this.refresh();
+      await this.refresh({ record: false });
       return true;
     } catch (err) {
       console.error(`[team-detail] ${action} 失败`, err);

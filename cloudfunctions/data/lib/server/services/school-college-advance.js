@@ -49,6 +49,7 @@ async function advanceCollegeAfterLeg(ctx, legMatch) {
   if (!belongsTo(event, ctx) || event.status === COLLEGE_EVENT_STATUS.FINISHED) return null;
 
   let tiePatch = null;
+  let updatedTie = snapshot;
   await ctx.repo.transaction(async tx => {
     const freshEvent = await tx.collegeEvents.getById(snapshot.eventId);
     if (!belongsTo(freshEvent, ctx) || freshEvent.status === COLLEGE_EVENT_STATUS.FINISHED) return;
@@ -57,7 +58,8 @@ async function advanceCollegeAfterLeg(ctx, legMatch) {
 
     const legs = (Array.isArray(tie.legs) ? tie.legs : []).map(leg =>
       Number(leg.legNo) === Number(legMatch.legNo) ? { ...leg, ...legResultOf(tie, legMatch) } : leg);
-    const summary = summarizeTie({ tie: { ...tie, legs }, event });
+    // 用事务内重读的赛事快照汇总，避免沿用事务外的旧赛制/净胜配置。
+    const summary = summarizeTie({ tie: { ...tie, legs }, event: freshEvent });
 
     tiePatch = { legs };
     // 未决（净胜两套都平）不算结束：留在进行中等管理员处理，不记假胜者
@@ -66,11 +68,13 @@ async function advanceCollegeAfterLeg(ctx, legMatch) {
       tiePatch.winner = summary.winner;
       tiePatch.finishedAt = ctx.now;
     }
-    await tx.ties.set(tie._id, { ...tie, ...tiePatch,
-      revision: Number(tie.revision || 1) + 1, updatedAt: iso(ctx.now) });
+    const nextTie = { ...tie, ...tiePatch,
+      revision: Number(tie.revision || 1) + 1, updatedAt: iso(ctx.now) };
+    await tx.ties.set(tie._id, nextTie);
+    updatedTie = nextTie;
   });
 
-  if (!tiePatch || !tiePatch.winner) return { tiePatch: tiePatch || {}, nextTies: [] };
+  if (!tiePatch || !tiePatch.winner) return { tiePatch: tiePatch || {}, nextTies: [], tie: updatedTie };
 
   // 下一轮的对阵要在事务外算（事务里不能按赛事条件读大场）。插入仍走「只补不覆盖」，
   // 所以这里多算一次是安全的。
@@ -97,7 +101,7 @@ async function advanceCollegeAfterLeg(ctx, legMatch) {
     });
   }
 
-  return { tiePatch, nextTies };
+  return { tiePatch, nextTies, tie: updatedTie };
 }
 
 module.exports = { advanceCollegeAfterLeg };
