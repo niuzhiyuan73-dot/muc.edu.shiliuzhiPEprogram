@@ -89,6 +89,56 @@ test('球队页签首次装载忽略旧响应；切页签/普通回前台不重�
     await lazy.definition.properties.active.observer.call(lazy.instance, true);
     assert.equal(lazyCalls, 1, '首次切到激活态触发懒加载');
   });
+
+  const retry = component('components/team-profile-panel/team-profile-panel.js');
+  let retryAttempt = 0;
+  await withApi({ getMyTeamProfile: () => (++retryAttempt === 1 ? { ok: false, message: '暂不可用' } : profile('football11')) }, async () => {
+    await retry.definition.lifetimes.attached.call(retry.instance);
+    assert.equal(retry.instance.loaded, false, '业务失败不得锁死 loaded');
+    await retry.definition.properties.active.observer.call(retry.instance, true);
+    assert.equal(retryAttempt, 2, '失败后再次激活应自动重试');
+    assert.equal(retry.instance.loaded, true);
+    assert.equal(retry.instance.data.profile.name, '本人');
+  });
+});
+
+test('工作台从组队或赛事页签进入子页后，切回我的球队按需刷新；普通切后台不重拉', async () => {
+  const page = instantiate(loadPage('association-home/association-home.js'));
+  page.onLoad({ association: 'fb', tab: 'myTeams' });
+  const myTeams = component('components/team-profile-panel/team-profile-panel.js');
+  const teams = component('components/team-panel/team-panel.js');
+  const teamEvents = component('components/team-events-panel/team-events-panel.js');
+  page.selectComponent = id => (id === '#myTeams' ? myTeams.instance : null);
+  teams.instance.triggerEvent = name => { if (name === 'subpage') page.onTeamSubpage(); };
+  teamEvents.instance.triggerEvent = name => { if (name === 'subpage') page.onTeamSubpage(); };
+
+  let profileCalls = 0;
+  await withApi({ getMyTeamProfile: () => { profileCalls += 1; return profile('football11'); } }, async () => {
+    await myTeams.definition.lifetimes.attached.call(myTeams.instance);
+    assert.equal(profileCalls, 1);
+    myTeams.instance.properties.active = false;
+
+    await withWx(({ navigations }) => {
+      teams.instance.onOpenTeam({ currentTarget: { dataset: { teamid: 'team:1' } } });
+      assert.match(navigations[0], /team-detail/);
+    });
+    assert.equal(profileCalls, 1, '非激活态标脏不立即请求');
+    await myTeams.definition.pageLifetimes.show.call(myTeams.instance);
+    assert.equal(profileCalls, 1, '非激活态回前台不提前请求');
+
+    myTeams.instance.properties.active = true;
+    await myTeams.definition.properties.active.observer.call(myTeams.instance, true);
+    assert.equal(profileCalls, 2, '切回我的球队消费脏标记并刷新');
+
+    myTeams.instance.properties.active = false;
+    await withWx(({ navigations }) => {
+      teamEvents.instance.onOpenEvent({ currentTarget: { dataset: { eventid: 'event:1' } } });
+      assert.match(navigations[0], /team-event-detail/);
+    });
+    myTeams.instance.properties.active = true;
+    await myTeams.definition.properties.active.observer.call(myTeams.instance, true);
+    assert.equal(profileCalls, 3, '从赛事页签进入详情后切回同样刷新');
+  });
 });
 test('球队页签保留球队/赛事跳转，旧“我的”入口改指向协会页签且模板不再展示旧卡', async () => {
   const { instance } = component('components/team-profile-panel/team-profile-panel.js');

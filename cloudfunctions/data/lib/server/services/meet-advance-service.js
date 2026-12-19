@@ -250,7 +250,7 @@ async function drawMeetHeats(payload = {}, ctx) {
       updatedAt: now,
     });
     // 抽签改了场次分组（参赛人），属于赛程面变更：递增届次赛程版本
-    await touchScheduleRevision(tx, fresh.meetId);
+    await touchScheduleRevision(tx, fresh.meetId, fresh.meet);
     return ok({
       eventKey,
       seed,
@@ -376,7 +376,7 @@ async function advanceMeetEvent(payload = {}, ctx) {
       updatedAt: now,
     });
     // 晋级改了决赛场次的参赛人，属于赛程面变更
-    await touchScheduleRevision(tx, fresh.meetId);
+    await touchScheduleRevision(tx, fresh.meetId, fresh.meet);
     return ok({
       eventKey,
       entryKeys: advancedKeys,
@@ -719,7 +719,7 @@ async function drawMeetBracket(payload = {}, ctx) {
       updatedAt: now,
     });
     // 编排新建/重排了整轮场次，属于赛程面变更
-    await touchScheduleRevision(tx, fresh.meetId);
+    await touchScheduleRevision(tx, fresh.meetId, fresh.meet);
     return ok({
       eventKey,
       format,
@@ -857,7 +857,7 @@ async function setMeetMatchWinner(payload = {}, ctx) {
       championEntryKey: champion, updatedAt: now,
     });
     // 后续轮次的参赛人随胜负重排，属于赛程面变更
-    await touchScheduleRevision(tx, fresh.meetId);
+    await touchScheduleRevision(tx, fresh.meetId, fresh.meet);
     return ok({
       sessionKey: sessionKey,
       winnerEntryKey: winner,
@@ -1051,7 +1051,7 @@ async function resetMeetDraw(payload = {}, ctx) {
       updatedAt: now,
     });
     // 重排清了时间、场地与分组，属于赛程面变更
-    await touchScheduleRevision(tx, fresh.meetId);
+    await touchScheduleRevision(tx, fresh.meetId, fresh.meet);
     return ok({ eventKey, clearedSessions: own.length });
   });
 }

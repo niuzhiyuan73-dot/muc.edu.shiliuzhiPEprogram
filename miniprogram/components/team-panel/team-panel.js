@@ -113,11 +113,13 @@ Component({
 
     onOpenTeam(event) {
       const { teamid } = event.currentTarget.dataset;
+      if (typeof this.triggerEvent === 'function') this.triggerEvent('subpage');
       return wx.navigateTo({ url: `/packageTeam/team-detail/team-detail?teamId=${encodeURIComponent(teamid)}` });
     },
 
     /** 建队 / 全部球队 / 我的球队，都在列表页里 */
     onOpenAll() {
+      if (typeof this.triggerEvent === 'function') this.triggerEvent('subpage');
       return wx.navigateTo({ url: '/packageTeam/team-list/team-list' });
     },
   },

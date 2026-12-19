@@ -10,13 +10,18 @@ Component({
   properties: {
     association: { type: String, value: '' },
     active: { type: Boolean, value: false, observer(value) {
-      if (value && !this.loaded) return this.refresh();
+      // 首次挂载由 attached 负责加载，避免 observer 与 attached 连发两次请求
+      if (!this._attached) return undefined;
+      if (value && (!this.loaded || this._needsRefresh)) {
+        this._needsRefresh = false;
+        return this.refresh();
+      }
       return undefined;
     } },
   },
   data: { loading: true, error: '', themeClass: '', profile: null },
   lifetimes: {
-    attached() { if (this.properties.active) return this.refresh(); return undefined; },
+    attached() { this._attached = true; if (this.properties.active) return this.refresh(); return undefined; },
     detached() { this.loadRequest = (this.loadRequest || 0) + 1; },
   },
   pageLifetimes: {
@@ -29,6 +34,9 @@ Component({
     },
   },
   methods: {
+    markStale() {
+      this._needsRefresh = true;
+    },
     async refresh() {
       const request = (this.loadRequest || 0) + 1; this.loadRequest = request;
       const scope = { schoolId: schoolSession.getSchoolId() || LEGACY_SCHOOL_ID, association: this.properties.association || associationScope.getAssociation() };
@@ -36,10 +44,19 @@ Component({
       try {
         const result = await space.forScope(scope).getMyTeamProfile({});
         if (request !== this.loadRequest) return;
+        if (!result?.ok) {
+          this.loaded = false;
+          this.setData({ loading: false, profile: null, error: result?.message || '团队成绩加载失败' });
+          return;
+        }
         this.loaded = true;
-        if (!result?.ok) { this.setData({ loading: false, profile: null, error: result?.message || '团队成绩加载失败' }); return; }
         this.setData({ loading: false, profile: teamProfileView(result) });
-      } catch (_) { if (request === this.loadRequest) this.setData({ loading: false, profile: null, error: '团队成绩加载失败，请重试' }); }
+      } catch (_) {
+        if (request === this.loadRequest) {
+          this.loaded = false;
+          this.setData({ loading: false, profile: null, error: '团队成绩加载失败，请重试' });
+        }
+      }
     },
     onPullDownRefresh() { return this.refresh().finally(() => { if (typeof wx !== 'undefined' && wx.stopPullDownRefresh) wx.stopPullDownRefresh(); }); },
     onOpenTeam(event) {

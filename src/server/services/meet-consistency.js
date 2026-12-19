@@ -93,10 +93,12 @@ function scheduleRevisionOf(meet) {
   return Number((meet && meet.scheduleRevision) || 0);
 }
 
-/** 递增届次赛程版本（点读 + 写回，共 2 次操作）。必须在同一事务内、写完赛程数据之后调用。 */
-async function touchScheduleRevision(tx, meetId) {
+/** 递增届次赛程版本（默认点读 + 写回共 2 次操作；传入同事务内未修改过的 currentMeet 时仅 1 次写回）。必须在同一事务内、写完赛程数据之后调用；同一事务若此前已写过 sportsMeets，不可传旧快照。 */
+async function touchScheduleRevision(tx, meetId, currentMeet = null) {
   if (!meetId) return 0;
-  const meet = await tx.sportsMeets.getById(meetId);
+  const meet = (currentMeet && currentMeet._id === meetId)
+    ? currentMeet
+    : await tx.sportsMeets.getById(meetId);
   if (!meet) return 0;
   const next = scheduleRevisionOf(meet) + 1;
   await tx.sportsMeets.set(meetId, { ...meet, scheduleRevision: next });

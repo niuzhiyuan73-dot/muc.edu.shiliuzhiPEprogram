@@ -38,7 +38,7 @@
   </view>
   <!-- 组队（团队运动专属）：切到页签就能看到球队列表，不再多一次「进入组队」 -->
   <view wx:if="{{mounted.teams}}" hidden="{{activeTab !== 'teams'}}">
-    <team-panel id="teams" active="{{activeTab === 'teams'}}" />
+    <team-panel id="teams" active="{{activeTab === 'teams'}}" bindsubpage="onTeamSubpage" />
   </view>
   <view wx:if="{{mounted.myTeams}}" hidden="{{activeTab !== 'myTeams'}}">
     <team-profile-panel id="myTeams" association="{{associationId}}" active="{{activeTab === 'myTeams'}}" />
@@ -51,7 +51,7 @@
   </view>
   <view wx:if="{{mounted.events}}" hidden="{{activeTab !== 'events'}}">
     <!-- 团队运动的赛事是另一套（球队报名、抽签、录总分），不是个人赛事 -->
-    <team-events-panel wx:if="{{isTeamSport}}" id="events" active="{{activeTab === 'events'}}" />
+    <team-events-panel wx:if="{{isTeamSport}}" id="events" active="{{activeTab === 'events'}}" bindsubpage="onTeamSubpage" />
     <events-panel wx:else id="events" active="{{activeTab === 'events'}}" />
   </view>
 

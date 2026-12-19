@@ -2,6 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { database } = require('../tools/audit-basketball-cloud.cjs');
 const { createRepo } = require('../cloudfunctions/data/src/adapters/cloud-repo');
+const { COLLECTIONS } = require('../cloudfunctions/data/src/repository');
 const schedule = require('../cloudfunctions/data/lib/server/services/meet-schedule-service');
 const { buildMeetContext } = require('../cloudfunctions/data/lib/server/services/meet-context');
 const { schoolMemberKey, schoolRoleKey } = require('../src/shared/utils/school');
@@ -44,7 +45,15 @@ for (const count of [1, 5, 20, 21, 50]) {
     assert.equal(repeated.ok, true, repeated.message);
     assert.equal(repeated.data.created, 0);
     assert.equal(repeated.data.existed, count * 14);
-    for (const trace of f.db.traces) assert.ok(trace.length <= 90, `实际读写 ${trace.length}`);
+    for (const trace of f.db.traces) {
+      assert.ok(trace.length <= 90, `实际读写 ${trace.length}`);
+      const memberOrUserReads = trace.filter(op =>
+        op.kind === 'get' && (op.name === COLLECTIONS.users || op.name === COLLECTIONS.schoolMembers));
+      assert.ok(memberOrUserReads.length <= 2, `事务内不应再逐名读裁判账号与学籍，实际 ${memberOrUserReads.length}`);
+    }
+    if (count === 20) {
+      for (const trace of f.db.traces) assert.ok(trace.length <= 55, `20 人单场事务应 <=55 次，实际 ${trace.length}`);
+    }
     for (const session of f.sessions) {
       const stored = await f.repo.sportsMeetSessions.getById(session._id);
       assert.deepEqual(stored.judgeIds, f.judges);
@@ -81,6 +90,8 @@ test('第二批裁判资格变化：写前复核拒绝，已经完成的指派�
   f.db.runTransaction = async fn => {
     if (++batches === 2) {
       await f.repo.users.set('judge20', { _id: 'judge20', platformStatus: 'disabled', primarySchoolId: 'muc' });
+      const school = await f.repo.schools.getById('muc');
+      await f.repo.schools.set('muc', { ...school, rosterRevision: Number(school.rosterRevision || 0) + 1 });
     }
     return runTransaction(fn);
   };
@@ -90,6 +101,26 @@ test('第二批裁判资格变化：写前复核拒绝，已经完成的指派�
   assert.deepEqual(result.completedSessions, []);
   assert.equal((await f.repo.sportsMeetJudgeAssignments.list()).length, 20);
   await f.repo.users.set('judge20', { _id: 'judge20', platformStatus: 'active', primarySchoolId: 'muc' });
+  const school = await f.repo.schools.getById('muc');
+  await f.repo.schools.set('muc', { ...school, rosterRevision: Number(school.rosterRevision || 0) + 1 });
   assert.equal((await f.assign()).ok, true);
   assert.equal((await f.repo.sportsMeetJudgeAssignments.list()).length, 50);
+});
+
+test('跨批期间无关成员变动推进 rosterRevision：自动复核并完成全部指派', async () => {
+  const f = await fixture(50, 1);
+  const runTransaction = f.db.runTransaction;
+  let batches = 0;
+  f.db.runTransaction = async fn => {
+    if (++batches === 2) {
+      const school = await f.repo.schools.getById('muc');
+      await f.repo.schools.set('muc', { ...school, rosterRevision: Number(school.rosterRevision || 0) + 1 });
+    }
+    return runTransaction(fn);
+  };
+  const result = await f.assign();
+  assert.equal(result.ok, true, result.message);
+  assert.equal(result.data.created, 50);
+  assert.equal((await f.repo.sportsMeetJudgeAssignments.list()).length, 50);
+  assert.equal((await f.repo.sportsMeetSessions.getById(f.sessions[0]._id)).judgeCount, 50);
 });

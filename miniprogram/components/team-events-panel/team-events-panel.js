@@ -115,6 +115,7 @@ Component({
 
     onOpenEvent(event) {
       const { eventid } = event.currentTarget.dataset;
+      if (typeof this.triggerEvent === 'function') this.triggerEvent('subpage');
       return wx.navigateTo({
         url: `/packageTeam/team-event-detail/team-event-detail?eventId=${encodeURIComponent(eventid)}`,
       });
@@ -122,6 +123,7 @@ Component({
 
     /** 建赛与全部赛事都在列表页 */
     onOpenAll() {
+      if (typeof this.triggerEvent === 'function') this.triggerEvent('subpage');
       return wx.navigateTo({ url: '/packageTeam/team-event-list/team-event-list' });
     },
   },

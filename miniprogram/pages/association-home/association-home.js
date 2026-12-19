@@ -209,6 +209,11 @@ Page({
     this.scrollPositions[this.data.activeTab] = event.scrollTop || 0;
   },
 
+  onTeamSubpage() {
+    const panel = typeof this.selectComponent === 'function' ? this.selectComponent('#myTeams') : null;
+    if (panel && typeof panel.markStale === 'function') panel.markStale();
+  },
+
   /**
    * 下拉刷新转给当前页签的面板。面板未挂载或环境不支持 selectComponent 时静默跳过。
    */

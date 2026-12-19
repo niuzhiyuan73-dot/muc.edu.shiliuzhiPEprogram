@@ -180,7 +180,10 @@ Page({
     if (!team || !team.isCollegeTeam || !team.canManage) return undefined;
     const epoch = this.loadEpoch;
     if (!this.candidatesLoaded) {
-      const loaded = await this.loadCandidates(team, epoch);
+      if (this.openingPick) return undefined;
+      this.openingPick = true;
+      let loaded;
+      try { loaded = await this.loadCandidates(team, epoch); } finally { this.openingPick = false; }
       if (this.unloaded || epoch !== this.loadEpoch) return undefined;
       if (!loaded) {
         this.setData({ notice: '候选名单加载失败，请稍后重试', noticeError: true });
