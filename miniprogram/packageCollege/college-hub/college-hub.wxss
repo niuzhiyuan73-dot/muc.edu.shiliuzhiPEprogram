@@ -7,15 +7,15 @@
 }
 
 .hub-title {
-  font-size: 40rpx;
+  font-size: var(--font-xl);
   font-weight: 700;
-  color: #1f2329;
+  color: var(--color-text);
 }
 
 .hub-subtitle {
   margin-top: 8rpx;
-  font-size: 24rpx;
-  color: #646a73;
+  font-size: var(--font-caption);
+  color: var(--color-text-secondary);
 }
 
 .hub-scope-bar {
@@ -29,10 +29,10 @@
   padding: 0 28rpx;
   height: 60rpx;
   line-height: 60rpx;
-  font-size: 26rpx;
+  font-size: var(--font-sm);
   border-radius: 30rpx;
-  background: #f0f1f4;
-  color: #4e5969;
+  background: var(--color-divider);
+  color: var(--color-text-secondary);
   border: none;
 }
 
@@ -41,8 +41,8 @@
 }
 
 .hub-scope-btn.is-active {
-  background: #b23a2e;
-  color: #ffffff;
+  background: var(--color-primary);
+  color: var(--color-on-primary);
 }
 
 .hub-section {
@@ -58,14 +58,14 @@
 }
 
 .hub-section-title {
-  font-size: 32rpx;
+  font-size: var(--font-lg);
   font-weight: 600;
-  color: #1f2329;
+  color: var(--color-text);
 }
 
 .hub-action {
-  font-size: 26rpx;
-  color: #b23a2e;
+  font-size: var(--font-sm);
+  color: var(--color-primary);
   font-weight: 500;
 }
 
@@ -85,20 +85,20 @@
   gap: 8rpx;
   padding: 10rpx 22rpx;
   border-radius: 28rpx;
-  background: #f5f6f8;
-  color: #4e5969;
-  font-size: 24rpx;
+  background: var(--color-bg);
+  color: var(--color-text-secondary);
+  font-size: var(--font-caption);
   flex-shrink: 0;
 }
 
 .hub-project.is-active {
-  background: #fbeae8;
-  color: #b23a2e;
+  background: var(--color-primary-light);
+  color: var(--color-primary);
   font-weight: 600;
 }
 
 .hub-project-glyph {
-  font-size: 24rpx;
+  font-size: var(--font-caption);
 }
 
 .hub-item {
@@ -106,7 +106,7 @@
   align-items: center;
   justify-content: space-between;
   padding: 20rpx 0;
-  border-top: 1rpx solid #f0f1f4;
+  border-top: 1rpx solid var(--color-divider);
 }
 
 .hub-item-main {
@@ -119,26 +119,26 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 10rpx;
-  font-size: 28rpx;
+  font-size: var(--font-body);
   font-weight: 600;
-  color: #1f2329;
+  color: var(--color-text);
 }
 
 .hub-item-meta {
   margin-top: 8rpx;
-  font-size: 24rpx;
-  color: #8a8f99;
+  font-size: var(--font-caption);
+  color: var(--color-text-tertiary);
 }
 
 .hub-arrow {
   margin-left: 16rpx;
-  color: #c9cdd4;
-  font-size: 32rpx;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-lg);
 }
 
 .hub-empty {
   padding: 36rpx 0;
   text-align: center;
-  font-size: 26rpx;
-  color: #8a8f99;
+  font-size: var(--font-sm);
+  color: var(--color-text-tertiary);
 }

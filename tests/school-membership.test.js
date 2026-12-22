@@ -849,3 +849,49 @@ test('P1-1 & P1-2 回归：协会负责人不能动校管直任协管；校管�
   const zombieAccept = (await request(repo, 'respondSchoolRoleTransfer', { permission: 'schoolAdmin', decision: 'accept', confirmed: true }, 'new3', 'muc')).data;
   assert.equal(zombieAccept.ok, false);
 });
+
+test('P2-B 回归：对在任同级角色重复授予不得清空 outgoingTransferTo 或制造僵尸交接单', async () => {
+  const { schoolMembershipKey, schoolRoleTransferKey, associationLeaderTransferKey } = require('../src/shared/utils/school');
+  const repo = fixture();
+  await repo.users.set('platformAdmin', { _id: 'platformAdmin', openId: 'openid_platform_admin',
+    platformStatus: 'active', platformRole: 'admin' });
+  await repo.users.set('new3', { _id: 'new3', openId: 'new3', platformStatus: 'active', platformRole: 'member' });
+  await join(repo, 'new1', 'muc', 'MUC001');
+  await join(repo, 'new2', 'muc', 'MUC002');
+  await join(repo, 'new3', 'muc', 'MUC003');
+
+  // 校级管理员：在任期间发起交接后被平台管理员重复授予同级角色
+  const gAdmin = (await request(repo, 'grantSchoolPermission',
+    { userId: 'new1', permission: 'schoolAdmin', make: true }, 'openid_platform_admin', 'muc')).data;
+  assert.equal(gAdmin.ok, true, gAdmin.message);
+  const trAdmin = (await request(repo, 'requestSchoolRoleTransfer',
+    { permission: 'schoolAdmin', toUserId: 'new2', confirmed: true }, 'new1', 'muc')).data;
+  assert.equal(trAdmin.ok, true, trAdmin.message);
+  const reAdmin = (await request(repo, 'grantSchoolPermission',
+    { userId: 'new1', permission: 'schoolAdmin', make: true }, 'openid_platform_admin', 'muc')).data;
+  assert.equal(reAdmin.ok, true, reAdmin.message);
+  const roleDoc = await repo.schoolRoles.getById(schoolRoleKey('new1', 'muc'));
+  assert.equal(roleDoc.outgoingTransferTo, 'new2', '重复授予在任校管须保留 outgoingTransferTo');
+  assert.equal((await repo.schoolRoles.getById(schoolRoleTransferKey('muc', 'new2'))).status, 'pending');
+  const acceptAdmin = (await request(repo, 'respondSchoolRoleTransfer',
+    { permission: 'schoolAdmin', decision: 'accept', confirmed: true }, 'new2', 'muc')).data;
+  assert.equal(acceptAdmin.ok, true, acceptAdmin.message);
+
+  // 协会负责人：在任期间发起交接后被校管重复授予同级角色
+  const gLeader = (await request(repo, 'grantSchoolPermission',
+    { userId: 'new3', permission: 'associationLeader', make: true }, 'mock_openid_muc_admin', 'muc')).data;
+  assert.equal(gLeader.ok, true, gLeader.message);
+  const trLeader = (await request(repo, 'requestSchoolRoleTransfer',
+    { permission: 'associationLeader', toUserId: 'new1', confirmed: true }, 'new3', 'muc')).data;
+  assert.equal(trLeader.ok, true, trLeader.message);
+  const reLeader = (await request(repo, 'grantSchoolPermission',
+    { userId: 'new3', permission: 'associationLeader', make: true }, 'mock_openid_muc_admin', 'muc')).data;
+  assert.equal(reLeader.ok, true, reLeader.message);
+  const leaderMb = await repo.memberships.get(schoolMembershipKey('new3', { schoolId: 'muc', association: 'pkb' }));
+  assert.equal(leaderMb.outgoingTransferTo, 'new1', '重复授予在任协会负责人须保留 outgoingTransferTo');
+  const trKey = associationLeaderTransferKey({ schoolId: 'muc', association: 'pkb' }, 'new1');
+  assert.equal((await repo.memberships.get(trKey)).status, 'pending');
+  const acceptLeader = (await request(repo, 'respondSchoolRoleTransfer',
+    { permission: 'associationLeader', decision: 'accept', confirmed: true }, 'new1', 'muc')).data;
+  assert.equal(acceptLeader.ok, true, acceptLeader.message);
+});

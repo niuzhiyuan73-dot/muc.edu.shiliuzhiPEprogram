@@ -126,14 +126,17 @@ Page(withDetailExperience({
         isCollegeSelfReg,
         canSelfRegister,
       });
+      const pendingTasks = [];
       if (isCollegeSelfReg && result.meet.unitMode === 'custom') {
-        this.loadMeetUnits();
+        pendingTasks.push(this.loadMeetUnits());
       }
       if (result.meet.status !== 'draft') {
-        const tasks = [this.loadParticipation()];
+        pendingTasks.push(this.loadParticipation());
         // 报名期不可能有已发布成绩，跳过高成本的成绩元数据整表扫描。
-        if (result.meet.status !== 'registration') tasks.push(this.loadResultIndex());
-        await Promise.all(tasks);
+        if (result.meet.status !== 'registration') pendingTasks.push(this.loadResultIndex());
+      }
+      if (pendingTasks.length > 0) {
+        await Promise.all(pendingTasks);
       }
     } catch (err) {
       this.update({ loading: false, error: (err && err.message) || '加载失败' });

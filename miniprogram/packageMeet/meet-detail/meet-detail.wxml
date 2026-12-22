@@ -147,7 +147,7 @@
       <view wx:for="{{pendingEntries}}" wx:key="entryKey" class="card meet-entry">
         <view class="meet-entry-main">
           <view class="meet-entry-name">{{item.name}} · {{item.group === 'male' ? '男子' : item.group === 'female' ? '女子' : '混合'}}</view>
-          <view class="meet-entry-meta">{{item.collegeId}} · {{item.members}} 人<text wx:if="{{item.submittedByAdmin}}"> · 代报</text></view>
+          <view class="meet-entry-meta">{{item.collegeName || item.collegeId}} · {{item.members}} 人<text wx:if="{{item.submittedByAdmin}}"> · 代报</text></view>
         </view>
         <view class="meet-review-ops">
           <view class="meet-review is-ok" data-entry-key="{{item.entryKey}}" data-decision="approve" bindtap="onReview">通过</view>

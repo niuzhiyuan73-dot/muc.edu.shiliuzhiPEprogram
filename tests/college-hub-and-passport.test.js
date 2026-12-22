@@ -266,3 +266,44 @@ test('P0-4 回归：college-hub 真实实例化走 identity.forMeet 门面并正
     space.forScope = origSpace;
   }
 });
+
+test('P2-6 回归：college-hub.wxss 使用全局主题/字号变量无硬编码，且赛事加载失败不伪装空态', async () => {
+  const wxss = fs.readFileSync(path.join(__dirname, '../miniprogram/packageCollege/college-hub/college-hub.wxss'), 'utf8');
+  assert.equal(/#[0-9a-fA-F]{3,6}\b/.test(wxss), false, 'college-hub.wxss 不得硬编码颜色值');
+  assert.equal(/font-size:\s*\d+rpx/.test(wxss), false, 'college-hub.wxss 不得硬编码 font-size');
+
+  const { loadPage, instantiate } = require('./helpers/page-harness.js');
+  const identity = require('../miniprogram/services/school-identity.js');
+  const space = require('../miniprogram/services/association-space.js');
+  const origIdentity = identity.forSchoolIdentity;
+  const origMeet = identity.forMeet;
+  const origSpace = space.forScope;
+  identity.forSchoolIdentity = () => ({ getSchoolIdentitySession: async () => ({ ok: true, account: { collegeId: 'c1' } }) });
+  identity.forMeet = () => ({ listSportsMeets: async () => ({ ok: true, items: [], permissions: {} }) });
+  space.forScope = () => ({
+    listSchoolEvents: async () => ({ ok: false, message: '服务暂不可用' }),
+    listTeamEvents: async () => ({ ok: false, message: '服务暂不可用' }),
+  });
+  try {
+    const page = instantiate(loadPage('college-hub'));
+    await page.onLoad({ projectId: 'pkb' });
+    assert.equal(page.data.eventsError, '服务暂不可用');
+  } finally {
+    identity.forSchoolIdentity = origIdentity;
+    identity.forMeet = origMeet;
+    space.forScope = origSpace;
+  }
+});
+
+test('P2-A 回归：college-hub.wxml 切换项目加载中不得渲染旧赛事列表', () => {
+  const wxml = fs.readFileSync(path.join(__dirname, '../miniprogram/packageCollege/college-hub/college-hub.wxml'), 'utf8')
+    .replace(/<!--[\s\S]*?-->/g, '');
+  const loadingIdx = wxml.indexOf('wx:if="{{eventsLoading}}"');
+  const emptyIdx = wxml.indexOf('wx:elif="{{!events.length}}"');
+  const elseIdx = wxml.indexOf('<block wx:else>', emptyIdx);
+  const forIdx = wxml.indexOf('wx:for="{{events}}"');
+  assert.ok(loadingIdx >= 0 && emptyIdx > loadingIdx, '加载态与空态分支须在列表之前');
+  assert.ok(elseIdx > emptyIdx && forIdx > elseIdx, 'events 列表须包在 <block wx:else> 内，加载中不得点击旧列表');
+  assert.equal((wxml.match(/wx:for="{{events}}"/g) || []).length, 1);
+  assert.match(wxml.slice(elseIdx), /<block wx:else>[\s\S]*wx:for="\{\{events\}\}"[\s\S]*<\/block>/);
+});

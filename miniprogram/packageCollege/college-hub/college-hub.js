@@ -19,13 +19,15 @@ const { EVENT_HOST_SCOPE } = require('../../shared/utils/constants.js');
 const DEFAULT_LIMIT = 20;
 
 function buildProjects() {
-  return listAssociationsForView({ kind: 'association' }).map((assoc) => ({
-    id: assoc.id,
-    name: assoc.shortName || assoc.sportName || assoc.id,
-    sportName: assoc.sportName || assoc.shortName || assoc.id,
-    glyph: assoc.logoGlyph || '赛',
-    isTeam: sportTypeOf(assoc.id) === SPORT_TYPE.TEAM,
-  }));
+  return listAssociationsForView({ kind: 'association' })
+    .filter(assoc => assoc.engineType !== 'ranking_only')
+    .map((assoc) => ({
+      id: assoc.id,
+      name: assoc.shortName || assoc.sportName || assoc.id,
+      sportName: assoc.sportName || assoc.shortName || assoc.id,
+      glyph: assoc.logoGlyph || '赛',
+      isTeam: sportTypeOf(assoc.id) === SPORT_TYPE.TEAM,
+    }));
 }
 
 Page({
@@ -45,6 +47,7 @@ Page({
     isTeamProject: false,
     events: [],
     eventsLoading: false,
+    eventsError: '',
     canCreateEvent: false,
     canHostEventCollegeId: '',
   },
@@ -66,7 +69,16 @@ Page({
     if (query.scope === 'mine' || query.scope === 'all') {
       this.requestedScope = query.scope;
     }
-    return this.refresh();
+    return this.refresh().then(() => { this.initialLoaded = true; });
+  },
+
+  onShow() {
+    this.setData({
+      themeClass: currentThemeClass(),
+      themeStyle: currentThemeStyle(),
+    });
+    if (!this.initialLoaded) return undefined;
+    return this.refreshLists({ silent: true });
   },
 
   onUnload() {
@@ -156,16 +168,54 @@ Page({
     return undefined;
   },
 
+  async refreshLists({ silent = false } = {}) {
+    const seq = this.loadSeq = (this.loadSeq || 0) + 1;
+    const schoolId = this.currentSchoolId();
+    const filterCollegeId = this.activeFilterCollegeId(this.data.scopeMode, this.data.myCollegeId);
+    if (!silent) this.setData({ error: '' });
+    try {
+      const [meetRes] = await Promise.all([
+        identity.forMeet({ schoolId }).listSportsMeets({
+          level: 'college',
+          ...(filterCollegeId ? { hostCollegeId: filterCollegeId } : {}),
+          limit: DEFAULT_LIMIT,
+        }),
+        this.loadProjectEvents(this.data.projectId, filterCollegeId, { silent }),
+      ]);
+      if (this.unloaded || seq !== this.loadSeq) return undefined;
+      if (meetRes && meetRes.ok === false) {
+        this.setData({ error: meetRes.message || '院级运动会加载失败', meets: [], canCreateMeet: false, canHostMeetCollegeId: '' });
+        return undefined;
+      }
+      const perms = (meetRes && meetRes.permissions) || {};
+      this.setData({
+        error: '',
+        meets: (meetRes && Array.isArray(meetRes.items)) ? meetRes.items : [],
+        canCreateMeet: Boolean(perms.canCreate),
+        canHostMeetCollegeId: perms.canHostCollegeId || '',
+      });
+    } catch (err) {
+      if (this.unloaded || seq !== this.loadSeq) return undefined;
+      this.setData({
+        error: (err && err.message) || '学院体育数据加载失败，请重试',
+        meets: [],
+        canCreateMeet: false,
+        canHostMeetCollegeId: '',
+      });
+    }
+    return undefined;
+  },
+
   async loadProjectEvents(projectId, filterCollegeId, { silent = false } = {}) {
     if (!projectId) {
-      this.setData({ events: [], eventsLoading: false, canCreateEvent: false, canHostEventCollegeId: '' });
+      this.setData({ events: [], eventsLoading: false, eventsError: '', canCreateEvent: false, canHostEventCollegeId: '' });
       return undefined;
     }
     const seq = this.eventSeq = (this.eventSeq || 0) + 1;
     const schoolId = this.currentSchoolId();
     const project = this.data.projects.find(p => p.id === projectId);
     const isTeam = Boolean(project && project.isTeam);
-    if (!silent) this.setData({ eventsLoading: true });
+    if (!silent) this.setData({ eventsLoading: true, eventsError: '' });
     try {
       const api = space.forScope({ schoolId, association: projectId });
       const query = {
@@ -175,7 +225,17 @@ Page({
       };
       const res = isTeam ? await api.listTeamEvents(query) : await api.listSchoolEvents(query);
       if (this.unloaded || seq !== this.eventSeq) return undefined;
-      const rows = (res && res.ok && Array.isArray(res.events)) ? res.events : [];
+      if (!res || res.ok === false) {
+        this.setData({
+          events: [],
+          eventsLoading: false,
+          eventsError: (res && res.message) || '院级比赛加载失败，请重试',
+          canCreateEvent: false,
+          canHostEventCollegeId: '',
+        });
+        return undefined;
+      }
+      const rows = Array.isArray(res.events) ? res.events : [];
       const events = rows.map((row) => ({
         id: row.eventId || row.id || '',
         title: row.title || row.name || '',
@@ -190,25 +250,37 @@ Page({
         events,
         isTeamProject: isTeam,
         eventsLoading: false,
+        eventsError: '',
         // 没有可落地的主办学院时服务端必拒，入口直接隐藏
-        canCreateEvent: Boolean(res && (isTeam ? (res.canCreateCollege || res.canManage) : (res.canPublishCollege || res.canPublish))
-          && ((res && res.canHostCollegeId) || this.data.myCollegeId)),
-        canHostEventCollegeId: (res && res.canHostCollegeId) || '',
+        canCreateEvent: Boolean((isTeam ? (res.canCreateCollege || res.canManage) : (res.canPublishCollege || res.canPublish))
+          && (res.canHostCollegeId || this.data.myCollegeId)),
+        canHostEventCollegeId: res.canHostCollegeId || '',
       });
     } catch (err) {
       if (this.unloaded || seq !== this.eventSeq) return undefined;
       console.error('[college-hub] 加载院级比赛失败', err);
-      this.setData({ events: [], eventsLoading: false, canCreateEvent: false, canHostEventCollegeId: '' });
+      this.setData({
+        events: [],
+        eventsLoading: false,
+        eventsError: (err && err.message) || '院级比赛加载失败，请重试',
+        canCreateEvent: false,
+        canHostEventCollegeId: '',
+      });
     }
     return undefined;
+  },
+
+  onRetryEvents() {
+    const filterCollegeId = this.activeFilterCollegeId(this.data.scopeMode, this.data.myCollegeId);
+    return this.loadProjectEvents(this.data.projectId, filterCollegeId);
   },
 
   onSwitchScope(event) {
     const mode = event.currentTarget.dataset.scope;
     if (!['mine', 'all'].includes(mode) || mode === this.data.scopeMode) return undefined;
     if (mode === 'mine' && !this.data.myCollegeId) return undefined;
-    this.requestedScope = mode;
-    return this.refresh();
+    this.setData({ scopeMode: mode });
+    return this.refreshLists();
   },
 
   onPickProject(event) {
@@ -216,7 +288,7 @@ Page({
     if (!projectId || projectId === this.data.projectId) return undefined;
     const project = this.data.projects.find(p => p.id === projectId);
     if (!project) return undefined;
-    this.setData({ projectId, isTeamProject: project.isTeam, events: [] });
+    this.setData({ projectId, isTeamProject: project.isTeam, eventsError: '' });
     const filterCollegeId = this.activeFilterCollegeId(this.data.scopeMode, this.data.myCollegeId);
     return this.loadProjectEvents(projectId, filterCollegeId);
   },

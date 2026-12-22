@@ -80,3 +80,7 @@ miniprogram/config.local.js
 
 # 本地临时产物：配色 / 布局预览页与测试日志，跑一次就能重来
 /state/
+
+# 本地 Python 环境与过时审查脚本，不入库
+/binaries/
+/.review/

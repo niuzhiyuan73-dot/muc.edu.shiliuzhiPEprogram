@@ -407,7 +407,13 @@ async function getMyTeamProfile(payload, ctx) {
   if (!canRead(ctx)) return ok(refused('账号或本校身份已失效'));
   const id = payload.userId || ctx.actorId;
   if (id !== ctx.actorId && !canManageAssociationSpace(ctx)) return ok(refused('只能查看自己的团队成绩'));
-  const { members, teams, entries, events, matches, user } = await loadTeamProfileData(ctx, id, { football: true });
+  const { members, teams, entries: allEntries, events: allEvents, matches: allMatches, user } = await loadTeamProfileData(ctx, id, { football: true });
+  // college_only 赛事（含其报名与比赛）只对主办学院成员与管理者可见
+  const eventById = new Map(allEvents.filter(Boolean).map(e => [e._id, e]));
+  const visibleEventIds = new Set(allEvents.filter(e => e && canViewHostedEvent(ctx, e)).map(e => e._id));
+  const events = allEvents.filter(e => e && visibleEventIds.has(e._id));
+  const matches = allMatches.filter(m => !eventById.has(m.eventId) || visibleEventIds.has(m.eventId));
+  const entries = allEntries.filter(e => visibleEventIds.has(e.eventId));
   const matchesByEvent = indexMatches(matches, 'eventId');
   const eligible = entries.filter(e => e.status === 'locked' && e.roster?.some(p => p.userId === id));
   const eventRows = eligible.map(entry => {

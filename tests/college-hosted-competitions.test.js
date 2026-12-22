@@ -27,6 +27,7 @@ const {
 const {
   MATCH_TYPE, EVENT_HOST_SCOPE, EVENT_VISIBILITY, EXCLUSION_REASON,
   TEAM_TYPE, TEAM_STATUS, TEAM_EVENT_STATUS, TEAM_ENTRY_STATUS, TEAM_MATCH_STATUS,
+  TEAM_STAT_INTEGRITY,
 } = require('../src/shared/utils/constants.js');
 
 const NOW = new Date('2026-10-15T10:00:00.000Z');
@@ -661,4 +662,199 @@ test('P1-3 回归：院级足球赛（fb）主办方排期、录赛报与审核�
     matchId: mId, approve: true, expectRevision: 2, requestId: 'fb_p_bad',
   }, { actor: 'dir_c02', ...FB });
   assert.equal(crossPub.ok, false);
+});
+
+test('P2-5 回归：getTeamEvent 不向院级主办方暴露他人自由队；reviewTeamMember 复核学籍与学院', async () => {
+  const repo = fixture();
+  const BK = { association: 'bk' };
+  const tev = await call(repo, teamEventHandlers, 'createTeamEvent', {
+    name: '计科院内候选测试赛', format: 'single_elim', presetKey: 'campus-2x20',
+    hostScope: EVENT_HOST_SCOPE.COLLEGE, hostCollegeId: 'c01', visibility: EVENT_VISIBILITY.SCHOOL,
+    requestId: 'p2_cand_ev',
+  }, { actor: 'dir_c01', ...BK });
+  assert.equal(tev.ok, true, tev.message);
+
+  // c02 的自由队不应出现在 dir_c01 的 submitCandidates 里
+  const freeC02 = await call(repo, teamHandlers, 'createTeamApplication', {
+    name: '信工自由队', requestId: 'p2_free_c02',
+  }, { actor: 'c02_p1', ...BK });
+  await call(repo, teamHandlers, 'reviewTeamApplication', { teamId: freeC02.teamId, approve: true }, { actor: 'demo_muc_admin', ...BK });
+  const detail = await call(repo, teamEventHandlers, 'getTeamEvent', { eventId: tev.eventId }, { actor: 'dir_c01', ...BK });
+  assert.equal(detail.submitCandidates.some(t => t.teamId === freeC02.teamId), false);
+
+  // reviewTeamMember：待审入队后申请人转离本院，审核通过必须被拒
+  const unitC01 = await call(repo, teamHandlers, 'createTeamApplication', {
+    name: '计科核验分队', type: TEAM_TYPE.COLLEGE_UNIT, collegeId: 'c01', requestId: 'p2_unit_c01',
+  }, { actor: 'dir_c01', ...BK });
+  await call(repo, teamHandlers, 'applyToJoinTeam', { teamId: unitC01.teamId }, { actor: 'c01_p1', ...BK });
+  const memKey = schoolMemberKey('c01_p1', 'muc');
+  const memDoc = await repo.schoolMembers.getById(memKey);
+  await repo.schoolMembers.set(memKey, { ...memDoc, collegeId: 'c02' });
+  const revAfterMove = await call(repo, teamHandlers, 'reviewTeamMember', {
+    teamId: unitC01.teamId, userId: 'c01_p1', approve: true,
+  }, { actor: 'dir_c01', ...BK });
+  assert.equal(revAfterMove.ok, false);
+});
+
+test('P1-B 回归：院级主办方直接调 submitTeamEntry 代他人自由队报名被拒', async () => {
+  const repo = fixture();
+  const BK = { association: 'bk' };
+  const created = await call(repo, teamEventHandlers, 'createTeamEvent', {
+    name: '计科班赛报名权限校验', format: 'single_elim', presetKey: 'campus-2x20',
+    hostScope: EVENT_HOST_SCOPE.COLLEGE, hostCollegeId: 'c01',
+    visibility: EVENT_VISIBILITY.SCHOOL, requestId: 'p1b_ev',
+  }, { actor: 'dir_c01', ...BK });
+  assert.equal(created.ok, true, created.message);
+  const eventId = created.eventId;
+
+  const freeTeam = await call(repo, teamHandlers, 'createTeamApplication', {
+    name: '他人自由队', requestId: 'p1b_free',
+  }, { actor: 'c02_p1', ...BK });
+  assert.equal(freeTeam.ok, true, freeTeam.message);
+  await call(repo, teamHandlers, 'reviewTeamApplication',
+    { teamId: freeTeam.teamId, approve: true }, { actor: 'demo_muc_admin', ...BK });
+  for (const uid of ['c01_p1', 'c01_p2', 'c01_p3', 'c01_p4']) {
+    await call(repo, teamHandlers, 'applyToJoinTeam', { teamId: freeTeam.teamId }, { actor: uid, ...BK });
+    await call(repo, teamHandlers, 'reviewTeamMember',
+      { teamId: freeTeam.teamId, userId: uid, approve: true }, { actor: 'c02_p1', ...BK });
+  }
+  const hijack = await call(repo, teamEventHandlers, 'submitTeamEntry',
+    { eventId, teamId: freeTeam.teamId }, { actor: 'dir_c01', ...BK });
+  assert.equal(hijack.ok, false);
+  assert.match(hijack.message, /队长/);
+
+  // 本院 college_unit 分队由主办方代报仍应放行
+  const unit = await call(repo, teamHandlers, 'createTeamApplication', {
+    name: '计科本院分队', type: TEAM_TYPE.COLLEGE_UNIT, collegeId: 'c01', requestId: 'p1b_unit',
+  }, { actor: 'dir_c01', ...BK });
+  assert.equal(unit.ok, true, unit.message);
+  for (const uid of ['c01_q1', 'c01_q2', 'c01_q3', 'c01_q4']) {
+    await call(repo, teamHandlers, 'applyToJoinTeam', { teamId: unit.teamId }, { actor: uid, ...BK });
+    await call(repo, teamHandlers, 'reviewTeamMember',
+      { teamId: unit.teamId, userId: uid, approve: true }, { actor: 'dir_c01', ...BK });
+  }
+  const own = await call(repo, teamEventHandlers, 'submitTeamEntry',
+    { eventId, teamId: unit.teamId }, { actor: 'dir_c01', ...BK });
+  assert.equal(own.ok, true, own.message);
+});
+
+test('P1-C 回归：getMyTeamProfile 普通团队与足球分支均按 college_only 可见 eventId 裁剪', async () => {
+  const footballMatch = require('../src/server/services/football-match-service.js');
+  const { teamMemberKey } = require('../src/shared/utils/school.js');
+  const repo = fixture();
+  const BK = { association: 'bk' };
+  const FB = { association: 'fb' };
+  const bkScope = repo.forScope({ schoolId: 'muc', association: 'bk' });
+  const fbScope = repo.forScope({ schoolId: 'muc', association: 'fb' });
+  await fbScope.schoolAssociations.set('muc:fb', {
+    _id: 'muc:fb', schoolId: 'muc', association: 'fb', status: 'active',
+    sportScheduleRevision: 0, sportScheduleRequests: [],
+  });
+  for (const [uid, collegeId] of [['c01_p1', 'c01'], ['c02_p1', 'c02']]) {
+    for (const association of ['bk', 'fb']) {
+      const mbKey = schoolMembershipKey(uid, { schoolId: 'muc', association });
+      await repo.forScope({ schoolId: 'muc', association }).memberships.set(mbKey, {
+        _id: mbKey, userId: uid, schoolId: 'muc', association,
+        collegeId, role: 'member', status: 'active',
+      });
+    }
+  }
+  const seedBranch = async (scope, association, prefix, sportFormat, goalsOfHidden) => {
+    const hiddenId = `${prefix}_hidden`;
+    const publicId = `${prefix}_public`;
+    for (const [eventId, extra] of [
+      [hiddenId, { hostScope: EVENT_HOST_SCOPE.COLLEGE, hostCollegeId: 'c01', visibility: EVENT_VISIBILITY.COLLEGE_ONLY }],
+      [publicId, { hostScope: EVENT_HOST_SCOPE.SCHOOL, visibility: EVENT_VISIBILITY.SCHOOL }],
+    ]) {
+      await scope.teamEvents.set(eventId, {
+        _id: eventId, schoolId: 'muc', association, name: eventId, sportFormat,
+        format: 'single_elim', status: TEAM_EVENT_STATUS.FINISHED, revision: 1,
+        ...extra,
+      });
+    }
+    for (const [teamId, captain] of [[`${prefix}_t1`, 'c01_p1'], [`${prefix}_t2`, 'c01_p2']]) {
+      await scope.teams.set(teamId, {
+        _id: teamId, schoolId: 'muc', association, name: teamId, type: TEAM_TYPE.COLLEGE_UNIT,
+        collegeId: 'c01', status: TEAM_STATUS.ACTIVE, captainId: captain,
+      });
+      for (const uid of ['c01_p1', 'c02_p1']) {
+        const memKey = teamMemberKey(teamId, uid);
+        await scope.teamMembers.set(memKey, {
+          _id: memKey, teamId, userId: uid, status: 'active',
+        });
+      }
+    }
+    for (const [eventId, teamId] of [[hiddenId, `${prefix}_t1`], [publicId, `${prefix}_t2`]]) {
+      await scope.teamEventEntries.set(`ten:${eventId}:${teamId}`, {
+        _id: `ten:${eventId}:${teamId}`, schoolId: 'muc', association,
+        eventId, teamId, status: 'locked', roster: [{ userId: 'c01_p1' }, { userId: 'c02_p1' }],
+      });
+      const matchId = `m_${eventId}`;
+      await scope.teamMatches.set(matchId, {
+        _id: matchId, schoolId: 'muc', association, eventId, sportFormat, round: 1, stage: 'main',
+        teamA: teamId, teamB: teamId === `${prefix}_t1` ? `${prefix}_t2` : `${prefix}_t1`,
+        status: TEAM_MATCH_STATUS.PUBLISHED, revision: 1,
+        ...(sportFormat === 'football11' ? {
+          sportPublished: {
+            result: { scoreA: 1, scoreB: 0 },
+            sides: {
+              A: { players: ['c01_p1', 'c02_p1'].map(uid => ({ userId: uid, name: uid, appeared: true, goals: eventId === hiddenId ? goalsOfHidden : 1 })) },
+              B: { players: [] },
+            },
+          },
+        } : {}),
+      });
+    }
+    return { hiddenId, publicId };
+  };
+  const bkIds = await seedBranch(bkScope, 'bk', 'bkp', 'basketball');
+  const fbIds = await seedBranch(fbScope, 'fb', 'fbp', 'football11', 2);
+  await bkScope.teamMatchStats.set('stat_bkp_hidden', {
+    _id: 'stat_bkp_hidden', schoolId: 'muc', association: 'bk',
+    eventId: bkIds.hiddenId, matchId: `m_${bkIds.hiddenId}`, userId: 'c01_p1',
+    published: {
+      integrity: TEAM_STAT_INTEGRITY.FULL, mode: 'simple',
+      players: [{ userId: 'c01_p1', points: 10 }, { userId: 'c02_p1', points: 10 }],
+    },
+  });
+
+  // 普通团队分支：外院看不到 college_only 的参赛经历、个人统计与总战绩
+  const bkOut = await call(repo, teamEventHandlers, 'getMyTeamProfile', {}, { actor: 'c02_p1', ...BK });
+  assert.equal(bkOut.ok, true, bkOut.message);
+  assert.deepEqual(bkOut.events.map(e => e.eventId), [bkIds.publicId]);
+  assert.equal(bkOut.statEvents.some(e => e.eventId === bkIds.hiddenId), false);
+  assert.equal(bkOut.totals.pointsText, '—');
+  const bkIn = await call(repo, teamEventHandlers, 'getMyTeamProfile', {}, { actor: 'c01_p1', ...BK });
+  assert.equal(bkIn.ok, true, bkIn.message);
+  assert.equal(bkIn.events.length, 2);
+  assert.equal(bkIn.statEvents.some(e => e.eventId === bkIds.hiddenId), true);
+
+  // 足球分支：外院看不到 college_only 的赛事行与进球统计
+  const fbOut = await call(repo, footballMatch, 'getMyTeamProfile', {}, { actor: 'c02_p1', ...FB });
+  assert.equal(fbOut.ok, true, fbOut.message);
+  assert.deepEqual(fbOut.events.map(e => e.eventId), [fbIds.publicId]);
+  assert.equal(fbOut.totals.goalsText, '1');
+  const fbIn = await call(repo, footballMatch, 'getMyTeamProfile', {}, { actor: 'c01_p1', ...FB });
+  assert.equal(fbIn.ok, true, fbIn.message);
+  assert.equal(fbIn.events.length, 2);
+  assert.equal(fbIn.totals.goalsText, '3');
+});
+
+test('P2-C 回归：listTeamEvents 无筛选路径恰好满页时 hasMore 为 false', async () => {
+  const repo = fixture();
+  const BK = { association: 'bk' };
+  for (const tag of ['p2c_1', 'p2c_2']) {
+    const created = await call(repo, teamEventHandlers, 'createTeamEvent', {
+      name: `满页校验赛_${tag}`, format: 'single_elim', presetKey: 'campus-2x20',
+      requestId: `p2c_ev_${tag}`,
+    }, { actor: 'demo_muc_admin', ...BK });
+    assert.equal(created.ok, true, created.message);
+  }
+  const page = await call(repo, teamEventHandlers, 'listTeamEvents',
+    { offset: 0, limit: 2 }, { actor: 'demo_muc_admin', ...BK });
+  assert.equal(page.ok, true, page.message);
+  assert.equal(page.events.length, 2);
+  assert.equal(page.total, 2);
+  assert.equal(page.hasMore, false, '恰好满页且无更多数据时 hasMore 必须为 false');
+  assert.equal(page.nextOffset, null);
 });

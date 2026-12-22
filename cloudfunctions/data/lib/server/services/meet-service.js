@@ -833,6 +833,10 @@ async function updateMeetDraft(payload = {}, ctx) {
   const location = payload.location === undefined ? null : String(payload.location).trim();
   if (location && location.length > LOCATION_MAX) return refused(`地点不超过 ${LOCATION_MAX} 个字`);
 
+  const preUnitList = payload.unitMode !== undefined
+    ? await ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId }).sportsMeetColleges.list()
+    : [];
+
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     if (!canManageMeet(fresh)) return refused('只有运动会管理者可以修改运动会');
@@ -872,15 +876,44 @@ async function updateMeetDraft(payload = {}, ctx) {
       if (nextUnitMode === MEET_UNIT_MODE.NONE) {
         const hostKey = meetCollegeKey(fresh.meetId, doc.hostCollegeId);
         const existingHost = await tx.sportsMeetColleges.getById(hostKey);
+        const toDeactivate = [];
+        for (const row of preUnitList || []) {
+          if (!row || !row.collegeId || row.collegeId === doc.hostCollegeId || row.kind === 'host_college' || row.active === false) continue;
+          const freshUnit = await tx.sportsMeetColleges.getById(meetCollegeKey(fresh.meetId, row.collegeId));
+          if (freshUnit && freshUnit.schoolId === fresh.schoolId && freshUnit.meetId === fresh.meetId && freshUnit.active !== false) {
+            toDeactivate.push({ key: meetCollegeKey(fresh.meetId, row.collegeId), doc: freshUnit });
+          }
+        }
         const nowIso = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
-        if (!existingHost) {
+        if (!existingHost || existingHost.active === false) {
           await tx.sportsMeetColleges.set(hostKey, {
+            ...(existingHost || {}),
             schoolId: fresh.schoolId, meetId: fresh.meetId, collegeId: doc.hostCollegeId,
             name: doc.hostCollegeName || doc.hostCollegeId, kind: 'host_college', order: 0, active: true,
-            at: nowIso, updatedAt: nowIso,
+            at: (existingHost && existingHost.at) || nowIso, updatedAt: nowIso,
           });
         }
+        for (const item of toDeactivate) {
+          await tx.sportsMeetColleges.set(item.key, { ...item.doc, active: false, updatedAt: nowIso });
+        }
         nextUnitCount = 1;
+      } else if (payload.unitMode !== undefined && nextUnitMode === MEET_UNIT_MODE.CUSTOM) {
+        const hostKey = meetCollegeKey(fresh.meetId, doc.hostCollegeId);
+        const existingHost = await tx.sportsMeetColleges.getById(hostKey);
+        let activeCustomCount = 0;
+        for (const row of preUnitList || []) {
+          if (!row || !row.collegeId || row.kind !== 'custom_unit' || row.active === false) continue;
+          const freshUnit = await tx.sportsMeetColleges.getById(meetCollegeKey(fresh.meetId, row.collegeId));
+          if (freshUnit && freshUnit.schoolId === fresh.schoolId && freshUnit.meetId === fresh.meetId
+            && freshUnit.kind === 'custom_unit' && freshUnit.active !== false) {
+            activeCustomCount += 1;
+          }
+        }
+        const nowIso = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
+        if (existingHost && existingHost.kind === 'host_college' && existingHost.active !== false) {
+          await tx.sportsMeetColleges.set(hostKey, { ...existingHost, active: false, updatedAt: nowIso });
+        }
+        nextUnitCount = activeCustomCount;
       }
     }
 

@@ -184,67 +184,67 @@ async function revokeDependentAssociationAssistants(repo, {
   const uniqueAssocs = [...new Set((Array.isArray(associations) ? associations : [])
     .filter(a => typeof a === 'string' && a))];
   if (!schoolId || !leaderUserId || uniqueAssocs.length === 0) return { assistants: 0, transfers: 0 };
-  const assistantCandidates = [];
-  const transferCandidates = [];
-  for (const association of uniqueAssocs) {
-    const rows = await repo.memberships.listByScope({ schoolId, association });
-    for (const doc of rows || []) {
-      if (!doc || doc.schoolId !== schoolId || doc.association !== association) continue;
-      if (isActiveAssistantMembership(doc) && doc.appointedBy === leaderUserId && doc.userId !== excludeUserId) {
-        assistantCandidates.push({ key: doc._id, association });
-      } else if (doc.kind === 'transfer' && doc.status === ROLE_TRANSFER_STATUS.PENDING
-        && (doc.fromUserId === leaderUserId || doc.toUserId === leaderUserId)) {
-        transferCandidates.push({ key: doc._id, association });
-      }
-    }
-  }
-  if (assistantCandidates.length === 0 && transferCandidates.length === 0) return { assistants: 0, transfers: 0 };
-
   const nowIso = new Date(now || Date.now()).toISOString();
   let assistants = 0;
   let transfers = 0;
-  await repo.transaction(async (tx) => {
-    const toRevoke = [];
-    for (const { key, association } of assistantCandidates) {
-      const fresh = await tx.memberships.get(key);
-      if (isActiveAssistantMembership(fresh) && fresh.schoolId === schoolId && fresh.association === association
-        && fresh.appointedBy === leaderUserId && fresh.userId !== excludeUserId) {
-        toRevoke.push({ key, doc: fresh });
+  for (const association of uniqueAssocs) {
+    const rows = await repo.memberships.listByScope({ schoolId, association });
+    const assistantCandidates = [];
+    const transferCandidates = [];
+    for (const doc of rows || []) {
+      if (!doc || doc.schoolId !== schoolId || doc.association !== association) continue;
+      if (isActiveAssistantMembership(doc) && doc.appointedBy === leaderUserId && doc.userId !== excludeUserId) {
+        assistantCandidates.push(doc._id);
+      } else if (doc.kind === 'transfer' && doc.status === ROLE_TRANSFER_STATUS.PENDING
+        && (doc.fromUserId === leaderUserId || doc.toUserId === leaderUserId)) {
+        transferCandidates.push(doc._id);
       }
     }
-    const toCancel = [];
-    for (const { key, association } of transferCandidates) {
-      const fresh = await tx.memberships.get(key);
-      if (fresh && fresh.kind === 'transfer' && fresh.schoolId === schoolId && fresh.association === association
-        && fresh.status === ROLE_TRANSFER_STATUS.PENDING
-        && (fresh.fromUserId === leaderUserId || fresh.toUserId === leaderUserId)) {
-        toCancel.push({ key, doc: fresh });
+    if (assistantCandidates.length === 0 && transferCandidates.length === 0) continue;
+
+    await repo.transaction(async (tx) => {
+      const toRevoke = [];
+      for (const key of assistantCandidates) {
+        const fresh = await tx.memberships.get(key);
+        if (isActiveAssistantMembership(fresh) && fresh.schoolId === schoolId && fresh.association === association
+          && fresh.appointedBy === leaderUserId && fresh.userId !== excludeUserId) {
+          toRevoke.push({ key, doc: fresh });
+        }
       }
-    }
-    for (const { key, doc } of toRevoke) {
-      await tx.memberships.set(key, {
-        ...doc,
-        role: 'member',
-        collegeId: '',
-        status: 'revoked',
-        appointedBy: '',
-        outgoingTransferTo: '',
-        revokedReason: 'appointer_lost_leader',
-        updatedBy: actorId,
-        updatedAt: nowIso,
-      });
-      assistants += 1;
-    }
-    for (const { key, doc } of toCancel) {
-      await tx.memberships.set(key, {
-        ...doc,
-        status: ROLE_TRANSFER_STATUS.CANCELED,
-        respondedAt: nowIso,
-        updatedAt: nowIso,
-      });
-      transfers += 1;
-    }
-  });
+      const toCancel = [];
+      for (const key of transferCandidates) {
+        const fresh = await tx.memberships.get(key);
+        if (fresh && fresh.kind === 'transfer' && fresh.schoolId === schoolId && fresh.association === association
+          && fresh.status === ROLE_TRANSFER_STATUS.PENDING
+          && (fresh.fromUserId === leaderUserId || fresh.toUserId === leaderUserId)) {
+          toCancel.push({ key, doc: fresh });
+        }
+      }
+      for (const { key, doc } of toRevoke) {
+        await tx.memberships.set(key, {
+          ...doc,
+          role: 'member',
+          collegeId: '',
+          status: 'revoked',
+          appointedBy: '',
+          outgoingTransferTo: '',
+          revokedReason: 'appointer_lost_leader',
+          updatedBy: actorId,
+          updatedAt: nowIso,
+        });
+        assistants += 1;
+      }
+      for (const { key, doc } of toCancel) {
+        await tx.memberships.set(key, {
+          ...doc,
+          status: ROLE_TRANSFER_STATUS.CANCELED,
+          respondedAt: nowIso,
+          updatedAt: nowIso,
+        });
+        transfers += 1;
+      }
+    });
+  }
   return { assistants, transfers };
 }
 
@@ -1285,7 +1285,8 @@ function createSchoolHandlers({ claimKey }) {
         await tx.schoolRoles.set(key, {
           _id: key, userId: user._id, schoolId: fresh.schoolId,
           role: SCHOOL_ROLE.ADMIN, status: make ? 'active' : 'disabled',
-          outgoingTransferTo: '',
+          outgoingTransferTo: make && isActiveSchoolAdminRole(currentRole)
+            ? String(currentRole.outgoingTransferTo || '') : '',
           updatedBy: fresh.actorId, updatedAt: fresh.now,
         });
         if (outgoingTr && outgoingTr.kind === 'transfer' && outgoingTr.status === ROLE_TRANSFER_STATUS.PENDING
@@ -1351,7 +1352,8 @@ function createSchoolHandlers({ claimKey }) {
         await tx.memberships.set(key, {
           ...base, _id: key, userId: user._id, schoolId: fresh.schoolId, association: fresh.association,
           role: make ? 'leader' : 'member', collegeId: '', status: make ? 'active' : 'revoked',
-          appointedBy: '', outgoingTransferTo: '',
+          appointedBy: '', outgoingTransferTo: make && isActiveLeaderMembership(existing)
+            ? String(existing.outgoingTransferTo || '') : '',
           updatedBy: fresh.actorId, updatedAt: fresh.now,
         });
         for (const { key: depKey, doc: depDoc } of depsToRevoke) {

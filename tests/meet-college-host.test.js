@@ -14,7 +14,7 @@ const { schoolMemberKey } = require('../src/shared/utils/school.js');
 const {
   meetCollegeLeadKey, COLLEGE_LEAD_ROLE, COLLEGE_LEAD_SCOPE,
   MEET_LEVEL, MEET_REGISTRATION_MODE, MEET_UNIT_MODE, MEET_VISIBILITY,
-  MEET_ENTRY_STATUS,
+  MEET_ENTRY_STATUS, meetParticipantCounterKey,
 } = require('../src/shared/utils/meet-scope.js');
 
 const HANDLERS = {
@@ -467,4 +467,79 @@ test('P1-5 & P1-6 回归：saveMeetUnits 校验与预算、禁 college_lead+cust
     entryKey: selfOk.entry._id,
   }, { actor: 'nohost_c01', meetId: meetId2 });
   assert.equal(unauthorizedWithdraw.ok, false);
+});
+
+test('P2-2, P2-3 & P2-4 回归：updateMeetDraft 切换 unitMode 清理旧单位；listMeetEntries 带单位名；禁跨分队参赛与冒号 unitId', async () => {
+  const repo = fixture();
+  const created = await call(repo, 'createSportsMeet', baseMeet({
+    units: [{ name: '计科1班' }, { name: '计科2班' }],
+  }), { actor: 'dir_c01' });
+  assert.equal(created.ok, true, created.message);
+  const meetId = created.meet.meetId;
+  const units = await call(repo, 'listMeetUnits', {}, { actor: 'dir_c01', meetId });
+  const [u1, u2] = units.units;
+
+  // custom -> none 停用旧自定义单位，unitCount=1
+  const toNone = await call(repo, 'updateMeetDraft', { unitMode: MEET_UNIT_MODE.NONE }, { actor: 'dir_c01', meetId });
+  assert.equal(toNone.ok, true, toNone.message);
+  assert.equal(toNone.meet.unitCount, 1);
+  const activeAfterNone = (await repo.forMeet({ schoolId: 'muc', meetId }).sportsMeetColleges.list())
+    .filter(row => row.active !== false);
+  assert.equal(activeAfterNone.length, 1);
+  assert.equal(activeAfterNone[0].kind, 'host_college');
+
+  // none -> custom 停用 host_college，当前活跃 custom_unit 为 0
+  const toCustom = await call(repo, 'updateMeetDraft', { unitMode: MEET_UNIT_MODE.CUSTOM }, { actor: 'dir_c01', meetId });
+  assert.equal(toCustom.ok, true, toCustom.message);
+  assert.equal(toCustom.meet.unitCount, 0);
+
+  // 保存自定义单位并发布报名，校验冒号 unitId 业务拒绝、跨分队报名被拒、listMeetEntries 返回 collegeName
+  const resaved = await call(repo, 'saveMeetUnits', { units: [{ unitId: u1.unitId, name: '计科1班' }, { unitId: u2.unitId, name: '计科2班' }] }, { actor: 'dir_c01', meetId });
+  assert.equal(resaved.ok, true, resaved.message);
+  const ev1 = await call(repo, 'configureMeetEvent', { templateId: 'sprint-100m', group: 'male', perCollegeLimit: 5, rounds: 'final' }, { actor: 'dir_c01', meetId });
+  const ev2 = await call(repo, 'configureMeetEvent', { templateId: 'sprint-200m', group: 'male', perCollegeLimit: 5, rounds: 'final' }, { actor: 'dir_c01', meetId });
+  await call(repo, 'publishMeetRegistration', { openAt: OPEN_AT, closeAt: CLOSE_AT }, { actor: 'dir_c01', meetId });
+
+  const colonRes = await call(repo, 'submitMeetSelfEntry', { eventKey: ev1.event.eventKey, unitId: 'bad:id' }, { actor: 'stu_c01_m1', meetId });
+  assert.equal(colonRes.ok, false);
+  assert.match(colonRes.message, /无效/);
+
+  const ok1 = await call(repo, 'submitMeetSelfEntry', { eventKey: ev1.event.eventKey, unitId: u1.unitId }, { actor: 'stu_c01_m1', meetId });
+  assert.equal(ok1.ok, true, ok1.message);
+  const crossUnit = await call(repo, 'submitMeetSelfEntry', { eventKey: ev2.event.eventKey, unitId: u2.unitId }, { actor: 'stu_c01_m1', meetId });
+  assert.equal(crossUnit.ok, false);
+  assert.match(crossUnit.message, /跨单位/);
+
+  const entriesRes = await call(repo, 'listMeetEntries', {}, { actor: 'dir_c01', meetId });
+  assert.equal(entriesRes.ok, true, entriesRes.message);
+  assert.equal(entriesRes.items[0].collegeName, '计科1班');
+});
+
+test('P1-A 回归：自助报2项撤回1项后保留单位锁定，再跨分队报名被拒', async () => {
+  const repo = fixture();
+  const created = await call(repo, 'createSportsMeet', baseMeet({
+    units: [{ name: '计科1班' }, { name: '计科2班' }],
+  }), { actor: 'dir_c01' });
+  assert.equal(created.ok, true, created.message);
+  const meetId = created.meet.meetId;
+  const units = await call(repo, 'listMeetUnits', {}, { actor: 'dir_c01', meetId });
+  const [u1, u2] = units.units;
+  const ev1 = await call(repo, 'configureMeetEvent', { templateId: 'sprint-100m', group: 'male', perCollegeLimit: 5, rounds: 'final' }, { actor: 'dir_c01', meetId });
+  const ev2 = await call(repo, 'configureMeetEvent', { templateId: 'sprint-200m', group: 'male', perCollegeLimit: 5, rounds: 'final' }, { actor: 'dir_c01', meetId });
+  await call(repo, 'publishMeetRegistration', { openAt: OPEN_AT, closeAt: CLOSE_AT }, { actor: 'dir_c01', meetId });
+
+  const first = await call(repo, 'submitMeetSelfEntry', { eventKey: ev1.event.eventKey, unitId: u1.unitId }, { actor: 'stu_c01_m1', meetId });
+  assert.equal(first.ok, true, first.message);
+  const second = await call(repo, 'submitMeetSelfEntry', { eventKey: ev2.event.eventKey, unitId: u1.unitId }, { actor: 'stu_c01_m1', meetId });
+  assert.equal(second.ok, true, second.message);
+
+  const withdrawn = await call(repo, 'withdrawMeetSelfEntry', { entryKey: second.entry._id }, { actor: 'stu_c01_m1', meetId });
+  assert.equal(withdrawn.ok, true, withdrawn.message);
+  const counter = await repo.forMeet({ schoolId: 'muc', meetId })
+    .sportsMeetParticipantClaims.getById(meetParticipantCounterKey(meetId, 'stu_c01_m1'));
+  assert.equal(counter.unitId, u1.unitId, '撤回一项后计数文档不得擦除 unitId');
+
+  const crossUnit = await call(repo, 'submitMeetSelfEntry', { eventKey: ev2.event.eventKey, unitId: u2.unitId }, { actor: 'stu_c01_m1', meetId });
+  assert.equal(crossUnit.ok, false);
+  assert.match(crossUnit.message, /跨单位/);
 });

@@ -139,7 +139,12 @@ async function quotaOf(tx, meetId, eventKey, collegeId) {
 /** 兼项计数（每人每届一份） */
 async function counterOf(tx, meetId, userId) {
   const doc = await tx.sportsMeetParticipantClaims.getById(meetParticipantCounterKey(meetId, userId));
-  return { personal: Number((doc && doc.personal) || 0), team: Number((doc && doc.team) || 0), doc };
+  return {
+    personal: Number((doc && doc.personal) || 0),
+    team: Number((doc && doc.team) || 0),
+    unitId: String((doc && doc.unitId) || ''),
+    doc,
+  };
 }
 
 /** 取当前操作者在指定学院的授权记录（新键优先，兼容历史旧键） */
@@ -867,7 +872,7 @@ async function releaseEntry(tx, ctx, entry, nextStatus, extra = null) {
   const event = await tx.sportsMeetEvents.getById(entry.eventKey);
   const personal = event ? countsTowardPersonalQuota(event.entryForm) : true;
   const counters = new Map();
-  if (personal) {
+  if (personal || entry.selfRegistered) {
     for (const userId of userIds) counters.set(userId, await counterOf(tx, ctx.meetId, userId));
   }
 
@@ -891,12 +896,15 @@ async function releaseEntry(tx, ctx, entry, nextStatus, extra = null) {
       kind: 'claim', schoolId: ctx.schoolId, meetId: ctx.meetId, eventKey: entry.eventKey,
       userId, entryKey: entry._id, collegeId: entry.collegeId, status: 'released', updatedAt: now,
     });
-    if (personal) {
+    if (personal || entry.selfRegistered) {
       const counter = counters.get(userId);
+      const nextPersonal = Math.max(0, counter.personal - (personal ? 1 : 0));
+      const nextTeam = Math.max(0, counter.team - (personal ? 0 : 1));
       await tx.sportsMeetParticipantClaims.set(meetParticipantCounterKey(ctx.meetId, userId), {
         kind: 'counter', schoolId: ctx.schoolId, meetId: ctx.meetId, userId,
-        personal: Math.max(0, counter.personal - 1),
-        team: counter.team,
+        personal: nextPersonal,
+        team: nextTeam,
+        ...(counter.unitId ? { unitId: nextPersonal + nextTeam > 0 ? counter.unitId : '' } : {}),
         updatedAt: now,
       });
     }
@@ -1006,11 +1014,15 @@ async function listMeetEntries(payload = {}, ctx) {
   }
   const collegeId = isAdmin ? String(payload.collegeId || '').trim() : payload.collegeId;
 
-  const [entries, events] = await Promise.all([
+  const [entries, events, meetColleges] = await Promise.all([
     ctx.repo.forMeet(scope).sportsMeetEntries.list(),
     listAliveEvents(ctx.repo.forMeet(scope).sportsMeetEvents),
+    ctx.repo.forMeet(scope).sportsMeetColleges.list(),
   ]);
   const eventOf = new Map(events.map((doc) => [doc._id, doc]));
+  const unitNameOf = new Map((meetColleges || [])
+    .filter((doc) => doc && doc.schoolId === ctx.schoolId && doc.collegeId)
+    .map((doc) => [doc.collegeId, doc.name || doc.collegeId]));
 
   const items = entries
     .filter((doc) => eventOf.has(doc.eventKey) && (!collegeId || doc.collegeId === collegeId))
@@ -1023,6 +1035,7 @@ async function listMeetEntries(payload = {}, ctx) {
         name: event ? event.name : '',
         group: event ? event.group : '',
         collegeId: doc.collegeId,
+        collegeName: unitNameOf.get(doc.collegeId) || doc.collegeId,
         slot: doc.slot,
         userIds: doc.userIds,
         members: doc.members,
@@ -1115,6 +1128,7 @@ async function submitMeetSelfEntry(payload = {}, ctx) {
     if (unitMode === MEET_UNIT_MODE.CUSTOM) {
       unitId = String(payload.unitId || '').trim();
       if (!unitId) return refused('请选择所属班级/分队');
+      if (unitId.includes(':')) return refused('所选班级/分队编号无效');
       const unitDoc = await tx.sportsMeetColleges.getById(meetCollegeKey(fresh.meetId, unitId));
       if (!unitDoc || unitDoc.schoolId !== fresh.schoolId || unitDoc.meetId !== fresh.meetId || unitDoc.active === false) {
         return refused('所选班级/分队不存在或已停用');
@@ -1146,6 +1160,18 @@ async function submitMeetSelfEntry(payload = {}, ctx) {
 
     const countsPersonal = countsTowardPersonalQuota(event.doc.entryForm);
     const counters = new Map();
+    for (const userId of userIds) {
+      const doc = snapshot.byKey.get(meetParticipantCounterKey(fresh.meetId, userId));
+      const counter = {
+        personal: Number(doc?.personal || 0),
+        team: Number(doc?.team || 0),
+        unitId: (doc && doc.unitId) || '',
+      };
+      if (unitMode === MEET_UNIT_MODE.CUSTOM && counter.personal + counter.team > 0 && counter.unitId && counter.unitId !== unitId) {
+        return refused('你在本届运动会已代表其他班级/分队报名，不能跨单位参赛');
+      }
+      counters.set(userId, counter);
+    }
     if (countsPersonal) {
       const cancelledKeys = snapshot.cancelled;
       const cancelledNow = Array.isArray(meet.cancelledPersonalEvents) ? meet.cancelledPersonalEvents : [];
@@ -1154,9 +1180,7 @@ async function submitMeetSelfEntry(payload = {}, ctx) {
         return refused('项目取消状态已变化，请重试报名');
       }
       for (const userId of userIds) {
-        const doc = snapshot.byKey.get(meetParticipantCounterKey(fresh.meetId, userId));
-        const counter = { personal: Number(doc?.personal || 0), team: Number(doc?.team || 0) };
-        counters.set(userId, counter);
+        const counter = counters.get(userId);
         if (counter.personal - (snapshot.cancelledUses.get(userId) || 0) >= PERSONAL_LIMIT) {
           return refused(`名单中有学生已达到个人项目 ${PERSONAL_LIMIT} 项上限`);
         }
@@ -1212,11 +1236,14 @@ async function submitMeetSelfEntry(payload = {}, ctx) {
         kind: 'claim', schoolId: fresh.schoolId, meetId: fresh.meetId, eventKey: event.doc._id,
         userId, entryKey: key, collegeId: unitId, status: 'active', updatedAt: now,
       });
-      if (countsPersonal) {
+      if (countsPersonal || unitMode === MEET_UNIT_MODE.CUSTOM) {
         const counter = counters.get(userId);
         await tx.sportsMeetParticipantClaims.set(meetParticipantCounterKey(fresh.meetId, userId), {
           kind: 'counter', schoolId: fresh.schoolId, meetId: fresh.meetId, userId,
-          personal: counter.personal + 1, team: counter.team, updatedAt: now,
+          personal: counter.personal + (countsPersonal ? 1 : 0),
+          team: counter.team + (countsPersonal ? 0 : 1),
+          ...(unitMode === MEET_UNIT_MODE.CUSTOM ? { unitId } : (counter.unitId ? { unitId: counter.unitId } : {})),
+          updatedAt: now,
         });
       }
     }
@@ -1237,6 +1264,9 @@ async function withdrawMeetSelfEntry(payload = {}, ctx) {
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
+    if (!meetReadable(fresh) || !isLocalActiveMember(fresh)) {
+      return refused('账号或本校在册身份已失效');
+    }
     const entry = await tx.sportsMeetEntries.getById(key);
     if (!entry || entry.meetId !== fresh.meetId || entry.schoolId !== fresh.schoolId) {
       return refused('报名记录不存在或不属于本届运动会');

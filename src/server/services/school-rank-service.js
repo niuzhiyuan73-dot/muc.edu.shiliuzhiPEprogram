@@ -1022,7 +1022,7 @@ async function getSchoolMemberProfile(payload = {}, ctx) {
   //   · 比我高的人数 + 1 = 名次     · 同条件下的总人数 = 分母
   // 都不读文档。个人主页因此不再需要「全班花名册」这个中间物。
   const scopeRepo = ctx.repo.forScope(ctx);
-  const [userDoc, memberDoc, role, membership, colleges, myRatingDocs] = await Promise.all([
+  const [userDoc, memberDoc, role, rawMembership, colleges, myRatingDocs] = await Promise.all([
     ctx.repo.users.getById(userId),
     ctx.repo.schoolMembers.getById(schoolMemberKey(userId, ctx.schoolId)),
     ctx.repo.schoolRoles.getById(schoolRoleKey(userId, ctx.schoolId)),
@@ -1030,6 +1030,17 @@ async function getSchoolMemberProfile(payload = {}, ctx) {
     loadColleges(ctx),
     scopeRepo.memberRatings.listByUser(userId),
   ]);
+  let membership = rawMembership && rawMembership.kind !== 'transfer' ? rawMembership : null;
+  if (membership && membership.status === 'active' && membership.role === 'staff' && membership.appointedBy) {
+    const appointerMb = await ctx.repo.memberships.get(schoolMembershipKey(membership.appointedBy, ctx));
+    const appointerActive = Boolean(
+      appointerMb && appointerMb.kind !== 'transfer'
+      && appointerMb.schoolId === ctx.schoolId && appointerMb.association === ctx.association
+      && appointerMb.userId === membership.appointedBy
+      && appointerMb.status === 'active' && appointerMb.role === 'leader',
+    );
+    if (!appointerActive) membership = null;
+  }
   // 口径与旧路径一致：本人账号可用、本校在册、归属本校（三者缺一就是「没有这位会员」）
   if (!userDoc || userDoc.platformStatus !== PLATFORM_STATUS.ACTIVE
       || !memberDoc || memberDoc.status !== SCHOOL_MEMBER_STATUS.ACTIVE

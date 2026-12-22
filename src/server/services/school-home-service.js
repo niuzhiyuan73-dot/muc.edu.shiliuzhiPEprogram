@@ -19,7 +19,7 @@ const {
   EVENT_HOST_SCOPE, EVENT_VISIBILITY,
   TEAM_EVENT_STATUS, TEAM_EVENT_STATUS_LABEL, SIGNUP_STATUS,
 } = require('../../shared/utils/constants.js');
-const { isPlatformAdminCtx, isLocalActiveMember, isActiveCollegeHost } = require('./school-permission.js');
+const { isPlatformAdminCtx, isLocalActiveMember } = require('./school-permission.js');
 
 const ok = data => ({ ok: true, data });
 
@@ -87,7 +87,9 @@ function canViewHomeHostedEvent(ctx, doc) {
     ctx.schoolRole && ctx.schoolRole.kind !== 'transfer'
     && ctx.schoolRole.status === 'active' && ctx.schoolRole.role === 'admin',
   );
-  if (isSchoolAdmin || isActiveCollegeHost(ctx, doc.hostCollegeId)) return true;
+  // getSchoolHomeSummary 走 buildMeetContext（不含 collegeLead/membership），
+  // 本院部长/协管均满足 schoolMember.collegeId === doc.hostCollegeId。
+  if (isSchoolAdmin) return true;
   return Boolean(ctx.schoolMember && ctx.schoolMember.collegeId === doc.hostCollegeId);
 }
 

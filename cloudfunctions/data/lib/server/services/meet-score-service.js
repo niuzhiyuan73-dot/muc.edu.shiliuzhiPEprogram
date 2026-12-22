@@ -212,13 +212,21 @@ async function entryLabels(ctx, entries) {
   const userIds = [...new Set(entries.flatMap(
     (doc) => (Array.isArray(doc.userIds) ? doc.userIds : []),
   ))];
-  const [colleges, users] = await Promise.all([
+  const [colleges, meetColleges, users] = await Promise.all([
     loadColleges(ctx),
+    ctx.meetId && ctx.repo && typeof ctx.repo.forMeet === 'function'
+      ? ctx.repo.forMeet(scopeOf(ctx)).sportsMeetColleges.list()
+      : Promise.resolve([]),
     userIds.length ? ctx.repo.users.listByIds(userIds) : [],
   ]);
   const collegeName = new Map();
   for (const row of colleges) {
     if (row && row.collegeId) collegeName.set(row.collegeId, row.name || row.collegeId);
+  }
+  for (const row of meetColleges || []) {
+    if (row && row.schoolId === ctx.schoolId && row.collegeId && row.name) {
+      collegeName.set(row.collegeId, row.name);
+    }
   }
   const memberName = new Map();
   for (const user of users) {

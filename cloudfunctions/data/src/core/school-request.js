@@ -57,7 +57,7 @@ const ANON_ACTIONS = new Set(['getSchoolDirectory', 'getSchoolIdentitySession'])
 const MEET_SCOPE_INVALIDATION = new Set([
   'saveMeetJudgeScore', 'submitMeetJudgeScore',
   'openMeetLateWindow', 'publishMeetSchedule', 'startMeetEvent', 'saveMeetSession',
-  'configureMeetEvent', 'removeMeetEvent',
+  'configureMeetEvent', 'removeMeetEvent', 'saveMeetUnits',
 ]);
 
 /**

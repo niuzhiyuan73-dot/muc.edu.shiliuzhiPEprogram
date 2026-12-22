@@ -608,6 +608,19 @@ async function reviewTeamMember(payload = {}, ctx) {
     if (!row || row.teamId !== team._id) return refused('找不到这条入队申请');
     if (row.status !== TEAM_MEMBER_STATUS.PENDING) return refused('这条申请已经处理过了');
 
+    if (approve) {
+      const applicantUser = await tx.users.getById(payload.userId);
+      if (!applicantUser || applicantUser.platformStatus !== 'active' || applicantUser.primarySchoolId !== fresh.schoolId) {
+        return refused('申请人账号已停用或已转校，无法通过入队');
+      }
+      const applicantMember = await tx.schoolMembers.getById(schoolMemberKey(payload.userId, fresh.schoolId));
+      if (!applicantMember || applicantMember.status !== 'active') {
+        return refused('申请人已不是本校在册会员，无法通过入队');
+      }
+      if (team.type === TEAM_TYPE.COLLEGE_UNIT && applicantMember.collegeId !== team.collegeId) {
+        return refused('申请人已不是本学院成员，无法加入院内分队');
+      }
+    }
     const teamMax = fresh.associationConfig && fresh.associationConfig.teamConfig
       && Number.isInteger(fresh.associationConfig.teamConfig.teamMax)
       ? fresh.associationConfig.teamConfig.teamMax
@@ -1170,7 +1183,19 @@ async function detachUserFromTeams(repo, { schoolId, userId, now, actorId, confi
   const associationIds = await teamAssociationIdsForSchool(repo, schoolId, configs);
   for (const association of associationIds) {
     const scoped = repo.forScope({ schoolId, association });
-    const mine = (await scoped.teamMembers.listByUser(userId)).filter(row => row.status === TEAM_MEMBER_STATUS.ACTIVE);
+    const allMine = await scoped.teamMembers.listByUser(userId);
+    const pendingMine = allMine.filter(row => row.status === TEAM_MEMBER_STATUS.PENDING);
+    for (const pRow of pendingMine) {
+      await repo.transaction(async root => {
+        const tx = root.forScope({ schoolId, association });
+        const current = await tx.teamMembers.getById(pRow._id);
+        if (!current || current.status !== TEAM_MEMBER_STATUS.PENDING) return;
+        await tx.teamMembers.set(current._id, {
+          ...current, status: TEAM_MEMBER_STATUS.REJECTED, updatedAt: now,
+        });
+      });
+    }
+    const mine = allMine.filter(row => row.status === TEAM_MEMBER_STATUS.ACTIVE);
     for (const row of mine) {
       let completed = false;
       for (let attempt = 0; attempt < 3 && !completed; attempt++) {

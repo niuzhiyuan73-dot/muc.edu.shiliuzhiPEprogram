@@ -73,29 +73,35 @@
       </scroll-view>
 
       <view wx:if="{{eventsLoading}}" class="hub-empty">正在切换项目…</view>
-      <view wx:elif="{{!events.length}}" class="hub-empty">该项目暂无院级比赛</view>
-      <view
-        wx:for="{{events}}"
-        wx:key="id"
-        class="hub-item"
-        data-event-id="{{item.id}}"
-        data-team="{{item.isTeam ? 1 : 0}}"
-        bindtap="onOpenEvent"
-      >
-        <view class="hub-item-main">
-          <view class="hub-item-title">
-            <text>{{item.title}}</text>
-            <text class="tag tag-warning">院级{{item.hostCollegeName ? ' · ' + item.hostCollegeName : ''}}</text>
-            <text wx:if="{{item.rated === false}}" class="tag tag-gray">不计分</text>
-          </view>
-          <view class="hub-item-meta">
-            <text wx:if="{{item.statusLabel}}">{{item.statusLabel}}</text>
-            <text wx:if="{{item.location}}"> · {{item.location}}</text>
-            <text wx:if="{{item.entryText}}"> · {{item.entryText}}</text>
-          </view>
-        </view>
-        <text class="hub-arrow">›</text>
+      <view wx:elif="{{eventsError}}" class="empty-state">
+        <view class="empty-state-text">{{eventsError}}</view>
+        <button class="btn btn-outline" bindtap="onRetryEvents">重试</button>
       </view>
+      <view wx:elif="{{!events.length}}" class="hub-empty">该项目暂无院级比赛</view>
+      <block wx:else>
+        <view
+          wx:for="{{events}}"
+          wx:key="id"
+          class="hub-item"
+          data-event-id="{{item.id}}"
+          data-team="{{item.isTeam ? 1 : 0}}"
+          bindtap="onOpenEvent"
+        >
+          <view class="hub-item-main">
+            <view class="hub-item-title">
+              <text>{{item.title}}</text>
+              <text class="tag tag-warning">院级{{item.hostCollegeName ? ' · ' + item.hostCollegeName : ''}}</text>
+              <text wx:if="{{item.rated === false}}" class="tag tag-gray">不计分</text>
+            </view>
+            <view class="hub-item-meta">
+              <text wx:if="{{item.statusLabel}}">{{item.statusLabel}}</text>
+              <text wx:if="{{item.location}}"> · {{item.location}}</text>
+              <text wx:if="{{item.entryText}}"> · {{item.entryText}}</text>
+            </view>
+          </view>
+          <text class="hub-arrow">›</text>
+        </view>
+      </block>
     </view>
   </block>
 </view>

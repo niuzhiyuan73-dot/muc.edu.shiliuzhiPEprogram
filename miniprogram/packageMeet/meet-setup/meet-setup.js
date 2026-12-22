@@ -448,7 +448,7 @@ Page({
       if (this.data.meetId) {
         const api = meet.forScope({ schoolId: this.data.schoolId, meetId: this.data.meetId });
         await api.updateMeetDraft(basics);
-        if (this.data.level === 'college' && this.data.unitMode === 'custom' && this.data.units.length > 0) {
+        if (this.data.level === 'college' && this.data.unitMode === 'custom') {
           await api.saveMeetUnits({ units: this.data.units });
         }
         this.update({ busy: false, step: 2, notice: '基本信息已保存' });
