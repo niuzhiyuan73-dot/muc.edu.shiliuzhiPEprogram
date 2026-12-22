@@ -5,7 +5,7 @@ const { schoolMembershipKey } = require('../../shared/utils/school');
 const { isLocalActiveMember } = require('./school-permission');
 const { PLATFORM_STATUS } = require('../../shared/utils/school');
 const { canManageAssociationSpace } = require('./association-space-permission');
-const { canManageMeet, findCollegeLeadDoc } = require('./meet-permission');
+const { findCollegeLeadDoc, isSchoolOrPlatformAdmin } = require('./meet-permission');
 const { legacyRoleOf } = require('./school-actor');
 const { canConfirm, needsScore } = require('../../shared/services/match-record');
 const { formatDateTime } = require('../../shared/utils/format');
@@ -70,7 +70,7 @@ async function authority(ctx) {
     associationNames: Object.fromEntries(scopes.map(row => [row.association, row.sportName])),
     managedAssociations: scopes.filter(row => row.managed).map(row => row.association),
     collegeScopes: scopes.filter(row => row.collegeId).map(row => ({ association: row.association, collegeId: row.collegeId })),
-    roles: Object.fromEntries(scopes.map(row => [row.association, row.role])), canReviewMembers: canManageMeet(ctx) };
+    roles: Object.fromEntries(scopes.map(row => [row.association, row.role])), canReviewMembers: isSchoolOrPlatformAdmin(ctx) };
 }
 function sourcesFor(section, auth, project) {
   return SOURCES[section].filter(source => {

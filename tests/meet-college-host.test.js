@@ -9,6 +9,7 @@ const advanceService = require('../src/server/services/meet-advance-service.js')
 const scheduleService = require('../src/server/services/meet-schedule-service.js');
 const scoreService = require('../src/server/services/meet-score-service.js');
 const standingService = require('../src/server/services/meet-standing-service.js');
+const leadService = require('../src/server/services/meet-college-lead-service.js');
 const { schoolMemberKey } = require('../src/shared/utils/school.js');
 const {
   meetCollegeLeadKey, COLLEGE_LEAD_ROLE, COLLEGE_LEAD_SCOPE,
@@ -23,6 +24,7 @@ const HANDLERS = {
   ...scheduleService,
   ...scoreService,
   ...standingService,
+  ...leadService,
 };
 
 const NOW = new Date('2026-10-10T08:00:00.000Z');
@@ -318,4 +320,87 @@ test('self_review 审核模式与 college_only 可见范围隔离', async () => 
   }, { actor: 'dir_c01', meetId });
   assert.equal(reviewed.ok, true, reviewed.message);
   assert.equal(reviewed.status, MEET_ENTRY_STATUS.APPROVED);
+});
+
+test('P0-1 回归：院级协管传本院 meetId 不能提权为全校学院授权管理员，也不能拉取他院裁判候选', async () => {
+  const repo = fixture();
+  const created = await call(repo, 'createSportsMeet', baseMeet({
+    registrationMode: MEET_REGISTRATION_MODE.SELF_DIRECT,
+    unitMode: MEET_UNIT_MODE.NONE,
+    visibility: MEET_VISIBILITY.COLLEGE_ONLY,
+  }), { actor: 'asst_c01' });
+  assert.equal(created.ok, true, created.message);
+  const meetId = created.meet.meetId;
+
+  // 四处校级授权接口即便携带本院院级运动会 meetId 也必须拒绝协管
+  const grantSelf = await call(repo, 'grantMeetCollegeLead', {
+    collegeId: 'c01', userId: 'asst_c01', leadRole: COLLEGE_LEAD_ROLE.DIRECTOR,
+    scopes: [COLLEGE_LEAD_SCOPE.MEET, COLLEGE_LEAD_SCOPE.CUP, COLLEGE_LEAD_SCOPE.COLLEGE_HOST],
+  }, { actor: 'asst_c01', meetId });
+  assert.equal(grantSelf.ok, false);
+
+  const grantOther = await call(repo, 'grantMeetCollegeLead', {
+    collegeId: 'c02', userId: 'stu_c02_m1', leadRole: COLLEGE_LEAD_ROLE.DIRECTOR,
+    scopes: [COLLEGE_LEAD_SCOPE.MEET],
+  }, { actor: 'asst_c01', meetId });
+  assert.equal(grantOther.ok, false);
+
+  const revokeOther = await call(repo, 'revokeMeetCollegeLead', {
+    collegeId: 'c02', userId: 'dir_c02',
+  }, { actor: 'asst_c01', meetId });
+  assert.equal(revokeOther.ok, false);
+
+  const cancelOther = await call(repo, 'cancelMeetCollegeDirectorTransfer', {
+    collegeId: 'c02', toUserId: 'stu_c02_m1',
+  }, { actor: 'asst_c01', meetId });
+  assert.equal(cancelOther.ok, false);
+
+  const listAll = await call(repo, 'listMeetCollegeLeads', {}, { actor: 'asst_c01', meetId });
+  assert.equal(listAll.ok, false);
+
+  // 裁判候选仅返回本院成员，不泄露外院实名
+  const candidates = await call(repo, 'listMeetJudgeCandidates', {}, { actor: 'asst_c01', meetId });
+  assert.equal(candidates.ok, true, candidates.message);
+  assert.ok(candidates.items.length > 0);
+  assert.equal(candidates.items.some(item => item.collegeId !== 'c01'), false);
+
+  // 删除运动会后，协管不能再借已删 meetId 获取管理权或裁判候选
+  const del = await call(repo, 'deleteSportsMeet', { confirmText: created.meet.name }, { actor: 'asst_c01', meetId });
+  assert.equal(del.ok, true, del.message);
+  const deletedCandidates = await call(repo, 'listMeetJudgeCandidates', {}, { actor: 'asst_c01', meetId });
+  assert.equal(deletedCandidates.ok, false);
+});
+
+test('P0-1 & P0-5 回归：college_only 院级运动会的关联读接口拒绝外院访问，且协管 canManageAssistants 为 false', async () => {
+  const repo = fixture();
+  const created = await call(repo, 'createSportsMeet', baseMeet({
+    registrationMode: MEET_REGISTRATION_MODE.SELF_DIRECT,
+    unitMode: MEET_UNIT_MODE.NONE,
+    visibility: MEET_VISIBILITY.COLLEGE_ONLY,
+  }), { actor: 'dir_c01' });
+  assert.equal(created.ok, true, created.message);
+  const meetId = created.meet.meetId;
+  const evRes = await call(repo, 'configureMeetEvent', {
+    templateId: 'sprint-100m', group: 'male', perCollegeLimit: 5, rounds: 'final',
+  }, { actor: 'dir_c01', meetId });
+  const eventKey = evRes.event.eventKey;
+  await call(repo, 'publishMeetRegistration', { openAt: OPEN_AT, closeAt: CLOSE_AT }, { actor: 'dir_c01', meetId });
+
+  const collegeEvents = await call(repo, 'listMeetCollegeEvents', { collegeId: 'c01' }, { actor: 'asst_c01', meetId });
+  assert.equal(collegeEvents.ok, true, collegeEvents.message);
+  assert.equal(collegeEvents.canManageAssistants, false);
+
+  for (const [action, payload] of [
+    ['getMeetSchedule', {}],
+    ['listMeetEventSessions', { eventKey }],
+    ['getPublishedResults', { eventKey }],
+    ['listMeetPublishedResults', {}],
+    ['getMeetBracket', { eventKey }],
+    ['listMeetCollegeEvents', { collegeId: 'c02' }],
+    ['getMeetApplicantPool', { eventKey, collegeId: 'c02' }],
+    ['listMeetEntries', { collegeId: 'c01' }],
+  ]) {
+    const res = await call(repo, action, payload, { actor: 'stu_c02_m1', meetId });
+    assert.equal(res.ok, false, `${action} 应拒绝外院访问 college_only 院级运动会`);
+  }
 });

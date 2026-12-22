@@ -1325,6 +1325,7 @@ async function getTeamEntryRoster(payload = {}, ctx) {
   const repo = ctx.repo.forScope(ctx);
   const event = await repo.teamEvents.getById(payload.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
+  if (!canViewHostedEvent(ctx, event)) return ok(refused('该赛事仅限主办学院查看'));
   let team = await repo.teams.getById(payload.teamId);
   // 学院赛的候选是按学院目录派生的，院队此时可能还没落库（见 ensureCollegeTeam）：
   // 「代 X 学院报名」点进来要能开名单面板，所以这里同样就地补建。
@@ -1334,12 +1335,24 @@ async function getTeamEntryRoster(payload = {}, ctx) {
   }
   if (!inScope(team, ctx)) return ok(refused('球队不存在，或不在本协会'));
 
-  const manage = canManageHostedEvent(ctx, event);
+  const isCollegeCup = event.cupMode === CUP_MODE.COLLEGE;
+  const isCollegeHostEvent = isCollegeHostedEvent(event);
   const isCollegeTeamHere = team.type === TEAM_TYPE.COLLEGE;
+  const isCollegeUnitHere = team.type === TEAM_TYPE.COLLEGE_UNIT;
+  if (isCollegeCup && !isCollegeTeamHere) return ok(refused('石榴籽杯学院赛只接受学院代表队报名'));
+  if (!isCollegeCup && isCollegeTeamHere) return ok(refused('学院代表队只参加石榴籽杯学院赛'));
+  if (isCollegeHostEvent && isCollegeUnitHere && String(team.collegeId || '').trim() !== String(event.hostCollegeId || '').trim()) {
+    return ok(refused('只有主办学院的院内分队可以报名该院级赛事'));
+  }
+
+  const assocManage = canManageAssociationSpace(ctx);
+  const managesHostedCollegeTeam = isCollegeHostEvent && isCollegeUnitHere
+    && String(team.collegeId || '').trim() === String(event.hostCollegeId || '').trim()
+    && isActiveCollegeHost(ctx, event.hostCollegeId);
   const managesThisCollege = isCollegeTeamHere && canSchoolAction(ctx, 'manageCollege', {
     schoolId: ctx.schoolId, association: ctx.association, collegeId: team.collegeId,
   });
-  if (team.captainId !== ctx.actorId && !manage && !managesThisCollege) {
+  if (team.captainId !== ctx.actorId && !assocManage && !managesHostedCollegeTeam && !managesThisCollege) {
     return ok(refused(isCollegeTeamHere
       ? '只有本学院负责人可以编辑报名名单'
       : '只有队长或协会负责人可以编辑报名名单'));
@@ -1426,7 +1439,7 @@ async function getTeamEntryRoster(payload = {}, ctx) {
       selected: hasSnapshot ? saved.has(row.userId) : row.inTeam,
     })),
     status: entry ? entry.status : null,
-    canEdit: (team.captainId === ctx.actorId || manage || managesThisCollege)
+    canEdit: (team.captainId === ctx.actorId || assocManage || managesHostedCollegeTeam || managesThisCollege)
       && event.status === TEAM_EVENT_STATUS.REGISTRATION
       && (!entry || entry.status !== TEAM_ENTRY_STATUS.LOCKED),
     message: '',
@@ -1528,6 +1541,7 @@ async function getTeamMatchLineup(payload = {}, ctx) {
   if (!inScope(match, ctx)) return ok(refused('比赛不存在，或不在本协会'));
   const event = await repo.teamEvents.getById(match.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
+  if (!canViewHostedEvent(ctx, event)) return ok(refused('该赛事仅限主办学院查看'));
   if (!supportsMatchData(ctx, event, match)) return ok(refused('赛事运动规则与协会不符，或统计功能尚未开放'));
 
   const teams = await repo.teams.listByIds([match.teamA, match.teamB]);
@@ -3102,6 +3116,7 @@ async function getTeamMatchStats(payload = {}, ctx) {
   if (!inScope(match, ctx)) return ok(refused('比赛不存在，或不在本协会'));
   const event = await repo.teamEvents.getById(match.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
+  if (!canViewHostedEvent(ctx, event)) return ok(refused('该赛事仅限主办学院查看'));
   if (!supportsMatchData(ctx, event, match)) return ok(refused('赛事运动规则与协会不符，或统计功能尚未开放'));
   // 统计字段按赛事运动取插件声明（与前端 team-event-stat-view 同口径）。
   // 旧数据的赛事/比赛可能没写 sportFormat，最后按协会的声明兜底，不退回别的运动。
@@ -3424,6 +3439,10 @@ async function getTeamEventPlayerStats(payload = {}, ctx) {
   const repo = ctx.repo.forScope(ctx);
   const event = await repo.teamEvents.getById(payload.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
+  if (!canViewHostedEvent(ctx, event)) return ok(refused('该赛事仅限主办学院查看'));
+  if (event.status === TEAM_EVENT_STATUS.DRAFT && !canManageHostedEvent(ctx, event)) {
+    return ok(refused('赛事尚未发布'));
+  }
   // 原始字段与前端 statColumns 同口径；场均等派生列由 statCellsOf 产出，
   // 前端再按 playerStatColumns 挑选展示（勿把派生列当原始字段累加）。
   // 旧赛事没写 sportFormat 时按协会声明兜底，否则新运动会退回篮球字段。
@@ -3873,7 +3892,10 @@ async function getTeamRecord(payload = {}, ctx) {
     repo.teamMembers.listByTeams([team._id]),
     repo.teamMatches.listByTeams([team._id]),
   ]);
-  const eventIds = [...new Set(entries.map(entry => entry.eventId).filter(Boolean))];
+  const eventIds = [...new Set([
+    ...entries.map(entry => entry.eventId),
+    ...teamMatches.map(match => match.eventId),
+  ].filter(Boolean))];
   const opponentIds = [...new Set(
     teamMatches.flatMap(match => [match.teamA, match.teamB])
       .filter(id => typeof id === 'string' && id && id !== team._id),
@@ -3890,6 +3912,9 @@ async function getTeamRecord(payload = {}, ctx) {
     })(),
   ]);
   const eventById = new Map(events.map(event => [event._id, event]));
+  const visibleEventIds = new Set(events.filter(event => event && canViewHostedEvent(ctx, event)).map(event => event._id));
+  const visibleEvents = events.filter(event => event && visibleEventIds.has(event._id));
+  const visibleMatches = teamMatches.filter(match => !eventById.has(match.eventId) || visibleEventIds.has(match.eventId));
   const teamName = new Map([[team._id, team.name], ...opponents.map(row => [row._id, row.name])]);
   const accountById = new Map(accounts.map(user => [user._id, user]));
   const nameOf = (userId) => {
@@ -3897,15 +3922,15 @@ async function getTeamRecord(payload = {}, ctx) {
     return (user && (user.nickName || user.realName)) || '';
   };
 
-  const overall = teamRecordOf(teamMatches, team._id);
+  const overall = teamRecordOf(visibleMatches, team._id);
   const seasons = entries
     .filter(entry => entry.teamId === team._id)
     .map((entry) => {
       const event = eventById.get(entry.eventId);
-      // 草稿赛事不对外：它可能只是管理员试建的一张空壳
-      if (!event || event.status === TEAM_EVENT_STATUS.DRAFT) return null;
+      // 草稿赛事与无权查看的 college_only 赛事不对外
+      if (!event || event.status === TEAM_EVENT_STATUS.DRAFT || !visibleEventIds.has(event._id)) return null;
       const record = teamRecordOf(
-        teamMatches.filter(match => match.eventId === event._id),
+        visibleMatches.filter(match => match.eventId === event._id),
         team._id
       );
       const rank = placementOf(event, team._id, entry);
@@ -3927,8 +3952,8 @@ async function getTeamRecord(payload = {}, ctx) {
     .filter(Boolean)
     .sort((a, b) => compareCode(b.createdAt, a.createdAt));
 
-  // 近期战绩：只列已发布的，比分是定稿的那一版
-  const recent = teamMatches
+  // 近期战绩：只列已发布的且对当前用户可见的赛事，比分是定稿的那一版
+  const recent = visibleMatches
     .filter(match => match.status === TEAM_MATCH_STATUS.PUBLISHED)
     .sort((a, b) => compareCode(b.matchTime || b.recordedAt, a.matchTime || a.recordedAt))
     .slice(0, 10)
@@ -3958,7 +3983,7 @@ async function getTeamRecord(payload = {}, ctx) {
   // 的运动格式，而不是当前浏览协会：分享链接打开跨协会/院队时两者可能不一致，
   // 用协会格式会让页面按错误运动的列显示。赛事对象建赛时已写入 sportFormat
   // （见 createTeamEvent），无参赛记录时再回退到当前协会适配器。
-  const playedFormat = (events.find(event => event && event.sportFormat) || {}).sportFormat;
+  const playedFormat = (visibleEvents.find(event => event && event.sportFormat) || {}).sportFormat;
   const recordSportFormat = playedFormat
     || (getSportAdapterFor(ctx.associationConfig || ctx.association)?.meta.sportFormat) || null;
   return ok({
@@ -4272,7 +4297,8 @@ async function getTeamLiveScores(payload = {}, ctx) {
     const match = matches.get(id);
     if (!match) continue;
     const event = events.get(match.eventId);
-    const matchStrategy = inScope(event, ctx) && teamSportStrategyFor(ctx.associationConfig || ctx.association, event);
+    if (!inScope(event, ctx) || !canViewHostedEvent(ctx, event)) continue;
+    const matchStrategy = teamSportStrategyFor(ctx.associationConfig || ctx.association, event);
     if (!matchStrategy || !matchStrategy.supportsLiveScore
       || (match.sportFormat !== undefined && match.sportFormat !== matchStrategy.sportFormat)) continue;
     const editor = manage || Boolean(match.recorderId && match.recorderId === ctx.actorId) || captainOfMe(match);

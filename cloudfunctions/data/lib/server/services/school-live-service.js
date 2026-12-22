@@ -15,10 +15,10 @@
  * ============================================================
  */
 
-const { canReadAssociationSpace } = require('./association-space-permission.js');
+const { canReadAssociationSpace, canViewHostedEvent } = require('./association-space-permission.js');
 const { buildSchoolContext } = require('./school-context.js');
 const { schoolLiveKey, belongsToSchoolScope } = require('../../shared/utils/school.js');
-const { MATCH_STATUS, ROLE } = require('../../shared/utils/constants.js');
+const { MATCH_STATUS, EVENT_HOST_SCOPE, EVENT_VISIBILITY, ROLE } = require('../../shared/utils/constants.js');
 const { canRecordScore, fillScheduledMatch } = require('../../shared/services/match-record.js');
 const { legacyRoleOf, recordDirOf, EMPTY_RECORD_DIR } = require('./school-actor.js');
 const {
@@ -119,8 +119,24 @@ async function startSchoolLiveScore(payload = {}, ctx) {
     // 事务内再核一次：并发的两次开台只会落地一条。
     const existing = await tx.liveScores.getById(id);
     if (existing) return existing;
+    const isCollegeMatch = current.match.hostScope === EVENT_HOST_SCOPE.COLLEGE && Boolean(current.match.hostCollegeId);
+    let visibility = current.match.visibility || EVENT_VISIBILITY.SCHOOL;
+    if (isCollegeMatch && !current.match.visibility && current.match.eventId) {
+      const eventDoc = await tx.events.getById(current.match.eventId);
+      if (eventDoc && belongsToSchoolScope(eventDoc, ctx) && eventDoc.visibility) {
+        visibility = eventDoc.visibility;
+      }
+    }
     const state = createLive(current.match, { actorId: ctx.actorId, now: ctx.now });
-    const doc = { ...state, _id: id, schoolId: ctx.schoolId, association: ctx.association };
+    const doc = {
+      ...state,
+      _id: id,
+      schoolId: ctx.schoolId,
+      association: ctx.association,
+      hostScope: isCollegeMatch ? EVENT_HOST_SCOPE.COLLEGE : EVENT_HOST_SCOPE.SCHOOL,
+      hostCollegeId: isCollegeMatch ? current.match.hostCollegeId : '',
+      visibility,
+    };
     await tx.liveScores.set(id, doc);
     return doc;
   });
@@ -261,13 +277,50 @@ async function getSchoolLiveScores(payload = {}, ctx) {
 
   // 一次批读：`_.in(编号)` 只花 1 个 RTT。原先是「每批 10 个并发、逐条点读」，
   // 50 场要 5 轮往返回，而这是每 2 秒跑一次的轮询接口（2026-10-21 审查 P1-6）。
-  const states = await ctx.repo.forScope(ctx).liveScores.listByIds(
+  const scoped = ctx.repo.forScope(ctx);
+  const states = await scoped.liveScores.listByIds(
     ids.map(matchId => schoolLiveKey(matchId, ctx)),
   );
+  const scopedStates = states.filter(state => state && belongsToSchoolScope(state, ctx));
+  const legacyMatchIds = [...new Set(
+    scopedStates
+      .filter(state => !state.visibility && state.matchId)
+      .map(state => state.matchId),
+  )];
+  const legacyMatchById = new Map();
+  const legacyEventById = new Map();
+  if (legacyMatchIds.length > 0) {
+    const matches = await scoped.matches.listByIds(legacyMatchIds);
+    const missingEventIds = [];
+    for (const match of matches || []) {
+      if (!match || !match._id || !belongsToSchoolScope(match, ctx)) continue;
+      legacyMatchById.set(match._id, match);
+      if (match.hostScope === EVENT_HOST_SCOPE.COLLEGE && !match.visibility && match.eventId) {
+        missingEventIds.push(match.eventId);
+      }
+    }
+    const uniqueEventIds = [...new Set(missingEventIds)];
+    if (uniqueEventIds.length > 0) {
+      const events = await scoped.events.listByIds(uniqueEventIds);
+      for (const event of events || []) {
+        if (event && event._id && belongsToSchoolScope(event, ctx)) legacyEventById.set(event._id, event);
+      }
+    }
+  }
   const scores = [];
-  // 编号由调用方给，直读集合前判一次归属——别校 / 别协会的实时比分同样读不到。
-  for (const state of states) {
-    if (state && belongsToSchoolScope(state, ctx)) scores.push(liveScoreOf(state));
+  // 编号由调用方给，直读集合前判一次归属——别校 / 别协会的实时比分同样读不到，且 college_only 需校验可见性。
+  for (const state of scopedStates) {
+    let target = state;
+    if (!state.visibility && state.matchId) {
+      const match = legacyMatchById.get(state.matchId);
+      if (match) {
+        target = (match.hostScope === EVENT_HOST_SCOPE.COLLEGE && !match.visibility && match.eventId)
+          ? (legacyEventById.get(match.eventId) || match)
+          : match;
+      }
+    }
+    if (!canViewHostedEvent(ctx, target)) continue;
+    scores.push(liveScoreOf(state));
   }
   return ok({ ok: true, scores, message: '' });
 }

@@ -8,7 +8,6 @@
  */
 
 const schoolSession = require('../../services/school-session.js');
-const schoolCloud = require('../../services/school-cloud.js');
 const identity = require('../../services/school-identity.js');
 const space = require('../../services/association-space.js');
 const associationScope = require('../../services/association-scope.js');
@@ -98,14 +97,20 @@ Page({
     const projectId = this.data.projectId;
     this.setData({ loading: true, error: '' });
 
-    let myCollegeId = this.data.myCollegeId;
-    let myCollegeName = this.data.myCollegeName;
+    let myCollegeId = '';
+    let myCollegeName = '';
     try {
       const session = await identity.forSchoolIdentity({ schoolId, association: projectId || 'pkb' })
         .getSchoolIdentitySession();
       if (this.unloaded || seq !== this.loadSeq) return undefined;
-      myCollegeId = (session && session.collegeId) || (session && session.member && session.member.collegeId) || '';
-      myCollegeName = (session && session.collegeName) || (session && session.member && session.member.collegeName) || '';
+      myCollegeId = (session && session.account && session.account.collegeId)
+        || (session && session.collegeId)
+        || (session && session.member && session.member.collegeId)
+        || '';
+      myCollegeName = (session && session.collegeName)
+        || (session && session.account && session.account.collegeName)
+        || (session && session.member && session.member.collegeName)
+        || '';
     } catch (_err) {
       // 未登录或身份读取异常时仍允许尝试读取公开院级活动
     }
@@ -120,7 +125,7 @@ Page({
 
     try {
       const [meetRes] = await Promise.all([
-        schoolCloud.forSchool({ schoolId }).listSportsMeets({
+        identity.forMeet({ schoolId }).listSportsMeets({
           level: 'college',
           ...(filterCollegeId ? { hostCollegeId: filterCollegeId } : {}),
           limit: DEFAULT_LIMIT,
@@ -140,7 +145,13 @@ Page({
     } catch (err) {
       if (this.unloaded || seq !== this.loadSeq) return undefined;
       console.error('[college-hub] 加载失败', err);
-      this.setData({ loading: false, error: (err && err.message) || '学院体育数据加载失败，请重试' });
+      this.setData({
+        loading: false,
+        error: (err && err.message) || '学院体育数据加载失败，请重试',
+        meets: [],
+        canCreateMeet: false,
+        canHostMeetCollegeId: '',
+      });
     }
     return undefined;
   },

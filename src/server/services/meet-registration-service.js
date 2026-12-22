@@ -37,7 +37,7 @@ const { schoolMemberKey, collegeKey, SCHOOL_MEMBER_STATUS } = require('../../sha
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const {
   meetReadable, canManageMeet, canViewMeet, isLocalActiveMember,
-  canPublishMeetResult, canLeadCollegeMeet,
+  isSchoolOrPlatformAdmin, canPublishMeetResult, canLeadCollegeMeet,
   findCollegeLeadDoc, isActiveCollegeDirector,
 } = require('./meet-permission.js');
 const { normalizeCollegeLeadScopes } = require('../../shared/utils/meet-scope.js');
@@ -504,7 +504,7 @@ async function getMyMeetParticipation(payload = {}, ctx) {
 async function listMeetCollegeEvents(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
   if (!liveMeet(ctx)) return refused('运动会不存在或已删除');
-  if (ctx.meet.status === MEET_STATUS.DRAFT && !canManageMeet(ctx)) return refused('运动会尚未发布');
+  if (!canViewMeet(ctx, ctx.meet)) return refused(ctx.meet.status === MEET_STATUS.DRAFT ? '运动会尚未发布' : '该运动会仅限主办学院查看');
   const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
 
   const resolved = await resolveCollege(ctx, payload);
@@ -540,7 +540,7 @@ async function listMeetCollegeEvents(payload = {}, ctx) {
   const ownCollege = ctx.schoolMember && ctx.schoolMember.collegeId ? ctx.schoolMember.collegeId : '';
   const ownLead = ownCollege && ownCollege === collegeId ? await leadOf(ctx, ownCollege) : null;
   const canManage = canManageMeet(ctx);
-  const canManageAssistants = canManage || isActiveCollegeDirector(ctx, ownLead, collegeId);
+  const canManageAssistants = isSchoolOrPlatformAdmin(ctx) || isActiveCollegeDirector(ctx, ownLead, collegeId);
   const myLeadScopes = ownLead && ownLead.status === 'active'
     ? (normalizeCollegeLeadScopes(ownLead.scopes) || ['meet'])
     : [];
@@ -562,7 +562,7 @@ async function listMeetCollegeEvents(payload = {}, ctx) {
 async function getMeetApplicantPool(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
   if (!liveMeet(ctx)) return refused('运动会不存在或已删除');
-  if (ctx.meet.status === MEET_STATUS.DRAFT && !canManageMeet(ctx)) return refused('运动会尚未发布');
+  if (!canViewMeet(ctx, ctx.meet)) return refused(ctx.meet.status === MEET_STATUS.DRAFT ? '运动会尚未发布' : '该运动会仅限主办学院查看');
   const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
 
   const event = await loadEvent(ctx.repo.forMeet(scope), ctx, payload.eventKey);
@@ -989,7 +989,8 @@ async function openMeetLateWindow(payload = {}, ctx) {
 async function listMeetEntries(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
   const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
-  if (ctx.meet?.status === 'deleted') return refused('运动会已删除');
+  if (!liveMeet(ctx)) return refused('运动会不存在或已删除');
+  if (!canViewMeet(ctx, ctx.meet)) return refused(ctx.meet.status === MEET_STATUS.DRAFT ? '运动会尚未发布' : '该运动会仅限主办学院查看');
   const isAdmin = canManageMeet(ctx);
   if (!isAdmin) {
     const resolved = await resolveCollege(ctx, payload);

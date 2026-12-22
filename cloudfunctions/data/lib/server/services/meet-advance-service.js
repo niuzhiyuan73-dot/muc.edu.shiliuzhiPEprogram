@@ -38,7 +38,7 @@ const {
   splitIntoGroups, assignLanes, groupStageStandings, groupKnockoutStandings,
 } = require('./meet-advance.js');
 const { freshMeetContext } = require('./meet-context.js');
-const { meetReadable, canManageMeet, canPublishMeetResult, isChiefJudge } = require('./meet-permission.js');
+const { meetReadable, canManageMeet, canViewMeet, canPublishMeetResult, isChiefJudge } = require('./meet-permission.js');
 
 const { unchangedDoc, liveMeet, publishedRowsOf, touchScheduleRevision } = require('./meet-consistency.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
@@ -878,8 +878,8 @@ async function getMeetBracket(payload = {}, ctx) {
   if (!liveMeet(ctx)) return refused('运动会不存在或已删除');
   const eventKey = String(payload.eventKey || '').trim();
   if (!eventKey) return refused('请指定项目组别');
-  if (ctx.meet && ctx.meet.status === MEET_STATUS.DRAFT && !canManageMeet(ctx)) {
-    return refused('运动会尚未发布');
+  if (ctx.meet && !canViewMeet(ctx, ctx.meet)) {
+    return refused(ctx.meet.status === MEET_STATUS.DRAFT ? '运动会尚未发布' : '该运动会仅限主办学院查看');
   }
   const scope = scopeOf(ctx);
 

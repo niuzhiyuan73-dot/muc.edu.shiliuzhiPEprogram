@@ -1,6 +1,6 @@
 const { loadTeamProfileData, indexMatches } = require('./team-profile-data');
 /** 足球赛后录分与成绩。复用团队 action，按运动分派；所有写入在事务内重判权限。 */
-const { canReadAssociationSpace, canManageAssociationSpace } = require('./association-space-permission');
+const { canReadAssociationSpace, canManageAssociationSpace, canViewHostedEvent } = require('./association-space-permission');
 const { buildSchoolContext } = require('./school-context');
 const { schoolKey } = require('../../shared/utils/school');
 const { teamSportStrategyFor } = require('../../shared/utils/team-sport-rules');
@@ -84,6 +84,7 @@ async function getTeamMatchStats(payload, ctx) {
   const target = await readTarget(payload, ctx);
   if (!target.ok) return ok(target);
   const { match, event, entries, teams } = target;
+  if (!canViewHostedEvent(ctx, event)) return ok(refused('该赛事仅限主办学院查看'));
   const editor = canEdit(ctx, match);
   if (!editor && !match.sportPublished) return ok(refused('这场还没发布，报告暂不可查看'));
   const report = editor ? match.sportDraft || match.sportPublished : match.sportPublished;
@@ -325,6 +326,7 @@ async function getTeamEventPlayerStats(payload, ctx) {
   const repo = ctx.repo.forScope(ctx);
   const event = await repo.teamEvents.getById(payload.eventId);
   if (!validEvent(ctx, event) || event.status === 'draft') return ok(refused('赛事不存在或尚未发布'));
+  if (!canViewHostedEvent(ctx, event)) return ok(refused('该赛事仅限主办学院查看'));
   const matches = publicMatches(await repo.teamMatches.listByEvent(event._id));
   const players = aggregate(matches);
   const order = field => players.filter(p => p[field] !== null)
@@ -371,15 +373,18 @@ async function getTeamRecord(payload, ctx) {
     repo.teams.listByIds(opponentIds),
   ]);
   const eventById = new Map(eventDocs.map(e => [e._id, e]));
+  const visibleEventIds = new Set(eventDocs.filter(e => e && canViewHostedEvent(ctx, e)).map(e => e._id));
+  const visibleMatches = teamMatches.filter(m => !eventById.has(m.eventId) || visibleEventIds.has(m.eventId));
   const teamById = new Map(teamDocs.map(t => [t._id, t]));
-  const matchesByEvent = indexMatches(teamMatches, 'eventId');
+  const matchesByEvent = indexMatches(visibleMatches, 'eventId');
   const seasons = lockedEntries.map(entry => {
-    const event = eventById.get(entry.eventId); if (!event || event.status === 'draft') return null;
+    const event = eventById.get(entry.eventId);
+    if (!event || event.status === 'draft' || !visibleEventIds.has(event._id)) return null;
     const rank = event.status === 'finished' ? event.placements?.find(p => p.teamId === team._id)?.rank : null;
     return { eventId: event._id, name: event.name, statusLabel: TEAM_EVENT_STATUS_LABEL[event.status],
       placement: rank, placementText: placementText(rank), ...teamRecord(matchesByEvent.get(event._id) || [], team._id) };
   }).filter(Boolean);
-  const recent = publicMatches(teamMatches).filter(m => [m.teamA, m.teamB].includes(team._id))
+  const recent = publicMatches(visibleMatches).filter(m => [m.teamA, m.teamB].includes(team._id))
     .sort((a, b) => compareCode(b.matchTime || b.publishedAt, a.matchTime || a.publishedAt))
     .slice(0, 10).map(m => {
     const a = m.teamA === team._id; const mine = a ? m.scoreA : m.scoreB; const other = a ? m.scoreB : m.scoreA;
@@ -393,7 +398,7 @@ async function getTeamRecord(payload, ctx) {
       resultLabel: mine === other ? '平' : mine > other ? '胜' : '负' };
   });
   return ok({ ok: true, sportFormat: 'football11', team: { teamId: team._id, name: team.name, statusLabel: TEAM_STATUS_LABEL[team.status] },
-    overall: teamRecord(teamMatches, team._id), seasons, recent });
+    overall: teamRecord(visibleMatches, team._id), seasons, recent });
 }
 
 async function getMyTeamProfile(payload, ctx) {

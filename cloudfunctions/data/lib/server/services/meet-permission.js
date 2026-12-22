@@ -59,18 +59,24 @@ function meetReadable(ctx) {
   return Boolean(isActiveActor(ctx) && ctx.school && ctx.school.status === 'active');
 }
 
+/** 本校校级管理员或平台管理员（独立于单届运动会；用于全校级授权与校级管理判定）。 */
+function isSchoolOrPlatformAdmin(ctx) {
+  return meetReadable(ctx) && (isPlatformAdminCtx(ctx) || isSchoolAdminCtx(ctx));
+}
+
 /** 能不能发起 / 配置 / 删除运动会、任命总裁判：校级管理员及以上；院级运动会同时放行持有 college_host 的主办学院部长/协管。 */
 function canManageMeet(ctx) {
   if (!meetReadable(ctx)) return false;
   if (isPlatformAdminCtx(ctx) || isSchoolAdminCtx(ctx)) return true;
   if (ctx && ctx.meet && ctx.meet.schoolId === ctx.schoolId
+    && ctx.meet.status !== MEET_STATUS.DELETED
     && isCollegeMeet(ctx.meet) && ctx.meet.hostCollegeId) {
     return canHostCollegeMeet(ctx, ctx.hostCollegeLead, ctx.meet.hostCollegeId);
   }
   return false;
 }
 
-/** 能不能查看某届运动会（草稿只给管理者，college_only 只给主办学院与校级管理员及以上）。 */
+/** 能不能查看某届运动会（草稿只给管理者，college_only 只给主办学院、本届总裁判与校级管理员及以上）。 */
 function canViewMeet(ctx, meet, hostCollegeLead = null) {
   if (!meetReadable(ctx) || !meet || meet.schoolId !== ctx.schoolId || meet.status === MEET_STATUS.DELETED) return false;
   if (isPlatformAdminCtx(ctx) || isSchoolAdminCtx(ctx)) return true;
@@ -78,7 +84,8 @@ function canViewMeet(ctx, meet, hostCollegeLead = null) {
     const isHost = canHostCollegeMeet(ctx, hostCollegeLead || ctx.hostCollegeLead, meet.hostCollegeId);
     if (meet.status === MEET_STATUS.DRAFT) return isHost;
     if (meetVisibilityOf(meet) === MEET_VISIBILITY.COLLEGE_ONLY) {
-      return isHost || (isLocalActiveMember(ctx) && ctx.schoolMember.collegeId === meet.hostCollegeId);
+      return isHost || isChiefJudge(ctx, meet)
+        || (isLocalActiveMember(ctx) && ctx.schoolMember.collegeId === meet.hostCollegeId);
     }
     return true;
   }
@@ -229,6 +236,7 @@ module.exports = {
   isPlatformAdminCtx,
   isLocalActiveMember,
   isSchoolAdminCtx,
+  isSchoolOrPlatformAdmin,
   meetReadable,
   canManageMeet,
   canViewMeet,

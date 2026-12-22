@@ -24,7 +24,7 @@
  * ============================================================
  */
 
-const { canReadAssociationSpace } = require('./association-space-permission.js');
+const { canReadAssociationSpace, canViewHostedEvent } = require('./association-space-permission.js');
 const { loadColleges } = require('./college-directory.js');
 const { legacyActorOf, legacyRoleOf, EMPTY_RECORD_DIR } = require('./school-actor.js');
 const { permissionOf, permissionLabelOf, canSchoolAction } = require('./school-permission.js');
@@ -975,7 +975,8 @@ async function getSchoolMemberHonors(payload = {}, ctx) {
   if (!canReadAssociationSpace(ctx)) return ok(refused('没有读取本协会成绩的权限'));
   const userId = typeof payload.userId === 'string' ? payload.userId : '';
   if (!userId) return ok(refused('缺少会员编号'));
-  const events = (await ctx.repo.forScope(ctx).events.list()).filter(isEventDoc);
+  const events = (await ctx.repo.forScope(ctx).events.list())
+    .filter(doc => isEventDoc(doc) && canViewHostedEvent(ctx, doc));
   const records = buildEventRecord(events, userId).map((row) => ({
     eventId: row.eventId,
     title: row.title || '',
@@ -1128,7 +1129,7 @@ async function getSchoolMemberProfile(payload = {}, ctx) {
   const partners = buildPartnerRecord(matches, userId, { nameOf, pool: poolFilter });
   const history = buildMatchHistory(matches, userId, { nameOf, pool: poolFilter, limit: historyLimit });
   const form = summarizeForm(matches, userId, { limit: 5 });
-  const eventRecords = buildEventRecord(events.filter(isEventDoc), userId);
+  const eventRecords = buildEventRecord(events.filter(doc => isEventDoc(doc) && canViewHostedEvent(ctx, doc)), userId);
 
   // 本人 / 审核角色才能看到完整实名与学号；其余视角按 D2 脱敏。
   const canSeeFullIdentity = userId === ctx.actorId || canSchoolAction(ctx, 'reviewMembers', ctx);

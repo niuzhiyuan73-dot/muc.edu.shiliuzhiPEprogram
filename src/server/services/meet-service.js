@@ -46,7 +46,7 @@ const { schoolMemberKey, collegeKey } = require('../../shared/utils/school.js');
 const { countsTowardPersonalQuota } = require('../../shared/services/meet-measure.js');
 const { registrationWindow, registrationStillOpen } = require('./meet-registration-service.js');
 const {
-  meetReadable, canManageMeet, canViewMeet, canHostCollegeMeet,
+  meetReadable, canManageMeet, canViewMeet, canHostCollegeMeet, isSchoolOrPlatformAdmin,
   canPublishMeetResult, canLeadCollegeMeet, findCollegeLeadDoc,
 } = require('./meet-permission.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
@@ -333,7 +333,7 @@ async function createSportsMeet(payload = {}, ctx) {
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
-    const isSchoolAdmin = canManageMeet({ ...fresh, meet: null });
+    const isSchoolAdmin = isSchoolOrPlatformAdmin(fresh);
     let hostCollegeId = '';
     let hostCollegeName = '';
     if (!isCollege) {
@@ -1109,7 +1109,7 @@ async function listSportsMeets(payload = {}, ctx) {
   const hostCollegeFilter = String(payload.hostCollegeId || '').trim();
   const limit = Math.min(Math.max(Number(payload.limit) || PAGE_DEFAULT, 1), PAGE_MAX);
   const offset = Math.max(Number(payload.offset) || 0, 0);
-  const canManage = canManageMeet({ ...fresh, meet: null });
+  const canManage = isSchoolOrPlatformAdmin(fresh);
 
   let ownLead = null;
   let canHostCollegeId = '';

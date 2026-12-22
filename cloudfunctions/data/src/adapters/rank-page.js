@@ -17,7 +17,7 @@ const { COLLECTIONS } = require('../repository.js');
 const { rankBoundaryHash } = require('../../lib/server/services/rank-read-query.js');
 const { isSettled } = require('../../lib/server/services/season-points.js');
 const {
-  EVENT_STATUS, MATCH_TYPE, RATING_POOL, TRAINING_SIGNUP_STATUS, TRAINING_STATUS,
+  EVENT_STATUS, EVENT_HOST_SCOPE, MATCH_TYPE, RATING_POOL, TRAINING_SIGNUP_STATUS, TRAINING_STATUS,
 } = require('../../lib/shared/utils/constants.js');
 const { ATTENDANCE_STATUS } = require('../../lib/server/services/training-points.js');
 const {
@@ -496,6 +496,8 @@ function pointsBase(db, command, scope, options, materialized) {
       status: EVENT_STATUS.FINISHED,
       matchType: _.neq(MATCH_TYPE.DOUBLES),
       pool: _.neq(RATING_POOL.DOUBLES),
+      hostScope: _.neq(EVENT_HOST_SCOPE.COLLEGE),
+      pointsEnabled: _.neq(false),
     };
     if (options.onlyUserId) eventMatch['results.userId'] = options.onlyUserId;
     if (options.userIds) eventMatch['results.userId'] = _.in(options.userIds);

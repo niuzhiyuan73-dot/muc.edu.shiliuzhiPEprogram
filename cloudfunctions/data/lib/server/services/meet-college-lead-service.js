@@ -39,7 +39,7 @@ const {
 } = require('../../shared/utils/meet-scope.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const {
-  canManageMeet,
+  isSchoolOrPlatformAdmin,
   canLeadCollegeMeet,
   findCollegeLeadDoc,
   isActiveCollegeLead,
@@ -228,7 +228,7 @@ async function grantMeetCollegeLead(payload = {}, ctx) {
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
-    const isAdmin = canManageMeet(fresh);
+    const isAdmin = isSchoolOrPlatformAdmin(fresh);
 
     const actorLead = isAdmin
       ? null
@@ -461,7 +461,7 @@ async function revokeMeetCollegeLead(payload = {}, ctx) {
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
-    const isAdmin = canManageMeet(fresh);
+    const isAdmin = isSchoolOrPlatformAdmin(fresh);
 
     const actorLead = isAdmin
       ? null
@@ -944,7 +944,7 @@ async function cancelMeetCollegeDirectorTransfer(payload = {}, ctx) {
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
-    const isAdmin = canManageMeet(fresh);
+    const isAdmin = isSchoolOrPlatformAdmin(fresh);
     const collegeId = college.value;
     const legacyKey = meetCollegeLeadKey(fresh.schoolId, collegeId);
 
@@ -1001,7 +1001,7 @@ async function listMeetCollegeLeads(payload = {}, ctx) {
       scope: { schoolId: ctx.schoolId, meetId: ctx.meetId }, now: ctx.now,
     });
 
-  const isAdmin = canManageMeet(fresh);
+  const isAdmin = isSchoolOrPlatformAdmin(fresh);
   let restrictCollegeId = '';
   const requestedCollege = String((payload && payload.collegeId) || '').trim();
   if (!isAdmin) {

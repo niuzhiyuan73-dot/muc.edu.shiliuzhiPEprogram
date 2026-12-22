@@ -211,3 +211,58 @@ test('前端结构与入口：app.json 分包注册、协会入口、首页与�
     assert.ok(fs.existsSync(file), `缺少 ${file}`);
   }
 });
+
+test('P0-4 回归：college-hub 真实实例化走 identity.forMeet 门面并正确读取 session.account.collegeId', async () => {
+  const { loadPage, instantiate } = require('./helpers/page-harness.js');
+  const identity = require('../miniprogram/services/school-identity.js');
+  const space = require('../miniprogram/services/association-space.js');
+  const origIdentity = identity.forSchoolIdentity;
+  const origMeet = identity.forMeet;
+  const origSpace = space.forScope;
+  let meetQuery = null;
+  identity.forSchoolIdentity = () => ({
+    getSchoolIdentitySession: async () => ({
+      ok: true,
+      account: { collegeId: 'c1' },
+      collegeName: '信息工程学院',
+    }),
+  });
+  identity.forMeet = () => ({
+    listSportsMeets: async (q) => {
+      meetQuery = q;
+      return {
+        ok: true,
+        items: [{ meetId: 'mt_1', name: '信工院运会', statusLabel: '报名中' }],
+        permissions: { canCreate: true, canHostCollegeId: 'c1' },
+      };
+    },
+  });
+  space.forScope = () => ({
+    listSchoolEvents: async () => ({
+      ok: true,
+      events: [{ eventId: 'ev_1', title: '信工单打赛', statusLabel: '报名中', hostCollegeName: '信息工程学院' }],
+      canPublishCollege: true,
+      canHostCollegeId: '',
+    }),
+    listTeamEvents: async () => ({ ok: true, events: [] }),
+  });
+  try {
+    const cfg = loadPage('college-hub');
+    const page = instantiate(cfg);
+    await page.onLoad({ projectId: 'pkb' });
+    assert.equal(page.data.loading, false);
+    assert.equal(page.data.error, '');
+    assert.equal(page.data.myCollegeId, 'c1');
+    assert.equal(page.data.myCollegeName, '信息工程学院');
+    assert.equal(page.data.scopeMode, 'mine');
+    assert.equal(meetQuery && meetQuery.hostCollegeId, 'c1');
+    assert.equal(page.data.meets.length, 1);
+    assert.equal(page.data.events.length, 1);
+    assert.equal(page.data.canCreateMeet, true);
+    assert.equal(page.data.canCreateEvent, true);
+  } finally {
+    identity.forSchoolIdentity = origIdentity;
+    identity.forMeet = origMeet;
+    space.forScope = origSpace;
+  }
+});

@@ -881,6 +881,7 @@ function scopedMatchDoc(draft, ctx, action, eventDoc = null) {
       rated: false,
       hostScope: eventDoc.hostScope || EVENT_HOST_SCOPE.COLLEGE,
       hostCollegeId: eventDoc.hostCollegeId || '',
+      visibility: eventDoc.visibility || EVENT_VISIBILITY.SCHOOL,
     } : {}),
   };
 }

@@ -21,13 +21,14 @@
  */
 
 const {
-  MEET_STATUS, MEET_ENTRY_STATUS, meetSessionKey, meetJudgeKey, listAliveEvents,
+  MEET_STATUS, MEET_ENTRY_STATUS, meetSessionKey, meetJudgeKey, listAliveEvents, isCollegeMeet,
 } = require('../../shared/utils/meet-scope.js');
 const { schoolMemberKey, SCHOOL_MEMBER_STATUS } = require('../../shared/utils/school.js');
 const { MEET_SCORE_TYPE, getTemplate, HEAT_MODE } = require('../../shared/services/meet-event-catalog.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const {
-  meetReadable, canManageMeet, isChiefJudge, findCollegeLeadDoc, isActiveCollegeDirector,
+  meetReadable, canManageMeet, canViewMeet, canHostCollegeMeet, isSchoolOrPlatformAdmin,
+  isChiefJudge, findCollegeLeadDoc, isActiveCollegeDirector,
 } = require('./meet-permission.js');
 const { loadColleges } = require('./college-directory.js');
 const { registrationStillOpen } = require('./meet-registration-service.js');
@@ -601,6 +602,11 @@ function roundRankOf(doc) {
 async function listMeetEventSessions(payload = {}, ctx) {
   if (ctx.meet?.status === 'deleted') return refused('运动会已删除');
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
+  const meet = ctx.meet || await ctx.repo.sportsMeets.getById(ctx.meetId);
+  if (!isAliveMeet(meet) || meet.schoolId !== ctx.schoolId) return refused('运动会不存在或已删除');
+  if (!canViewMeet(ctx, meet)) {
+    return refused(meet.status === MEET_STATUS.DRAFT ? '运动会尚未发布' : '该运动会仅限主办学院查看');
+  }
   const eventKey = String(payload.eventKey || '').trim();
   if (!eventKey) return refused('请指定项目组别');
   const scope = scopeOf(ctx);
@@ -748,6 +754,12 @@ async function startMeetEvent(payload = {}, ctx) {
 async function getMeetSchedule(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
   const isAdmin = canManageMeet(ctx);
+  if (ctx.meet) {
+    if (!isAliveMeet(ctx.meet) || ctx.meet.schoolId !== ctx.schoolId) return refused('运动会不存在或已删除');
+    if (!canViewMeet(ctx, ctx.meet)) {
+      return refused(ctx.meet.status === MEET_STATUS.DRAFT ? '运动会尚未发布' : '该运动会仅限主办学院查看');
+    }
+  }
   const scope = scopeOf(ctx);
 
   const [meet, events, sessions, assignments, entries] = await Promise.all([
@@ -759,7 +771,9 @@ async function getMeetSchedule(payload = {}, ctx) {
     ctx.repo.forMeet(scope).sportsMeetEntries.list(),
   ]);
   if (!isAliveMeet(meet) || meet.schoolId !== ctx.schoolId) return refused('运动会不存在或已删除');
-  if (meet.status === MEET_STATUS.DRAFT && !isAdmin) return refused('运动会尚未发布');
+  if (!canViewMeet(ctx, meet)) {
+    return refused(meet.status === MEET_STATUS.DRAFT ? '运动会尚未发布' : '该运动会仅限主办学院查看');
+  }
 
   const judgesOf = new Map();
   const sessionByKey = new Map(sessions.map((doc) => [doc._id, doc]));
@@ -907,17 +921,23 @@ async function getMyMeetJudgeTasks(payload = {}, ctx) {
  */
 async function listMeetJudgeCandidates(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
-  const isAdmin = canManageMeet(ctx);
+  const isAdmin = isSchoolOrPlatformAdmin(ctx);
   let restrictCollegeId = '';
   if (!isAdmin) {
-    const ownCollege = ctx.schoolMember && ctx.schoolMember.collegeId ? ctx.schoolMember.collegeId : '';
-    const lead = ownCollege
-      ? await findCollegeLeadDoc(ctx.repo.sportsMeetCollegeLeads, ctx.schoolId, ownCollege, ctx.actorId, { parallel: true })
-      : null;
-    if (!isActiveCollegeDirector(ctx, lead, ownCollege)) {
-      return refused('只有校级管理员及以上可以指派裁判');
+    const meet = ctx.meet || await ctx.repo.sportsMeets.getById(ctx.meetId);
+    if (isAliveMeet(meet) && meet.schoolId === ctx.schoolId && isCollegeMeet(meet) && meet.hostCollegeId
+      && canHostCollegeMeet(ctx, ctx.hostCollegeLead, meet.hostCollegeId)) {
+      restrictCollegeId = meet.hostCollegeId;
+    } else {
+      const ownCollege = ctx.schoolMember && ctx.schoolMember.collegeId ? ctx.schoolMember.collegeId : '';
+      const lead = ownCollege
+        ? await findCollegeLeadDoc(ctx.repo.sportsMeetCollegeLeads, ctx.schoolId, ownCollege, ctx.actorId, { parallel: true })
+        : null;
+      if (!isActiveCollegeDirector(ctx, lead, ownCollege)) {
+        return refused('只有校级管理员及以上可以指派裁判');
+      }
+      restrictCollegeId = ownCollege;
     }
-    restrictCollegeId = ownCollege;
   }
 
   const keyword = String(payload.keyword || '').trim();

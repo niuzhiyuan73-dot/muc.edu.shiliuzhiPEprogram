@@ -579,3 +579,17 @@ test('云端积分页与个人名次均使用绑定协会，忽略参数覆盖',
     assert.match(JSON.stringify(calls), /"association":"pkb"/);
   }
 });
+
+test('P0-3 回归：云端积分聚合 eventMatch 排除院级赛事与禁用积分赛事，且不含裸 Mongo 操作符', async () => {
+  for (const [name, fn] of [
+    ['readPointsPage', (db, command) => readPointsPage(db, command, scope, { season: { version: 1, pointsSettledVersion: -1 } })],
+    ['readPointsByUsers', (db, command) => readPointsByUsers(db, command, scope, { userIds: ['u1'], season: { version: 1, pointsSettledVersion: -1 } })],
+  ]) {
+    const { db, command, calls } = recordingDb();
+    await fn(db, command);
+    assertNoRawMongoOperators(calls);
+    const serialized = JSON.stringify(calls);
+    assert.match(serialized, /"hostScope":\{"cmd":"neq","args":\["college"\]\}/, `${name} 应排除 hostScope='college'`);
+    assert.match(serialized, /"pointsEnabled":\{"cmd":"neq","args":\[false\]\}/, `${name} 应排除 pointsEnabled=false`);
+  }
+});

@@ -27,7 +27,7 @@ const {
   resolveAssociationConfig,
 } = require('../../shared/associations/custom.js');
 const { freshMeetContext } = require('./meet-context.js');
-const { canManageMeet } = require('./meet-permission.js');
+const { isSchoolOrPlatformAdmin } = require('./meet-permission.js');
 const { checkUgcContent } = require('./ugc-safety.js');
 
 const ok = data => ({ ok: true, data });
@@ -137,14 +137,14 @@ async function listSchoolAssociations(payload = {}, ctx) {
   return ok({
     ok: true,
     associations: list,
-    canManageProjects: canManageMeet(ctx),
+    canManageProjects: isSchoolOrPlatformAdmin(ctx),
     message: '',
   });
 }
 
 async function createSchoolAssociation(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
-  if (!canManageMeet(ctx)) return ok(refused('只有校级管理员及以上可以创建项目'));
+  if (!isSchoolOrPlatformAdmin(ctx)) return ok(refused('只有校级管理员及以上可以创建项目'));
 
   const token = payload.requestId;
   if (typeof token !== 'string' || !REQUEST_ID_PATTERN.test(token)) {
@@ -193,7 +193,7 @@ async function createSchoolAssociation(payload = {}, ctx) {
 
   const result = await ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
-    if (!canManageMeet(fresh)) return refused('当前已无项目创建权限');
+    if (!isSchoolOrPlatformAdmin(fresh)) return refused('当前已无项目创建权限');
 
     const current = await tx.schoolAssociations.getById(key);
     if (current && current.schoolId === fresh.schoolId) {
@@ -263,7 +263,7 @@ async function createSchoolAssociation(payload = {}, ctx) {
 
 async function updateSchoolAssociation(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
-  if (!canManageMeet(ctx)) return ok(refused('只有校级管理员及以上可以编辑项目配置'));
+  if (!isSchoolOrPlatformAdmin(ctx)) return ok(refused('只有校级管理员及以上可以编辑项目配置'));
 
   const id = String(payload.association || payload.id || '').trim();
   if (!isValidAssociationId(id)) return ok(refused('项目标识无效'));
@@ -302,7 +302,7 @@ async function updateSchoolAssociation(payload = {}, ctx) {
 
   const result = await ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
-    if (!canManageMeet(fresh)) return refused('当前已无项目编辑权限');
+    if (!isSchoolOrPlatformAdmin(fresh)) return refused('当前已无项目编辑权限');
 
     const current = await tx.schoolAssociations.getById(key);
     const nowIso = iso(fresh.now);
@@ -410,7 +410,7 @@ async function updateSchoolAssociation(payload = {}, ctx) {
 
 async function setSchoolAssociationStatus(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
-  if (!canManageMeet(ctx)) return ok(refused('只有校级管理员及以上可以调整项目状态'));
+  if (!isSchoolOrPlatformAdmin(ctx)) return ok(refused('只有校级管理员及以上可以调整项目状态'));
 
   const id = String(payload.association || payload.id || '').trim();
   if (!isValidAssociationId(id)) return ok(refused('项目标识无效'));
@@ -427,7 +427,7 @@ async function setSchoolAssociationStatus(payload = {}, ctx) {
 
   const result = await ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
-    if (!canManageMeet(fresh)) return refused('当前已无项目状态管理权限');
+    if (!isSchoolOrPlatformAdmin(fresh)) return refused('当前已无项目状态管理权限');
 
     const current = await tx.schoolAssociations.getById(key);
     if (!builtin && (!current || current.schoolId !== fresh.schoolId)) {

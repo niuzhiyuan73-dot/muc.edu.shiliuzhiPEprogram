@@ -48,7 +48,7 @@ const { loadColleges } = require('./college-directory.js');
 const {
   updateMeetStandings, changedStandingCollegeCount, unchangedEvent, touchEvent, liveMeet, publishedRowsOf, isCurrentJudgeAssignment, canOfficiate,
 } = require('./meet-consistency.js');
-const { meetReadable, canManageMeet, canPublishMeetResult } = require('./meet-permission.js');
+const { meetReadable, canManageMeet, canViewMeet, canPublishMeetResult } = require('./meet-permission.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
 
 // DTO 补 ok:true，与其余三域同形（见 meet-service.js 的说明）。
@@ -966,7 +966,10 @@ async function publishMeetResults(payload = {}, ctx) {
 async function getPublishedResults(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
   const parent = ctx.meet || await ctx.repo.sportsMeets.getById(ctx.meetId);
-  if (!isAlive(parent) || parent.schoolId !== ctx.schoolId || (parent.status === 'draft' && !canManageMeet(ctx))) return refused('运动会不存在或尚未发布');
+  if (!isAlive(parent) || parent.schoolId !== ctx.schoolId) return refused('运动会不存在或已删除');
+  if (!canViewMeet(ctx, parent)) {
+    return refused(parent.status === 'draft' ? '运动会尚未发布' : '该运动会仅限主办学院查看');
+  }
   const scope = scopeOf(ctx);
   const eventKey = String(payload.eventKey || '').trim();
   if (!eventKey) return refused('请指定项目组别');
@@ -1060,6 +1063,12 @@ async function listMeetPublishedResults(payload = {}, ctx) {
   const scope = scopeOf(ctx);
   const metadataOnly = Boolean(payload.metadataOnly);
 
+  if (ctx.meet) {
+    if (!isAlive(ctx.meet) || ctx.meet.schoolId !== ctx.schoolId) return refused('运动会不存在或已删除');
+    if (!canViewMeet(ctx, ctx.meet)) {
+      return refused(ctx.meet.status === 'draft' ? '运动会尚未发布' : '该运动会仅限主办学院查看');
+    }
+  }
   const [meet, events, publications, sessions, scopeRows] = await Promise.all([
     ctx.meet ? Promise.resolve(ctx.meet) : ctx.repo.sportsMeets.getById(ctx.meetId),
     listAliveEvents(ctx.repo.forMeet(scope).sportsMeetEvents),
@@ -1067,7 +1076,10 @@ async function listMeetPublishedResults(payload = {}, ctx) {
     metadataOnly ? Promise.resolve([]) : ctx.repo.forMeet(scope).sportsMeetSessions.list(),
     metadataOnly ? Promise.resolve([]) : ctx.repo.forMeet(scope).sportsMeetColleges.list(),
   ]);
-  if (!isAlive(meet) || meet.schoolId !== ctx.schoolId || (meet.status === 'draft' && !canManageMeet(ctx))) return refused('运动会不存在或尚未发布');
+  if (!isAlive(meet) || meet.schoolId !== ctx.schoolId) return refused('运动会不存在或已删除');
+  if (!canViewMeet(ctx, meet)) {
+    return refused(meet.status === 'draft' ? '运动会尚未发布' : '该运动会仅限主办学院查看');
+  }
 
   const byEvent = new Map();
   for (const doc of publications) {
