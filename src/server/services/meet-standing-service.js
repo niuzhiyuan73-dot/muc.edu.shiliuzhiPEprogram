@@ -17,9 +17,11 @@
  */
 
 const {
-  meetReadable, canManageMeet,
+  meetReadable, canManageMeet, canViewMeet,
 } = require('./meet-permission.js');
-const { listAliveEvents } = require('../../shared/utils/meet-scope.js');
+const {
+  listAliveEvents, meetLevelOf, meetUnitModeOf, MEET_UNIT_MODE,
+} = require('../../shared/utils/meet-scope.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
 
 // DTO 补 ok:true，与其余三域同形（见 meet-service.js 的说明）。
@@ -55,6 +57,9 @@ async function getMeetStandings(payload = {}, ctx) {
   if (!meet || meet.schoolId !== ctx.schoolId || meet.status === 'deleted') {
     return refused('运动会不存在或已删除');
   }
+  if (!canViewMeet(ctx, meet)) {
+    return refused(meet.status === 'draft' ? '运动会尚未发布' : '该院级运动会仅限主办学院成员查看');
+  }
   const hasAwardees = Object.keys(awardeeCounts || {}).length > 0;
   const published = hasAwardees || (await scoped.sportsMeetPublications.countOfficial()) > 0;
 
@@ -66,7 +71,7 @@ async function getMeetStandings(payload = {}, ctx) {
   // 所以零分学院也会出现在榜上，且学院名是当届快照（改名不漂移）。
   const byCollege = new Map();
   for (const row of scope) {
-    if (!row || row.schoolId !== ctx.schoolId || row.meetId !== ctx.meetId) continue;
+    if (!row || row.schoolId !== ctx.schoolId || row.meetId !== ctx.meetId || row.active === false) continue;
     byCollege.set(row.collegeId, { total: 0, gold: 0, silver: 0, bronze: 0, updatedAt: '' });
   }
   for (const doc of standings) {
@@ -110,9 +115,14 @@ async function getMeetStandings(payload = {}, ctx) {
     ranked.push(row);
   });
 
+  const unitMode = meetUnitModeOf(meet);
   return ok({
     meetId: ctx.meetId,
     meetName: meet.name || '',
+    level: meetLevelOf(meet),
+    hostCollegeName: meet.hostCollegeName || '',
+    unitMode,
+    unitLabel: unitMode === MEET_UNIT_MODE.CUSTOM ? '班级 / 分队' : '学院',
     // 「有没有正式成绩」看正式发布记录，不看榜上行数；已有获奖学院时无需再多跑一次计数聚合。
     published,
     total: ranked.length,
@@ -140,6 +150,9 @@ async function getMyMeetHonors(payload = {}, ctx) {
   ]);
   if (!meet || meet.schoolId !== ctx.schoolId || meet.status === 'deleted') {
     return refused('运动会不存在或已删除');
+  }
+  if (!canViewMeet(ctx, meet)) {
+    return refused(meet.status === 'draft' ? '运动会尚未发布' : '该院级运动会仅限主办学院成员查看');
   }
 
   const offset = Math.max(0, Number(payload.offset) || 0);

@@ -20,6 +20,8 @@
  */
 
 const { schoolMemberKey, schoolRoleKey } = require('../../shared/utils/school.js');
+const { MEET_LEVEL } = require('../../shared/utils/meet-scope.js');
+const { findCollegeLeadDoc } = require('./meet-permission.js');
 const contextCache = require('./context-cache.js');
 
 /**
@@ -91,15 +93,39 @@ async function buildMeetContext({
   }
 
   const owned = (doc) => (doc && doc.schoolId === schoolId && doc.userId === resolvedActor._id ? doc : null);
+  const ownedMember = owned(member);
+  const ownedRole = owned(role);
+  const scopedMeet = meet && meet.schoolId === schoolId ? meet : null;
+  let hostCollegeLead = null;
+  const isHigherAdmin = Boolean(
+    resolvedActor && resolvedActor.platformStatus === 'active' && (
+      resolvedActor.platformRole === 'admin'
+      || (ownedRole && ownedRole.status === 'active' && ownedRole.role === 'admin'
+        && ownedMember && ownedMember.status === 'active' && resolvedActor.primarySchoolId === schoolId)
+    ),
+  );
+  if (!isHigherAdmin && scopedMeet && scopedMeet.level === MEET_LEVEL.COLLEGE && scopedMeet.hostCollegeId
+    && resolvedActor && resolvedActor.platformStatus === 'active'
+    && ownedMember && ownedMember.status === 'active' && ownedMember.collegeId === scopedMeet.hostCollegeId
+    && repo.sportsMeetCollegeLeads) {
+    hostCollegeLead = await findCollegeLeadDoc(
+      repo.sportsMeetCollegeLeads,
+      schoolId,
+      scopedMeet.hostCollegeId,
+      resolvedActor._id,
+      { parallel: !serial },
+    );
+  }
   const docs = {
     actor: resolvedActor,
     openId: openId || (resolvedActor && resolvedActor.openId) || '',
     actorId: resolvedActor ? resolvedActor._id : '',
     school: resolvedSchool,
-    schoolMember: owned(member),
-    schoolRole: owned(role),
+    schoolMember: ownedMember,
+    schoolRole: ownedRole,
     // 不属于本届或不属于本校的记录一律当「不存在」，不让越界数据进入上下文。
-    meet: meet && meet.schoolId === schoolId ? meet : null,
+    meet: scopedMeet,
+    hostCollegeLead,
   };
   if (cacheable) contextCache.set(cacheKey, docs, readStartedAt);
   return Object.freeze({ repo, schoolId, meetId, now, ...docs });

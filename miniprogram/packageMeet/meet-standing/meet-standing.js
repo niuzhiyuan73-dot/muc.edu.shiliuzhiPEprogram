@@ -23,6 +23,8 @@ Page({
     schoolId: '',
     meetId: '',
     meetName: '',
+    unitLabel: '学院',
+    unitMode: 'college',
     canManage: false,
     published: false,
     board: [],
@@ -70,6 +72,8 @@ Page({
       this.update({
         loading: false,
         meetName: board.meetName || '',
+        unitLabel: board.unitLabel || '学院',
+        unitMode: board.unitMode || 'college',
         published: board.published,
         board: board.items,
       });

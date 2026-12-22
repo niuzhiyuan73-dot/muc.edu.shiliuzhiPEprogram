@@ -29,13 +29,15 @@ const { parseMeetTime } = require('./meet-time.js');
 
 const {
   MEET_STATUS, MEET_INTEREST_STATUS, MEET_ENTRY_STATUS, MEET_ENTRY_MAX_MEMBERS,
+  MEET_REGISTRATION_MODE, MEET_UNIT_MODE, isCollegeMeet, meetRegistrationModeOf, meetUnitModeOf,
   meetEventKey, meetInterestKey, meetEntryKey, meetQuotaKey, meetClaimKey,
   meetParticipantCounterKey, meetCollegeKey, listAliveEvents, meetEntrySlot,
 } = require('../../shared/utils/meet-scope.js');
 const { schoolMemberKey, collegeKey, SCHOOL_MEMBER_STATUS } = require('../../shared/utils/school.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const {
-  meetReadable, canManageMeet, canPublishMeetResult, canLeadCollegeMeet,
+  meetReadable, canManageMeet, canViewMeet, isLocalActiveMember,
+  canPublishMeetResult, canLeadCollegeMeet,
   findCollegeLeadDoc, isActiveCollegeDirector,
 } = require('./meet-permission.js');
 const { normalizeCollegeLeadScopes } = require('../../shared/utils/meet-scope.js');
@@ -359,6 +361,14 @@ async function submitMeetInterest(payload = {}, ctx) {
     if (!meet || meet.schoolId !== fresh.schoolId || meet.status === MEET_STATUS.DELETED) {
       return refused('运动会不存在或已删除');
     }
+    if (isCollegeMeet(meet)) {
+      if (meetRegistrationModeOf(meet) !== MEET_REGISTRATION_MODE.COLLEGE_LEAD) {
+        return refused('该院级运动会采用自助报名，请直接提交报名');
+      }
+      if (!fresh.schoolMember || fresh.schoolMember.collegeId !== meet.hostCollegeId) {
+        return refused('仅主办学院成员可报名本院运动会');
+      }
+    }
     const window = registrationWindow(meet, fresh.now);
     if (!window.open) return refused('当前不在报名时间内');
 
@@ -443,6 +453,7 @@ async function withdrawMeetInterest(payload = {}, ctx) {
 async function getMyMeetParticipation(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId || !ctx.actorId) return refused('请先登录');
   if (!liveMeet(ctx)) return refused('运动会不存在或已删除');
+  if (!canViewMeet(ctx, ctx.meet)) return refused('该院级运动会仅限主办学院成员查看');
 
   const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
   const scoped = ctx.repo.forMeet(scope);
@@ -477,6 +488,8 @@ async function getMyMeetParticipation(payload = {}, ctx) {
       ...describe(doc.eventKey),
       status: doc.status,
       collegeId: doc.collegeId,
+      unitId: doc.collegeId,
+      selfRegistered: Boolean(doc.selfRegistered),
     }));
 
   return ok({ interests: mine, entries: joined });
@@ -1024,10 +1037,226 @@ async function listMeetEntries(payload = {}, ctx) {
   return ok({ total, offset, limit, hasMore, nextOffset: hasMore ? offset + page.length : null, items: page });
 }
 
+/** 学生在院级运动会上自助报名（self_direct 直接生效 / self_review 进入待审）。 */
+async function submitMeetSelfEntry(payload = {}, ctx) {
+  if (!meetReadable(ctx) || !ctx.meetId || !ctx.actorId) return refused('请先登录');
+  if (!isLocalActiveMember(ctx)) return refused('请先完善本校在册身份后再报名');
+  const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
+  const preMeet = ctx.meet || await ctx.repo.sportsMeets.getById(ctx.meetId);
+  if (!preMeet || preMeet.schoolId !== ctx.schoolId || preMeet.status === MEET_STATUS.DELETED) {
+    return refused('运动会不存在或已删除');
+  }
+  if (!isCollegeMeet(preMeet)) return refused('校级运动会请先提交参赛意向，由学院统一选拔');
+  const preMode = meetRegistrationModeOf(preMeet);
+  if (preMode === MEET_REGISTRATION_MODE.COLLEGE_LEAD) {
+    return refused('本院运动会采用统一选拔，请先提交参赛意向');
+  }
+  if (!ctx.schoolMember.collegeId || ctx.schoolMember.collegeId !== preMeet.hostCollegeId) {
+    return refused('仅主办学院成员可报名本院运动会');
+  }
+
+  const preEvent = await loadEvent(ctx.repo.forMeet(scope), ctx, payload.eventKey);
+  if (!preEvent.ok) return refused(preEvent.message);
+  const userIds = preEvent.doc.entryForm === 'single'
+    ? [ctx.actorId]
+    : [...new Set([
+      ctx.actorId,
+      ...(Array.isArray(payload.teammateIds) ? payload.teammateIds.map((id) => String(id).trim()).filter(Boolean) : []),
+    ])];
+  if (userIds.length > MEET_ENTRY_MAX_MEMBERS) {
+    return refused(`单条名单最多 ${MEET_ENTRY_MAX_MEMBERS} 人`);
+  }
+  const snapshot = await registrationSnapshot(ctx, preEvent.doc, userIds);
+
+  return ctx.repo.transaction(async (tx) => {
+    const fresh = await freshMeetContext(tx, ctx);
+    const meet = fresh.meet;
+    if (!meet || meet.schoolId !== fresh.schoolId || meet.status === MEET_STATUS.DELETED) {
+      return refused('运动会不存在或已删除');
+    }
+    if (!isCollegeMeet(meet)) return refused('校级运动会请走参赛意向流程');
+    const regMode = meetRegistrationModeOf(meet);
+    if (regMode === MEET_REGISTRATION_MODE.COLLEGE_LEAD) {
+      return refused('本院运动会采用统一选拔，请先提交参赛意向');
+    }
+    if (!registrationWindow(meet, fresh.now).open) return refused('当前不在报名时间内');
+    if (!isLocalActiveMember(fresh) || fresh.schoolMember.collegeId !== meet.hostCollegeId) {
+      return refused('仅主办学院成员可报名本院运动会');
+    }
+
+    const event = await loadEvent(tx, fresh, payload.eventKey);
+    if (!event.ok) return refused(event.message);
+    if (event.doc.entriesLocked) return refused('该项目已录分或发布，不能新增报名');
+    if (event.doc.heatDraw || event.doc.bracket) return refused('该项目已经抽签，报名已截止');
+    if (Number(event.doc.revision || 0) !== Number(preEvent.doc.revision || 0)
+      || Number(meet.entriesRevision || 0) !== snapshot.entriesRevision) {
+      return refused('报名状态已变化，请刷新后重试');
+    }
+    if (Number((fresh.school && fresh.school.rosterRevision) || 0) !== snapshot.rosterRevision) {
+      return refused('名单成员资格已变化，请刷新后重试');
+    }
+
+    const expected = event.doc.entryForm === 'single' ? 1 : Number(event.doc.members || 0);
+    if (expected > 0 && userIds.length !== expected) {
+      return refused(`该项目每组需 ${expected} 人，当前选了 ${userIds.length} 人`);
+    }
+
+    const unitMode = meetUnitModeOf(meet);
+    let unitId = meet.hostCollegeId;
+    if (unitMode === MEET_UNIT_MODE.CUSTOM) {
+      unitId = String(payload.unitId || '').trim();
+      if (!unitId) return refused('请选择所属班级/分队');
+      const unitDoc = await tx.sportsMeetColleges.getById(meetCollegeKey(fresh.meetId, unitId));
+      if (!unitDoc || unitDoc.schoolId !== fresh.schoolId || unitDoc.meetId !== fresh.meetId || unitDoc.active === false) {
+        return refused('所选班级/分队不存在或已停用');
+      }
+    }
+
+    const requiredGender = event.doc.group === 'male' ? GENDER.MALE
+      : event.doc.group === 'female' ? GENDER.FEMALE : null;
+    for (const userId of userIds) {
+      const member = snapshot.membersByUserId.get(userId);
+      const user = snapshot.usersById.get(userId);
+      if (!member || member.status !== SCHOOL_MEMBER_STATUS.ACTIVE) return refused('名单包含非本校在册学生');
+      if (!user || user.platformStatus !== 'active' || user.primarySchoolId !== fresh.schoolId) {
+        return refused('名单包含账号已停用或已转校的学生');
+      }
+      if (member.collegeId !== meet.hostCollegeId) return refused('仅主办学院成员可报名本院运动会');
+      if (requiredGender && user.gender !== requiredGender) {
+        return refused(`该项目为${event.doc.group === 'male' ? '男子' : '女子'}组，性别不符或尚未完善性别`);
+      }
+      const claim = snapshot.byKey.get(meetClaimKey(fresh.meetId, event.doc._id, userId));
+      if (claim?.status === 'active') return refused('你或队友已报名本项目');
+    }
+
+    const quota = await quotaOf(tx, fresh.meetId, event.doc._id, unitId);
+    const cap = Number(event.doc.perCollegeLimit || 0);
+    if (cap > 0 && quota.used + quota.pending >= cap) {
+      return refused('该单位本项目名额已满');
+    }
+
+    const countsPersonal = countsTowardPersonalQuota(event.doc.entryForm);
+    const counters = new Map();
+    if (countsPersonal) {
+      const cancelledKeys = snapshot.cancelled;
+      const cancelledNow = Array.isArray(meet.cancelledPersonalEvents) ? meet.cancelledPersonalEvents : [];
+      if (cancelledNow.length !== cancelledKeys.length
+        || cancelledNow.some((k, idx) => k !== cancelledKeys[idx])) {
+        return refused('项目取消状态已变化，请重试报名');
+      }
+      for (const userId of userIds) {
+        const doc = snapshot.byKey.get(meetParticipantCounterKey(fresh.meetId, userId));
+        const counter = { personal: Number(doc?.personal || 0), team: Number(doc?.team || 0) };
+        counters.set(userId, counter);
+        if (counter.personal - (snapshot.cancelledUses.get(userId) || 0) >= PERSONAL_LIMIT) {
+          return refused(`名单中有学生已达到个人项目 ${PERSONAL_LIMIT} 项上限`);
+        }
+      }
+    }
+
+    let serial = Math.max(Number(quota.doc && quota.doc.lastSlot || 0), quota.used + quota.pending) + 1;
+    let slot = meetEntrySlot(event.doc.entryForm, serial);
+    let key = meetEntryKey(fresh.meetId, event.doc._id, unitId, slot);
+    for (let probes = 0; await tx.sportsMeetEntries.getById(key); probes += 1) {
+      if (probes >= SLOT_PROBE_MAX) {
+        return refused(`该单位本项目报名序号已排满（连续 ${SLOT_PROBE_MAX} 个），请联系主办方处理`);
+      }
+      serial += 1;
+      slot = meetEntrySlot(event.doc.entryForm, serial);
+      key = meetEntryKey(fresh.meetId, event.doc._id, unitId, slot);
+    }
+
+    const now = toIso(fresh.now);
+    const directApproved = regMode === MEET_REGISTRATION_MODE.SELF_DIRECT;
+    const entry = {
+      _id: key,
+      schoolId: fresh.schoolId,
+      meetId: fresh.meetId,
+      eventKey: event.doc._id,
+      collegeId: unitId,
+      hostCollegeId: meet.hostCollegeId,
+      slot,
+      userIds,
+      members: userIds.length,
+      status: directApproved ? MEET_ENTRY_STATUS.APPROVED : MEET_ENTRY_STATUS.PENDING_REVIEW,
+      selfRegistered: true,
+      submittedBy: fresh.actorId,
+      submittedByAdmin: false,
+      submittedAt: now,
+      reviewedBy: directApproved ? 'self_direct' : '',
+      reviewedAt: directApproved ? now : '',
+      rejectReason: '',
+      updatedAt: now,
+    };
+
+    await touchEvent(tx, event.doc._id, { bumpEntries: true });
+    await tx.sportsMeetEntries.set(key, entry);
+    await tx.sportsMeetQuotaUsage.set(meetQuotaKey(fresh.meetId, event.doc._id, unitId), {
+      schoolId: fresh.schoolId, meetId: fresh.meetId, eventKey: event.doc._id, collegeId: unitId,
+      used: quota.used + (directApproved ? 1 : 0),
+      pending: quota.pending + (directApproved ? 0 : 1),
+      lastSlot: serial,
+      updatedAt: now,
+    });
+    for (const userId of userIds) {
+      await tx.sportsMeetParticipantClaims.set(meetClaimKey(fresh.meetId, event.doc._id, userId), {
+        kind: 'claim', schoolId: fresh.schoolId, meetId: fresh.meetId, eventKey: event.doc._id,
+        userId, entryKey: key, collegeId: unitId, status: 'active', updatedAt: now,
+      });
+      if (countsPersonal) {
+        const counter = counters.get(userId);
+        await tx.sportsMeetParticipantClaims.set(meetParticipantCounterKey(fresh.meetId, userId), {
+          kind: 'counter', schoolId: fresh.schoolId, meetId: fresh.meetId, userId,
+          personal: counter.personal + 1, team: counter.team, updatedAt: now,
+        });
+      }
+    }
+    if (unitMode === MEET_UNIT_MODE.NONE) {
+      await touchCollegeScope(tx, {
+        schoolId: fresh.schoolId, meetId: fresh.meetId, collegeId: unitId, now,
+      });
+    }
+    return ok({ entry, unitId, directApproved });
+  });
+}
+
+/** 学生撤回自己的院级运动会自助报名。 */
+async function withdrawMeetSelfEntry(payload = {}, ctx) {
+  if (!meetReadable(ctx) || !ctx.meetId || !ctx.actorId) return refused('请先登录');
+  const key = String(payload.entryKey || '').trim();
+  if (!key) return refused('请指定要撤回的报名');
+
+  return ctx.repo.transaction(async (tx) => {
+    const fresh = await freshMeetContext(tx, ctx);
+    const entry = await tx.sportsMeetEntries.getById(key);
+    if (!entry || entry.meetId !== fresh.meetId || entry.schoolId !== fresh.schoolId) {
+      return refused('报名记录不存在或不属于本届运动会');
+    }
+    if (!entry.selfRegistered) return refused('非自助报名记录请由学院部长撤回');
+    if (!isLiveEntry(entry)) return refused('该报名已撤回或驳回');
+    const isOwner = entry.submittedBy === fresh.actorId
+      || (Array.isArray(entry.userIds) && entry.userIds.includes(fresh.actorId));
+    if (!isOwner) return refused('只能撤回本人的报名');
+
+    const event = await tx.sportsMeetEvents.getById(entry.eventKey);
+    if (!event || event.status === 'deleted') return refused('该项目已取消');
+    if (event.entriesLocked && entry.status === MEET_ENTRY_STATUS.APPROVED) {
+      return refused('该项目已录分或发布，不能撤回报名');
+    }
+    if (event.heatDraw || event.bracket) return refused('该项目已抽签，不能撤回报名');
+    if (!registrationWindow(fresh.meet, fresh.now).open) return refused('当前不在报名时间内');
+
+    await releaseEntry(tx, fresh, entry, MEET_ENTRY_STATUS.WITHDRAWN);
+    return ok({ entryKey: key });
+  });
+}
+
 module.exports = {
   registrationWindow, registrationStillOpen,
   submitMeetInterest,
   withdrawMeetInterest,
+  submitMeetSelfEntry,
+  withdrawMeetSelfEntry,
   getMyMeetParticipation,
   listMeetCollegeEvents,
   getMeetApplicantPool,

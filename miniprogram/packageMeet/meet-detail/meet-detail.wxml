@@ -22,6 +22,7 @@
     <view class="card meet-head">
       <view class="meet-name">{{meet.name}}</view>
       <view wx:if="{{canManage || !meet.isDraft}}" class="meet-status meet-status-{{meet.status}}">{{meet.statusLabel}}</view>
+      <view class="meet-meta">{{meet.level === 'college' ? ('院级 · ' + (meet.hostCollegeName || meet.hostCollegeId)) : '校级运动会'}}</view>
       <view class="meet-meta">{{meet.startDate}} 至 {{meet.endDate}}</view>
       <view wx:if="{{meet.location}}" class="meet-meta">地点：{{meet.location}}</view>
       <view class="meet-meta">项目组别：{{meet.eventCount}} 项</view>
@@ -34,6 +35,15 @@
     </view>
 
     <view class="meet-section-title">项目清单</view>
+    <view wx:if="{{isCollegeSelfReg && isRegistration && canSelfRegister && meet.unitMode === 'custom' && units.length > 0}}" class="card meet-head">
+      <view class="meet-field">
+        <text class="meet-label">所属班级/分队</text>
+        <picker range="{{units}}" range-key="name" value="{{unitIndex}}" bindchange="onUnitChange">
+          <view class="meet-value">{{units[unitIndex].name}}</view>
+        </picker>
+      </view>
+    </view>
+    <view wx:elif="{{isCollegeSelfReg && isRegistration && !canSelfRegister}}" class="meet-section-hint">仅主办学院成员可报名本院运动会</view>
     <view wx:if="{{!isDraft && (!meet || meet.status !== 'registration')}}" class="meet-section-hint">点项目查看该项目的成绩</view>
     <view wx:if="{{events.length === 0}}" class="empty-state">
       <view class="empty-state-icon">📋</view>
@@ -66,30 +76,52 @@
         </view>
       </view>
       <view class="meet-event-side">
-        <view class="meet-event-limit">每院 {{item.limitUnlimited ? '不限' : item.perCollegeLimit}}{{item.entryForm === 'single' ? '人' : item.entryForm === 'team' ? '队' : '组'}}</view>
+        <view class="meet-event-limit">{{isCollegeSelfReg ? (meet.unitMode === 'custom' ? '每班 ' : '限额 ') : '每院 '}}{{item.limitUnlimited ? '不限' : item.perCollegeLimit}}{{item.entryForm === 'single' ? '人' : item.entryForm === 'team' ? '队' : '组'}}</view>
         <view class="meet-event-members" wx:if="{{item.membersUnlimited}}">每组人数不限</view>
         <view class="meet-event-members" wx:elif="{{item.members > 1}}">每组 {{item.members}} 人</view>
         <button wx:if="{{canManage && !isDraft}}" class="btn btn-ghost meet-danger"
           data-event-key="{{item.eventKey}}" catchtap="onCancelEvent" disabled="{{busy}}">取消项目</button>
-        <!-- 学生报名：意向不占名额；已入选后不能再撤（D10／D19）。
-             用 catchtap 阻止冒泡，否则点报名会同时打开成绩弹层 -->
-        <view wx:if="{{item.myEntryStatus === 'approved'}}" class="meet-event-state">已在正式名单</view>
+        <!-- 学生报名：院级自助报名走 submitMeetSelfEntry / withdrawMeetSelfEntry；校级仍走意向 -->
+        <view
+          wx:if="{{item.myEntryStatus === 'approved' && item.myEntrySelfRegistered && isRegistration}}"
+          class="meet-event-btn is-pending"
+          data-entry-key="{{item.myEntryKey}}"
+          catchtap="onWithdrawSelfEntry"
+        >已报名 · 撤回</view>
+        <view wx:elif="{{item.myEntryStatus === 'approved'}}" class="meet-event-state">已在正式名单</view>
+        <view
+          wx:elif="{{item.myEntryStatus === 'pending_review' && item.myEntrySelfRegistered && isRegistration}}"
+          class="meet-event-btn is-pending"
+          data-entry-key="{{item.myEntryKey}}"
+          catchtap="onWithdrawSelfEntry"
+        >待审核 · 撤回</view>
         <view wx:elif="{{item.myEntryStatus === 'pending_review'}}" class="meet-event-state">名单待学校审核</view>
         <view wx:elif="{{item.myEntryStatus === 'rejected' && !isRegistration}}" class="meet-event-state">名单已退回</view>
         <block wx:elif="{{isRegistration}}">
-          <view
-            wx:if="{{item.myInterestStatus === 'pending'}}"
-            class="meet-event-btn is-pending"
-            data-event-key="{{item.eventKey}}"
-            catchtap="onWithdrawInterest"
-          >已报名 · 撤回</view>
-          <view wx:elif="{{item.drawn}}" class="meet-event-state">已抽签</view>
-          <view
-            wx:else
-            class="meet-event-btn"
-            data-event-key="{{item.eventKey}}"
-            catchtap="onInterest"
-          >我要报名</view>
+          <block wx:if="{{isCollegeSelfReg}}">
+            <view wx:if="{{item.drawn}}" class="meet-event-state">已抽签</view>
+            <view
+              wx:elif="{{canSelfRegister}}"
+              class="meet-event-btn"
+              data-event-key="{{item.eventKey}}"
+              catchtap="onSelfEntry"
+            >立即报名</view>
+          </block>
+          <block wx:else>
+            <view
+              wx:if="{{item.myInterestStatus === 'pending'}}"
+              class="meet-event-btn is-pending"
+              data-event-key="{{item.eventKey}}"
+              catchtap="onWithdrawInterest"
+            >已报名 · 撤回</view>
+            <view wx:elif="{{item.drawn}}" class="meet-event-state">已抽签</view>
+            <view
+              wx:else
+              class="meet-event-btn"
+              data-event-key="{{item.eventKey}}"
+              catchtap="onInterest"
+            >我要报名</view>
+          </block>
         </block>
       </view>
     </view>

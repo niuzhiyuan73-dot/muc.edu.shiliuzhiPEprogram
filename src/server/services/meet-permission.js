@@ -24,6 +24,7 @@ const {
 } = require('../../shared/utils/school.js');
 const {
   MEET_COLLEGE_LEAD_STATUS, COLLEGE_LEAD_SCOPE, COLLEGE_LEAD_ROLE,
+  MEET_STATUS, MEET_VISIBILITY, isCollegeMeet, meetVisibilityOf,
   hasCollegeLeadScope, normalizeCollegeLeadRole,
   isCollegeLeadDoc, isCollegeDirector, meetCollegeLeadKey,
 } = require('../../shared/utils/meet-scope.js');
@@ -58,9 +59,30 @@ function meetReadable(ctx) {
   return Boolean(isActiveActor(ctx) && ctx.school && ctx.school.status === 'active');
 }
 
-/** 能不能发起 / 配置 / 删除运动会、任命总裁判：校级管理员及以上。 */
+/** 能不能发起 / 配置 / 删除运动会、任命总裁判：校级管理员及以上；院级运动会同时放行持有 college_host 的主办学院部长/协管。 */
 function canManageMeet(ctx) {
-  return meetReadable(ctx) && (isPlatformAdminCtx(ctx) || isSchoolAdminCtx(ctx));
+  if (!meetReadable(ctx)) return false;
+  if (isPlatformAdminCtx(ctx) || isSchoolAdminCtx(ctx)) return true;
+  if (ctx && ctx.meet && ctx.meet.schoolId === ctx.schoolId
+    && isCollegeMeet(ctx.meet) && ctx.meet.hostCollegeId) {
+    return canHostCollegeMeet(ctx, ctx.hostCollegeLead, ctx.meet.hostCollegeId);
+  }
+  return false;
+}
+
+/** 能不能查看某届运动会（草稿只给管理者，college_only 只给主办学院与校级管理员及以上）。 */
+function canViewMeet(ctx, meet, hostCollegeLead = null) {
+  if (!meetReadable(ctx) || !meet || meet.schoolId !== ctx.schoolId || meet.status === MEET_STATUS.DELETED) return false;
+  if (isPlatformAdminCtx(ctx) || isSchoolAdminCtx(ctx)) return true;
+  if (isCollegeMeet(meet) && meet.hostCollegeId) {
+    const isHost = canHostCollegeMeet(ctx, hostCollegeLead || ctx.hostCollegeLead, meet.hostCollegeId);
+    if (meet.status === MEET_STATUS.DRAFT) return isHost;
+    if (meetVisibilityOf(meet) === MEET_VISIBILITY.COLLEGE_ONLY) {
+      return isHost || (isLocalActiveMember(ctx) && ctx.schoolMember.collegeId === meet.hostCollegeId);
+    }
+    return true;
+  }
+  return meet.status !== MEET_STATUS.DRAFT;
 }
 
 /**
@@ -139,7 +161,7 @@ function canManageCollegeAssistants(ctx, leadDoc, collegeId) {
 
 /** 能不能发起/管理该学院的院级运动会：校级管理员及以上，或持有 college_host 的本院部长/协管。 */
 function canHostCollegeMeet(ctx, leadDoc, collegeId) {
-  if (canManageMeet(ctx)) return true;
+  if (meetReadable(ctx) && (isPlatformAdminCtx(ctx) || isSchoolAdminCtx(ctx))) return true;
   if (!isLocalActiveMember(ctx) || !collegeId) return false;
   if (!isActiveCollegeLead(leadDoc)) return false;
   return leadDoc.schoolId === ctx.schoolId
@@ -214,6 +236,7 @@ module.exports = {
   isSchoolAdminCtx,
   meetReadable,
   canManageMeet,
+  canViewMeet,
   findCollegeLeadDoc,
   isActiveCollegeLead,
   isActiveMeetLead,

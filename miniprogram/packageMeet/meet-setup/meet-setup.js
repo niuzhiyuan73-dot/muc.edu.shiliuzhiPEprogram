@@ -29,6 +29,23 @@ const { meetEventKey, MEET_ENTRY_MAX_MEMBERS } = require('../../shared/utils/mee
 
 const GROUP_LABEL = { male: '男子', female: '女子', mixed: '混合' };
 const GROUP_ORDER = ['male', 'female', 'mixed'];
+const LEVEL_OPTIONS = [
+  { value: 'school', label: '校级运动会' },
+  { value: 'college', label: '院级运动会' },
+];
+const REG_MODE_OPTIONS = [
+  { value: 'self_direct', label: '学生直报（即报即过）' },
+  { value: 'self_review', label: '学生自报（需审核）' },
+  { value: 'college_lead', label: '学院统报选拔' },
+];
+const UNIT_MODE_OPTIONS = [
+  { value: 'custom', label: '自定义班级 / 分队' },
+  { value: 'none', label: '不分单位（仅个人/本院）' },
+];
+const VISIBILITY_OPTIONS = [
+  { value: 'school', label: '全校可见' },
+  { value: 'college_only', label: '仅主办学院可见' },
+];
 
 /** 限额单位：单人按人、团体按队、多人协作按组（4.2） */
 function unitOf(entryForm) {
@@ -76,6 +93,25 @@ Page({
     startDate: '',
     endDate: '',
     location: '',
+    // 院级运动会选项
+    canChooseLevel: true,
+    levelOptions: LEVEL_OPTIONS,
+    level: 'school',
+    levelIndex: 0,
+    hostCollegeId: '',
+    colleges: [],
+    collegeIndex: -1,
+    regModeOptions: REG_MODE_OPTIONS,
+    regModeIndex: 0,
+    registrationMode: 'self_direct',
+    unitModeOptions: UNIT_MODE_OPTIONS,
+    unitModeIndex: 0,
+    unitMode: 'custom',
+    visibilityOptions: VISIBILITY_OPTIONS,
+    visibilityIndex: 0,
+    visibility: 'school',
+    unitInput: '',
+    units: [],
 
     // 项目选择
     keyword: '',
@@ -103,6 +139,8 @@ Page({
     // 但保存时走 updateMeetDraft 而不是 createSportsMeet。
     const editBasics = String(options.step || '') === '1';
     const now = new Date();
+    const presetLevel = options.level === 'college' ? 'college' : 'school';
+    const presetHostCollegeId = String(options.hostCollegeId || '').trim();
     this.update({
       schoolId: options.schoolId || session.getSchoolId() || 'muc',
       meetId,
@@ -112,24 +150,78 @@ Page({
       year: String(now.getFullYear()),
       startDate: this.dateAfter(30),
       endDate: this.dateAfter(31),
+      level: presetLevel,
+      levelIndex: presetLevel === 'college' ? 1 : 0,
+      hostCollegeId: presetHostCollegeId,
+      canChooseLevel: !presetHostCollegeId,
     });
-    return (meetId && editBasics ? this.loadMeetBasics(meetId) : Promise.resolve())
+    return (meetId && editBasics ? this.loadMeetBasics(meetId) : (!meetId ? this.loadHostCapabilities(presetHostCollegeId) : Promise.resolve()))
       .then(() => this.loadTemplates());
+  },
+
+  async loadHostCapabilities(presetHostCollegeId) {
+    try {
+      const api = meet.forScope({ schoolId: this.data.schoolId });
+      const res = await api.listSportsMeets({ limit: 1 });
+      const canManageSchool = Boolean(res.permissions && res.permissions.canManage);
+      const canHostCollegeId = (res.permissions && res.permissions.canHostCollegeId) || '';
+      if (!canManageSchool && canHostCollegeId) {
+        this.update({ canChooseLevel: false, level: 'college', levelIndex: 1, hostCollegeId: canHostCollegeId });
+        return undefined;
+      }
+      if (canManageSchool) {
+        const colRes = await api.listMeetColleges({});
+        const colleges = colRes.items || [];
+        const collegeIndex = presetHostCollegeId
+          ? colleges.findIndex((c) => c.collegeId === presetHostCollegeId)
+          : (colleges.length ? 0 : -1);
+        this.update({
+          canChooseLevel: true,
+          colleges,
+          collegeIndex,
+          hostCollegeId: collegeIndex >= 0 ? colleges[collegeIndex].collegeId : presetHostCollegeId,
+        });
+      }
+    } catch (_err) {
+      // 探测失败不阻断表单
+    }
+    return undefined;
   },
 
   /** 改草稿时回填基本信息（名称 / 年份 / 起止 / 地点） */
   async loadMeetBasics(meetId) {
     try {
-      const result = await meet.forScope({ schoolId: this.data.schoolId, meetId }).getSportsMeet({ meetId });
+      const api = meet.forScope({ schoolId: this.data.schoolId, meetId });
+      const result = await api.getSportsMeet({ meetId });
       // 同一份详情既回填基本信息，也供项目回填复用，不再为「已配置项目」重复读一次。
       this.configuredPromise = Promise.resolve(result);
       const doc = result.meet || {};
+      const level = doc.level === 'college' ? 'college' : 'school';
+      const regModeIndex = Math.max(0, REG_MODE_OPTIONS.findIndex((o) => o.value === doc.registrationMode));
+      const unitModeIndex = Math.max(0, UNIT_MODE_OPTIONS.findIndex((o) => o.value === doc.unitMode));
+      const visibilityIndex = Math.max(0, VISIBILITY_OPTIONS.findIndex((o) => o.value === doc.visibility));
+      let units = [];
+      if (level === 'college' && doc.unitMode === 'custom') {
+        const uRes = await api.listMeetUnits({}).catch(() => ({ units: [] }));
+        units = uRes.units || [];
+      }
       this.update({
         name: doc.name || '',
         year: doc.year ? String(doc.year) : this.data.year,
         startDate: doc.startDate || this.data.startDate,
         endDate: doc.endDate || this.data.endDate,
         location: doc.location || '',
+        level,
+        levelIndex: level === 'college' ? 1 : 0,
+        hostCollegeId: doc.hostCollegeId || '',
+        canChooseLevel: false,
+        registrationMode: doc.registrationMode || 'self_direct',
+        regModeIndex,
+        unitMode: doc.unitMode || 'custom',
+        unitModeIndex,
+        visibility: doc.visibility || 'school',
+        visibilityIndex,
+        units,
       });
     } catch (err) {
       this.update({ error: (err && err.message) || '读取草稿失败' });
@@ -269,6 +361,59 @@ Page({
     this.update({ [field]: event.detail.value });
   },
 
+  onLevelChange(event) {
+    const index = Number(event.detail.value);
+    const opt = LEVEL_OPTIONS[index];
+    if (!opt) return;
+    this.update({ levelIndex: index, level: opt.value });
+  },
+
+  onHostCollegeChange(event) {
+    const index = Number(event.detail.value);
+    const col = this.data.colleges[index];
+    if (!col) return;
+    this.update({ collegeIndex: index, hostCollegeId: col.collegeId });
+  },
+
+  onRegModeChange(event) {
+    const index = Number(event.detail.value);
+    const opt = REG_MODE_OPTIONS[index];
+    if (opt) this.update({ regModeIndex: index, registrationMode: opt.value });
+  },
+
+  onUnitModeChange(event) {
+    const index = Number(event.detail.value);
+    const opt = UNIT_MODE_OPTIONS[index];
+    if (opt) this.update({ unitModeIndex: index, unitMode: opt.value });
+  },
+
+  onVisibilityChange(event) {
+    const index = Number(event.detail.value);
+    const opt = VISIBILITY_OPTIONS[index];
+    if (opt) this.update({ visibilityIndex: index, visibility: opt.value });
+  },
+
+  onUnitInput(event) {
+    this.update({ unitInput: event.detail.value });
+  },
+
+  onAddUnit() {
+    const name = String(this.data.unitInput || '').trim();
+    if (!name) return;
+    if (this.data.units.some((u) => u.name === name)) {
+      this.update({ error: `参赛单位「${name}」已存在` });
+      return;
+    }
+    this.update({ units: this.data.units.concat([{ name }]), unitInput: '', error: '' });
+  },
+
+  onRemoveUnit(event) {
+    const index = Number(event.currentTarget.dataset.index);
+    if (!Number.isInteger(index)) return;
+    const next = this.data.units.filter((_, i) => i !== index);
+    this.update({ units: next });
+  },
+
   async onNext() {
     if (this.data.busy) return undefined;
     this.update({ busy: true, error: '' });
@@ -277,18 +422,31 @@ Page({
       startDate: this.data.startDate,
       endDate: this.data.endDate,
       location: this.data.location,
+      ...(this.data.level === 'college' ? {
+        registrationMode: this.data.registrationMode,
+        unitMode: this.data.unitMode,
+        visibility: this.data.visibility,
+      } : {}),
     };
     try {
       // 改草稿：同一个向导第一步，保存口径不同（updateMeetDraft 只接受草稿期）
       if (this.data.meetId) {
-        await meet.forScope({ schoolId: this.data.schoolId, meetId: this.data.meetId })
-          .updateMeetDraft(basics);
+        const api = meet.forScope({ schoolId: this.data.schoolId, meetId: this.data.meetId });
+        await api.updateMeetDraft(basics);
+        if (this.data.level === 'college' && this.data.unitMode === 'custom' && this.data.units.length > 0) {
+          await api.saveMeetUnits({ units: this.data.units });
+        }
         this.update({ busy: false, step: 2, notice: '基本信息已保存' });
         return undefined;
       }
       const created = await meet.forScope({ schoolId: this.data.schoolId }).createSportsMeet({
         ...basics,
         year: Number(this.data.year),
+        level: this.data.level,
+        hostCollegeId: this.data.level === 'college' ? this.data.hostCollegeId : '',
+        ...(this.data.level === 'college' && this.data.unitMode === 'custom' && this.data.units.length > 0
+          ? { units: this.data.units }
+          : {}),
       });
       this.update({
         busy: false,

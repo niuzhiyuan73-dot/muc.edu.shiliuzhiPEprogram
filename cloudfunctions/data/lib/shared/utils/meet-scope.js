@@ -39,6 +39,62 @@ const MEET_COLLECTIONS = Object.freeze([
   'sportsMeetHonors',
 ]);
 
+/** 运动会级别：校级运动会（默认） / 院级运动会。 */
+const MEET_LEVEL = Object.freeze({
+  SCHOOL: 'school',
+  COLLEGE: 'college',
+});
+
+/** 报名模式：学院统报（校级默认）/ 学生直报 / 学生自报需审核。 */
+const MEET_REGISTRATION_MODE = Object.freeze({
+  COLLEGE_LEAD: 'college_lead',
+  SELF_DIRECT: 'self_direct',
+  SELF_REVIEW: 'self_review',
+});
+
+/** 参赛单位模式：全校学院 / 自定义班级分队 / 无单位（仅个人/本院）。 */
+const MEET_UNIT_MODE = Object.freeze({
+  COLLEGE: 'college',
+  CUSTOM: 'custom',
+  NONE: 'none',
+});
+
+/** 可见范围：全校可见 / 仅主办学院可见。 */
+const MEET_VISIBILITY = Object.freeze({
+  SCHOOL: 'school',
+  COLLEGE_ONLY: 'college_only',
+});
+
+/** 院级自定义单位（班级/分队）的数量与名称上限。 */
+const MEET_UNIT_MAX = 40;
+const MEET_UNIT_NAME_MAX = 24;
+
+function meetLevelOf(meet) {
+  return meet && meet.level === MEET_LEVEL.COLLEGE ? MEET_LEVEL.COLLEGE : MEET_LEVEL.SCHOOL;
+}
+
+function isCollegeMeet(meet) {
+  return meetLevelOf(meet) === MEET_LEVEL.COLLEGE;
+}
+
+function meetRegistrationModeOf(meet) {
+  if (!isCollegeMeet(meet)) return MEET_REGISTRATION_MODE.COLLEGE_LEAD;
+  const mode = meet && meet.registrationMode;
+  return Object.values(MEET_REGISTRATION_MODE).includes(mode) ? mode : MEET_REGISTRATION_MODE.SELF_DIRECT;
+}
+
+function meetUnitModeOf(meet) {
+  if (!isCollegeMeet(meet)) return MEET_UNIT_MODE.COLLEGE;
+  const mode = meet && meet.unitMode;
+  return Object.values(MEET_UNIT_MODE).includes(mode) ? mode : MEET_UNIT_MODE.CUSTOM;
+}
+
+function meetVisibilityOf(meet) {
+  if (!isCollegeMeet(meet)) return MEET_VISIBILITY.SCHOOL;
+  const visibility = meet && meet.visibility;
+  return Object.values(MEET_VISIBILITY).includes(visibility) ? visibility : MEET_VISIBILITY.SCHOOL;
+}
+
 /** 运动会状态机（发布/归档一律显式流转，不靠字段拼凑）。 */
 const MEET_STATUS = Object.freeze({
   DRAFT: 'draft',
@@ -413,6 +469,17 @@ function meetRequestScope(input = {}) {
 
 module.exports = {
   MEET_COLLECTIONS,
+  MEET_LEVEL,
+  MEET_REGISTRATION_MODE,
+  MEET_UNIT_MODE,
+  MEET_VISIBILITY,
+  MEET_UNIT_MAX,
+  MEET_UNIT_NAME_MAX,
+  meetLevelOf,
+  isCollegeMeet,
+  meetRegistrationModeOf,
+  meetUnitModeOf,
+  meetVisibilityOf,
   MEET_STATUS,
   MEET_INTEREST_STATUS,
   MEET_ENTRY_STATUS,

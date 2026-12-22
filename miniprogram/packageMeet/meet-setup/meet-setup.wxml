@@ -34,6 +34,49 @@
         <text class="meet-label">地点</text>
         <input class="meet-input" placeholder="如：学校田径场" value="{{location}}" data-field="location" bindinput="onFieldInput" />
       </view>
+      <view wx:if="{{canChooseLevel && !meetId}}" class="meet-field">
+        <text class="meet-label">级别</text>
+        <picker range="{{levelOptions}}" range-key="label" value="{{levelIndex}}" bindchange="onLevelChange">
+          <view class="meet-value">{{levelOptions[levelIndex].label}}</view>
+        </picker>
+      </view>
+      <block wx:if="{{level === 'college'}}">
+        <view wx:if="{{colleges.length > 0 && !meetId}}" class="meet-field">
+          <text class="meet-label">主办学院</text>
+          <picker range="{{colleges}}" range-key="name" value="{{collegeIndex}}" bindchange="onHostCollegeChange">
+            <view class="meet-value">{{collegeIndex >= 0 ? colleges[collegeIndex].name : '请选择学院'}}</view>
+          </picker>
+        </view>
+        <view class="meet-field">
+          <text class="meet-label">报名方式</text>
+          <picker range="{{regModeOptions}}" range-key="label" value="{{regModeIndex}}" bindchange="onRegModeChange">
+            <view class="meet-value">{{regModeOptions[regModeIndex].label}}</view>
+          </picker>
+        </view>
+        <view class="meet-field">
+          <text class="meet-label">计分单位</text>
+          <picker range="{{unitModeOptions}}" range-key="label" value="{{unitModeIndex}}" bindchange="onUnitModeChange">
+            <view class="meet-value">{{unitModeOptions[unitModeIndex].label}}</view>
+          </picker>
+        </view>
+        <view class="meet-field">
+          <text class="meet-label">可见范围</text>
+          <picker range="{{visibilityOptions}}" range-key="label" value="{{visibilityIndex}}" bindchange="onVisibilityChange">
+            <view class="meet-value">{{visibilityOptions[visibilityIndex].label}}</view>
+          </picker>
+        </view>
+      </block>
+    </view>
+    <view wx:if="{{level === 'college' && unitMode === 'custom'}}" class="card meet-form">
+      <view class="meet-section-title">参赛班级 / 分队（发布前至少 1 个）</view>
+      <view class="meet-toolbar">
+        <input class="meet-search" placeholder="如：2024级计科1班" value="{{unitInput}}" bindinput="onUnitInput" confirm-type="done" bindconfirm="onAddUnit" />
+        <button size="mini" class="btn btn-primary" bindtap="onAddUnit">添加</button>
+      </view>
+      <view wx:for="{{units}}" wx:key="name" class="meet-form-row">
+        <text class="meet-form-label">{{item.name}}</text>
+        <button size="mini" class="btn btn-ghost" data-index="{{index}}" bindtap="onRemoveUnit">删除</button>
+      </view>
     </view>
     <button class="btn btn-primary" bindtap="onNext" disabled="{{busy}}">{{busy ? '创建中…' : '下一步：选择项目'}}</button>
   </block>

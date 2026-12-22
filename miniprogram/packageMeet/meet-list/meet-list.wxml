@@ -41,10 +41,13 @@
       <picker range="{{statusOptions}}" range-key="label" value="{{statusIndex}}" bindchange="onStatusChange">
         <view class="meet-filter">{{statusOptions[statusIndex].label}}</view>
       </picker>
+      <picker range="{{levelOptions}}" range-key="label" value="{{levelIndex}}" bindchange="onLevelChange">
+        <view class="meet-filter">{{levelOptions[levelIndex].label}}</view>
+      </picker>
     </view>
 
-    <view wx:if="{{canManage}}" class="meet-create">
-      <button class="btn btn-primary" bindtap="onCreate">发起运动会</button>
+    <view wx:if="{{canCreate || canManage}}" class="meet-create">
+      <button class="btn btn-primary" bindtap="onCreate">{{canManage ? '发起运动会' : '发起院级运动会'}}</button>
     </view>
 
     <view wx:if="{{items.length === 0}}" class="empty-state">
@@ -64,7 +67,11 @@
         <view wx:if="{{canManage || !item.isDraft}}" class="meet-status meet-status-{{item.status}}">{{item.statusLabel}}</view>
       </view>
       <view class="meet-card-meta">{{item.startDate}} 至 {{item.endDate}}<text wx:if="{{item.location}}"> · {{item.location}}</text></view>
-      <view class="meet-card-meta">共 {{item.eventCount}} 个项目组别</view>
+      <view class="meet-card-meta">
+        <text wx:if="{{item.level === 'college'}}">院级 · {{item.hostCollegeName || item.hostCollegeId}} · </text>
+        <text wx:else>校级 · </text>
+        共 {{item.eventCount}} 个项目组别
+      </view>
     </view>
 
     <view wx:if="{{hasMore}}" class="meet-more">

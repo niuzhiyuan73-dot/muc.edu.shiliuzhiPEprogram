@@ -24,6 +24,12 @@ const STATUS_OPTIONS = [
   { value: 'finished', label: '已结束' },
 ];
 
+const LEVEL_OPTIONS = [
+  { value: '', label: '全部级别' },
+  { value: 'school', label: '校级运动会' },
+  { value: 'college', label: '院级运动会' },
+];
+
 /** 年份下拉：当年往前 6 年 + 全部年份 */
 function buildYears(now = new Date()) {
   const current = now.getFullYear();
@@ -44,11 +50,15 @@ Page({
     yearIndex: 0,
     statusOptions: STATUS_OPTIONS,
     statusIndex: 0,
+    levelOptions: LEVEL_OPTIONS,
+    levelIndex: 0,
     items: [],
     total: 0,
     offset: 0,
     hasMore: false,
     canManage: false,
+    canCreate: false,
+    canHostCollegeId: '',
     busy: false,
     incomingTransfer: null,
     transferNotice: '',
@@ -101,6 +111,8 @@ Page({
         offset: result.items.length,
         hasMore: result.items.length < result.total,
         canManage: Boolean(result.permissions && result.permissions.canManage),
+        canCreate: Boolean(result.permissions && (result.permissions.canCreate || result.permissions.canManage)),
+        canHostCollegeId: (result.permissions && result.permissions.canHostCollegeId) || '',
       });
       this.loadIncomingTransfer();
     } catch (err) {
@@ -179,10 +191,12 @@ Page({
   query(extra = {}) {
     const years = this.data.years[this.data.yearIndex] || { value: '' };
     const status = this.data.statusOptions[this.data.statusIndex] || { value: '' };
+    const level = this.data.levelOptions[this.data.levelIndex] || { value: '' };
     return {
       keyword: this.data.keyword,
       year: years.value,
       status: status.value,
+      level: level.value,
       limit: PAGE_SIZE,
       ...extra,
     };
@@ -229,6 +243,11 @@ Page({
     return this.reload();
   },
 
+  onLevelChange(event) {
+    this.update({ levelIndex: Number(event.detail.value) });
+    return this.reload();
+  },
+
   onOpenMeet(event) {
     const meetId = event.currentTarget.dataset.meetId;
     if (!meetId) return undefined;
@@ -236,6 +255,9 @@ Page({
   },
 
   onCreate() {
-    return wx.navigateTo({ url: '/packageMeet/meet-setup/meet-setup' });
+    const query = !this.data.canManage && this.data.canHostCollegeId
+      ? `?level=college&hostCollegeId=${encodeURIComponent(this.data.canHostCollegeId)}`
+      : '';
+    return wx.navigateTo({ url: `/packageMeet/meet-setup/meet-setup${query}` });
   },
 });

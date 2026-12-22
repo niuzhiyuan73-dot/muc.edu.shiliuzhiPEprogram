@@ -31,6 +31,9 @@ const { loadColleges } = require('./college-directory.js');
 
 const {
   MEET_STATUS, MEET_EVENT_STATUS, MEET_ENTRY_STATUS, MEET_ENTRY_MAX_MEMBERS,
+  MEET_LEVEL, MEET_REGISTRATION_MODE, MEET_UNIT_MODE, MEET_VISIBILITY,
+  MEET_UNIT_MAX, MEET_UNIT_NAME_MAX,
+  meetLevelOf, isCollegeMeet, meetRegistrationModeOf, meetUnitModeOf, meetVisibilityOf,
   meetEventKey, meetCollegeKey, newMeetId, meetRequestScope, listAliveEvents, isEventAlive,
 } = require('../../shared/utils/meet-scope.js');
 const {
@@ -39,11 +42,12 @@ const {
 } = require('../../shared/services/meet-event-catalog.js');
 const { ADVANCE_MODE, MEET_FORMAT, FORMAT_LABEL } = require('./meet-advance.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
-const { schoolMemberKey } = require('../../shared/utils/school.js');
+const { schoolMemberKey, collegeKey } = require('../../shared/utils/school.js');
 const { countsTowardPersonalQuota } = require('../../shared/services/meet-measure.js');
 const { registrationWindow, registrationStillOpen } = require('./meet-registration-service.js');
 const {
-  meetReadable, canManageMeet, canPublishMeetResult, canLeadCollegeMeet, findCollegeLeadDoc,
+  meetReadable, canManageMeet, canViewMeet, canHostCollegeMeet,
+  canPublishMeetResult, canLeadCollegeMeet, findCollegeLeadDoc,
 } = require('./meet-permission.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
 
@@ -166,6 +170,7 @@ function registrationView(meet, now) {
 
 /** 对外摘要：不把内部字段（版本、创建人等）全抛给页面。 */
 function meetSummary(doc) {
+  const collegeMeet = isCollegeMeet(doc);
   return {
     meetId: doc._id || doc.meetId,
     name: doc.name,
@@ -173,6 +178,13 @@ function meetSummary(doc) {
     startDate: doc.startDate,
     endDate: doc.endDate,
     location: doc.location || '',
+    level: meetLevelOf(doc),
+    hostCollegeId: collegeMeet ? (doc.hostCollegeId || '') : '',
+    hostCollegeName: collegeMeet ? (doc.hostCollegeName || '') : '',
+    registrationMode: meetRegistrationModeOf(doc),
+    unitMode: meetUnitModeOf(doc),
+    visibility: meetVisibilityOf(doc),
+    unitCount: Number(doc.unitCount || 0),
     status: doc.status,
     statusLabel: STATUS_LABEL[doc.status] || doc.status,
     // 「筹备中」只给管理员看：草稿对其他人根本不可见，但页面仍按角色收口，
@@ -185,6 +197,27 @@ function meetSummary(doc) {
     createdAt: doc.createdAt || '',
     updatedAt: doc.updatedAt || '',
   };
+}
+
+/** 校验自定义参赛单位列表（班级/分队）。 */
+function parseCustomUnits(rawUnits) {
+  if (!Array.isArray(rawUnits)) return { ok: false, message: '参赛单位格式无效' };
+  if (rawUnits.length > MEET_UNIT_MAX) return { ok: false, message: `参赛单位最多 ${MEET_UNIT_MAX} 个` };
+  const units = [];
+  const names = new Set();
+  for (const item of rawUnits) {
+    const rawName = typeof item === 'string' ? item : (item && item.name);
+    const parsed = textOf(rawName, MEET_UNIT_NAME_MAX, '参赛单位名称');
+    if (!parsed.ok) return parsed;
+    if (names.has(parsed.value)) return { ok: false, message: `参赛单位「${parsed.value}」重复` };
+    names.add(parsed.value);
+    const unitId = item && typeof item === 'object' && typeof item.unitId === 'string' ? item.unitId.trim() : '';
+    if (unitId && !/^[a-zA-Z0-9_-]{1,40}$/.test(unitId)) {
+      return { ok: false, message: '参赛单位编号格式无效' };
+    }
+    units.push({ unitId, name: parsed.value });
+  }
+  return { ok: true, units };
 }
 
 function eventSummary(doc) {
@@ -269,9 +302,67 @@ async function createSportsMeet(payload = {}, ctx) {
   const location = String(payload.location == null ? '' : payload.location).trim();
   if (location.length > LOCATION_MAX) return refused(`地点不超过 ${LOCATION_MAX} 个字`);
 
+  const level = payload.level === undefined || payload.level === '' ? MEET_LEVEL.SCHOOL : String(payload.level).trim();
+  if (!Object.values(MEET_LEVEL).includes(level)) return refused('运动会级别只能是校级或院级');
+  const isCollege = level === MEET_LEVEL.COLLEGE;
+  const registrationMode = isCollege
+    ? String(payload.registrationMode || MEET_REGISTRATION_MODE.SELF_DIRECT).trim()
+    : MEET_REGISTRATION_MODE.COLLEGE_LEAD;
+  if (!Object.values(MEET_REGISTRATION_MODE).includes(registrationMode)) {
+    return refused('报名模式无效');
+  }
+  const unitMode = isCollege
+    ? String(payload.unitMode || MEET_UNIT_MODE.CUSTOM).trim()
+    : MEET_UNIT_MODE.COLLEGE;
+  if (![MEET_UNIT_MODE.COLLEGE, MEET_UNIT_MODE.CUSTOM, MEET_UNIT_MODE.NONE].includes(unitMode)
+    || (isCollege && unitMode === MEET_UNIT_MODE.COLLEGE)) {
+    return refused('院级运动会参赛单位模式只能是自定义班级/分队或无单位');
+  }
+  const visibility = isCollege
+    ? String(payload.visibility || MEET_VISIBILITY.SCHOOL).trim()
+    : MEET_VISIBILITY.SCHOOL;
+  if (!Object.values(MEET_VISIBILITY).includes(visibility)) {
+    return refused('可见范围无效');
+  }
+  let initialUnits = [];
+  if (isCollege && unitMode === MEET_UNIT_MODE.CUSTOM && payload.units !== undefined) {
+    const parsedUnits = parseCustomUnits(payload.units);
+    if (!parsedUnits.ok) return refused(parsedUnits.message);
+    initialUnits = parsedUnits.units;
+  }
+
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
-    if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以发起运动会');
+    const isSchoolAdmin = canManageMeet({ ...fresh, meet: null });
+    let hostCollegeId = '';
+    let hostCollegeName = '';
+    if (!isCollege) {
+      if (!isSchoolAdmin) return refused('只有校级管理员及以上可以发起校级运动会');
+    } else {
+      const requestedCollege = String(payload.hostCollegeId || '').trim();
+      const ownCollege = (fresh.schoolMember && fresh.schoolMember.collegeId) || '';
+      if (isSchoolAdmin) {
+        hostCollegeId = requestedCollege || ownCollege;
+      } else {
+        if (!ownCollege) return refused('请先完善学院归属');
+        if (requestedCollege && requestedCollege !== ownCollege) {
+          return refused('只能发起本学院的院级运动会');
+        }
+        hostCollegeId = ownCollege;
+      }
+      if (!hostCollegeId) return refused('请选择主办学院');
+      const college = await tx.colleges.getById(collegeKey(fresh.schoolId, hostCollegeId));
+      if (!college || college.schoolId !== fresh.schoolId || college.status === 'inactive') {
+        return refused('主办学院不存在或已停用');
+      }
+      hostCollegeName = college.name || hostCollegeId;
+      if (!isSchoolAdmin) {
+        const lead = await findCollegeLeadDoc(tx.sportsMeetCollegeLeads, fresh.schoolId, hostCollegeId, fresh.actorId);
+        if (!canHostCollegeMeet(fresh, lead, hostCollegeId)) {
+          return refused('只有具备院级办赛权限的学院部长/协管或校级管理员可以发起院级运动会');
+        }
+      }
+    }
 
     const meetId = newMeetId(fresh.schoolId, fresh.now);
     const existing = await tx.sportsMeets.getById(meetId);
@@ -282,6 +373,9 @@ async function createSportsMeet(payload = {}, ctx) {
     }
 
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
+    const unitCount = isCollege
+      ? (unitMode === MEET_UNIT_MODE.NONE ? 1 : initialUnits.length)
+      : 0;
     const doc = {
       schoolId: fresh.schoolId,
       meetId,
@@ -290,6 +384,13 @@ async function createSportsMeet(payload = {}, ctx) {
       startDate: start.value,
       endDate: end.value,
       location,
+      level,
+      hostCollegeId,
+      hostCollegeName,
+      registrationMode,
+      unitMode,
+      visibility,
+      unitCount,
       status: MEET_STATUS.DRAFT,
       registration: { openAt: '', closeAt: '' },
       eventCount: 0,
@@ -299,6 +400,22 @@ async function createSportsMeet(payload = {}, ctx) {
       version: 1,
     };
     await tx.sportsMeets.set(meetId, doc);
+    if (isCollege && unitMode === MEET_UNIT_MODE.NONE) {
+      await tx.sportsMeetColleges.set(meetCollegeKey(meetId, hostCollegeId), {
+        schoolId: fresh.schoolId, meetId, collegeId: hostCollegeId,
+        name: hostCollegeName, kind: 'host_college', order: 0, active: true,
+        at: now, updatedAt: now,
+      });
+    } else if (isCollege && unitMode === MEET_UNIT_MODE.CUSTOM && initialUnits.length > 0) {
+      for (let i = 0; i < initialUnits.length; i += 1) {
+        const unitId = `u${i + 1}`;
+        await tx.sportsMeetColleges.set(meetCollegeKey(meetId, unitId), {
+          schoolId: fresh.schoolId, meetId, collegeId: unitId,
+          name: initialUnits[i].name, kind: 'custom_unit', order: i, active: true,
+          at: now, updatedAt: now,
+        });
+      }
+    }
     return ok({ meet: meetSummary(doc), created: true });
   });
 }
@@ -471,12 +588,22 @@ async function listMeetColleges(payload = {}, ctx) {
   if (!canPublishMeetResult(ctx)) return refused('只有校级管理员及以上或本届总裁判可以代报其他学院');
 
   const keyword = String(payload.keyword || '').trim();
-  const docs = await loadColleges(ctx);
-  const items = docs
-    .filter((doc) => doc.schoolId === ctx.schoolId && doc.status !== 'inactive')
-    .filter((doc) => (keyword ? String(doc.name || '').includes(keyword) : true))
-    .map((doc) => ({ collegeId: doc.collegeId || doc._id, name: doc.name || '' }))
-    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  let items;
+  if (ctx.meet && isCollegeMeet(ctx.meet)) {
+    const rows = await ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId }).sportsMeetColleges.list();
+    items = rows
+      .filter((doc) => doc && doc.schoolId === ctx.schoolId && doc.active !== false)
+      .filter((doc) => (keyword ? String(doc.name || '').includes(keyword) : true))
+      .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0))
+      .map((doc) => ({ collegeId: doc.collegeId || doc._id, name: doc.name || '' }));
+  } else {
+    const docs = await loadColleges(ctx);
+    items = docs
+      .filter((doc) => doc.schoolId === ctx.schoolId && doc.status !== 'inactive')
+      .filter((doc) => (keyword ? String(doc.name || '').includes(keyword) : true))
+      .map((doc) => ({ collegeId: doc.collegeId || doc._id, name: doc.name || '' }))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  }
   // 【2026-10-28 第十轮只读审计 P2】从前是 `items.slice(0, 50)` + total：超过 50 个
   // 学院时，第 51 个起既拿不到也没有 hasMore，页面无从知道被截断了。现在按页返回，
   // 默认页大小抬到 200（一个学校的学院数远小于此），超出时明确给 hasMore/nextOffset，
@@ -495,6 +622,121 @@ async function listMeetColleges(payload = {}, ctx) {
   });
 }
 
+/** 列出院级运动会参赛单位（班级/分队），或校级运动会参与学院。 */
+async function listMeetUnits(_payload = {}, ctx) {
+  if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
+  const meet = ctx.meet || await ctx.repo.sportsMeets.getById(ctx.meetId);
+  if (!isAlive(meet) || meet.schoolId !== ctx.schoolId) return refused('运动会不存在或已删除');
+  if (!canViewMeet(ctx, meet)) {
+    return refused(meet.status === MEET_STATUS.DRAFT ? '运动会尚未发布' : '该院级运动会仅限主办学院成员查看');
+  }
+  const unitMode = meetUnitModeOf(meet);
+  if (isCollegeMeet(meet) && unitMode === MEET_UNIT_MODE.NONE) {
+    return ok({
+      unitMode,
+      units: [{ unitId: meet.hostCollegeId, name: meet.hostCollegeName || meet.hostCollegeId, order: 0 }],
+    });
+  }
+  const rows = await ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId }).sportsMeetColleges.list();
+  const units = rows
+    .filter((doc) => doc && doc.schoolId === ctx.schoolId && doc.active !== false)
+    .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0) || compareCode(a.collegeId, b.collegeId))
+    .map((doc) => ({
+      unitId: doc.collegeId,
+      name: doc.name || doc.collegeId,
+      order: Number(doc.order) || 0,
+    }));
+  return ok({ unitMode, units });
+}
+
+/** 批量保存院级运动会的自定义参赛单位（班级/分队）。草稿期可增删改，报名期仅允许新增或改名。 */
+async function saveMeetUnits(payload = {}, ctx) {
+  if (!meetReadable(ctx) || !ctx.meetId) return refused('请指定运动会');
+  const parsed = parseCustomUnits(payload.units);
+  if (!parsed.ok) return refused(parsed.message);
+  if (parsed.units.length < 1) return refused('请至少保留一个参赛单位');
+
+  const existingRows = await ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId }).sportsMeetColleges.list();
+  const existingIds = existingRows.map((row) => row && row.collegeId).filter(Boolean);
+
+  return ctx.repo.transaction(async (tx) => {
+    const fresh = await freshMeetContext(tx, ctx);
+    if (!canManageMeet(fresh)) return refused('只有运动会管理者可以配置参赛单位');
+    const meet = fresh.meet;
+    if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
+    if (!isCollegeMeet(meet)) return refused('仅院级运动会支持自定义参赛单位');
+    if (meetUnitModeOf(meet) !== MEET_UNIT_MODE.CUSTOM) return refused('当前运动会未启用自定义单位模式');
+    if (meet.status !== MEET_STATUS.DRAFT && meet.status !== MEET_STATUS.REGISTRATION) {
+      return refused('当前阶段不能再修改参赛单位');
+    }
+
+    // 所有读前置：先读取现有全部单位记录
+    const allIds = [...new Set([...existingIds, ...parsed.units.map((u) => u.unitId).filter(Boolean)])];
+    const currentById = new Map();
+    let maxNum = 0;
+    for (const id of allIds) {
+      const m = /^u(\d+)$/.exec(id);
+      if (m) maxNum = Math.max(maxNum, Number(m[1]));
+      const doc = await tx.sportsMeetColleges.getById(meetCollegeKey(fresh.meetId, id));
+      if (doc && doc.schoolId === fresh.schoolId && doc.meetId === fresh.meetId) {
+        currentById.set(id, doc);
+      }
+    }
+
+    const keepIds = new Set();
+    const resolvedUnits = parsed.units.map((item, index) => {
+      let unitId = item.unitId;
+      if (!unitId) {
+        maxNum += 1;
+        unitId = `u${maxNum}`;
+      }
+      keepIds.add(unitId);
+      return { unitId, name: item.name, order: index };
+    });
+
+    if (meet.status === MEET_STATUS.REGISTRATION) {
+      for (const [id, doc] of currentById.entries()) {
+        if (doc.active !== false && !keepIds.has(id)) {
+          return refused('报名期间不能删除已有的参赛单位，仅支持新增或改名');
+        }
+      }
+    }
+
+    const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
+    for (const u of resolvedUnits) {
+      const prev = currentById.get(u.unitId);
+      await tx.sportsMeetColleges.set(meetCollegeKey(fresh.meetId, u.unitId), {
+        ...(prev || {}),
+        schoolId: fresh.schoolId,
+        meetId: fresh.meetId,
+        collegeId: u.unitId,
+        name: u.name,
+        kind: 'custom_unit',
+        order: u.order,
+        active: true,
+        at: (prev && prev.at) || now,
+        updatedAt: now,
+      });
+    }
+    if (meet.status === MEET_STATUS.DRAFT) {
+      for (const [id, doc] of currentById.entries()) {
+        if (doc.active !== false && !keepIds.has(id)) {
+          await tx.sportsMeetColleges.set(meetCollegeKey(fresh.meetId, id), {
+            ...doc, active: false, updatedAt: now,
+          });
+        }
+      }
+    }
+    await tx.sportsMeets.set(fresh.meetId, {
+      ...meet,
+      unitCount: resolvedUnits.length,
+      updatedAt: now,
+      version: (meet.version || 1) + 1,
+    });
+    return ok({ units: resolvedUnits, unitCount: resolvedUnits.length });
+  });
+}
+
 /** 改草稿基本资料；只有草稿可改（发布后改需规则版本，本批不做）。 */
 async function updateMeetDraft(payload = {}, ctx) {
   if (!ctx.meetId) return refused('请指定运动会');
@@ -509,7 +751,7 @@ async function updateMeetDraft(payload = {}, ctx) {
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
-    if (!canManageMeet(fresh)) return refused('只有校级管理员及以上可以修改运动会');
+    if (!canManageMeet(fresh)) return refused('只有运动会管理者可以修改运动会');
     const doc = fresh.meet;
     if (!isAlive(doc) || doc.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
     if (doc.status !== MEET_STATUS.DRAFT) return refused('已发布报名的运动会不能再改基本规则');
@@ -519,6 +761,42 @@ async function updateMeetDraft(payload = {}, ctx) {
     if (Date.parse(`${nextEnd}T00:00:00Z`) < Date.parse(`${nextStart}T00:00:00Z`)) {
       return refused('结束日期不能早于开始日期');
     }
+
+    let nextRegMode = meetRegistrationModeOf(doc);
+    let nextUnitMode = meetUnitModeOf(doc);
+    let nextVisibility = meetVisibilityOf(doc);
+    let nextUnitCount = Number(doc.unitCount || 0);
+    if (isCollegeMeet(doc)) {
+      if (payload.registrationMode !== undefined) {
+        const m = String(payload.registrationMode).trim();
+        if (!Object.values(MEET_REGISTRATION_MODE).includes(m)) return refused('报名模式无效');
+        nextRegMode = m;
+      }
+      if (payload.unitMode !== undefined) {
+        const u = String(payload.unitMode).trim();
+        if (![MEET_UNIT_MODE.CUSTOM, MEET_UNIT_MODE.NONE].includes(u)) return refused('院级运动会参赛单位模式无效');
+        nextUnitMode = u;
+      }
+      if (payload.visibility !== undefined) {
+        const v = String(payload.visibility).trim();
+        if (!Object.values(MEET_VISIBILITY).includes(v)) return refused('可见范围无效');
+        nextVisibility = v;
+      }
+      if (nextUnitMode === MEET_UNIT_MODE.NONE) {
+        const hostKey = meetCollegeKey(fresh.meetId, doc.hostCollegeId);
+        const existingHost = await tx.sportsMeetColleges.getById(hostKey);
+        const nowIso = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
+        if (!existingHost) {
+          await tx.sportsMeetColleges.set(hostKey, {
+            schoolId: fresh.schoolId, meetId: fresh.meetId, collegeId: doc.hostCollegeId,
+            name: doc.hostCollegeName || doc.hostCollegeId, kind: 'host_college', order: 0, active: true,
+            at: nowIso, updatedAt: nowIso,
+          });
+        }
+        nextUnitCount = 1;
+      }
+    }
+
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
     const next = {
       ...doc,
@@ -526,6 +804,12 @@ async function updateMeetDraft(payload = {}, ctx) {
       startDate: nextStart,
       endDate: nextEnd,
       location: location === null ? (doc.location || '') : location,
+      ...(isCollegeMeet(doc) ? {
+        registrationMode: nextRegMode,
+        unitMode: nextUnitMode,
+        visibility: nextVisibility,
+        unitCount: nextUnitCount,
+      } : {}),
       updatedAt: now,
       version: (doc.version || 1) + 1,
     };
@@ -789,6 +1073,9 @@ async function publishMeetRegistration(payload = {}, ctx) {
     if (closeAt.time <= fresh.now.getTime()) return refused('报名截止时间必须在未来');
     // R04：不能创建/发布一个没有项目的空运动会。计数在草稿期维护，事务内点读即可。
     if (Number(meet.eventCount || 0) < 1) return refused('请先至少选择一个项目再发布报名');
+    if (isCollegeMeet(meet) && meetUnitModeOf(meet) === MEET_UNIT_MODE.CUSTOM && Number(meet.unitCount || 0) < 1) {
+      return refused('请先至少添加一个参赛班级/分队再发布报名');
+    }
 
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
     const next = {
@@ -818,14 +1105,34 @@ async function listSportsMeets(payload = {}, ctx) {
   const year = payload.year === undefined || payload.year === '' ? null : Number(payload.year);
   const status = String(payload.status || '').trim();
   const collegeId = String(payload.collegeId || '').trim();
+  const levelFilter = String(payload.level || '').trim();
+  const hostCollegeFilter = String(payload.hostCollegeId || '').trim();
   const limit = Math.min(Math.max(Number(payload.limit) || PAGE_DEFAULT, 1), PAGE_MAX);
   const offset = Math.max(Number(payload.offset) || 0, 0);
-  const canManage = canManageMeet(fresh);
+  const canManage = canManageMeet({ ...fresh, meet: null });
+
+  let ownLead = null;
+  let canHostCollegeId = '';
+  if (!canManage && fresh.schoolMember && fresh.schoolMember.status === 'active'
+    && fresh.schoolMember.collegeId && ctx.repo.sportsMeetCollegeLeads) {
+    ownLead = await findCollegeLeadDoc(
+      ctx.repo.sportsMeetCollegeLeads,
+      fresh.schoolId,
+      fresh.schoolMember.collegeId,
+      fresh.actorId,
+      { parallel: true },
+    );
+    if (canHostCollegeMeet(fresh, ownLead, fresh.schoolMember.collegeId)) {
+      canHostCollegeId = fresh.schoolMember.collegeId;
+    }
+  }
 
   const all = await ctx.repo.sportsMeets.listBySchool(fresh.schoolId);
   let items = all
     .filter((doc) => isAlive(doc) && doc.schoolId === fresh.schoolId)
-    .filter((doc) => canManage || doc.status !== MEET_STATUS.DRAFT)
+    .filter((doc) => canViewMeet(fresh, doc, doc.hostCollegeId && doc.hostCollegeId === canHostCollegeId ? ownLead : null))
+    .filter((doc) => (levelFilter ? meetLevelOf(doc) === levelFilter : true))
+    .filter((doc) => (hostCollegeFilter ? doc.hostCollegeId === hostCollegeFilter : true))
     .filter((doc) => (keyword ? String(doc.name).includes(keyword) : true))
     .filter((doc) => (year === null || doc.year === year))
     .filter((doc) => (status ? doc.status === status : true));
@@ -852,7 +1159,7 @@ async function listSportsMeets(payload = {}, ctx) {
     hasMore,
     nextOffset: hasMore ? offset + page.length : null,
     // 页面据此决定要不要显示「发起运动会」——权限由服务端算，客户端不自己猜。
-    permissions: { canManage },
+    permissions: { canManage, canCreate: canManage || Boolean(canHostCollegeId), canHostCollegeId },
     items: page.map((doc) => {
       const view = registrationView(doc, ctx.now);
       const base = meetSummary(doc);
@@ -886,9 +1193,6 @@ async function getSportsMeet(payload = {}, ctx) {
     ? fresh
     : { ...fresh, meetId, meet: met };
 
-  const canManage = canManageMeet(detailCtx);
-  if (met.status === MEET_STATUS.DRAFT && !canManage) return refused('运动会尚未发布');
-
   const ownCollege = detailCtx.schoolMember ? detailCtx.schoolMember.collegeId : '';
   const lead = ownCollege
     ? await findCollegeLeadDoc(
@@ -899,8 +1203,21 @@ async function getSportsMeet(payload = {}, ctx) {
       { parallel: true },
     )
     : null;
+  const hostCollegeLead = isCollegeMeet(met) && met.hostCollegeId === ownCollege ? lead : detailCtx.hostCollegeLead;
+  const enrichedCtx = { ...detailCtx, hostCollegeLead };
+  if (!canViewMeet(enrichedCtx, met, hostCollegeLead)) {
+    return refused(met.status === MEET_STATUS.DRAFT ? '运动会尚未发布' : '该院级运动会仅限主办学院成员查看');
+  }
+  const canManage = canManageMeet(enrichedCtx);
+  const collegeMeetSelfReg = isCollegeMeet(met) && meetRegistrationModeOf(met) !== MEET_REGISTRATION_MODE.COLLEGE_LEAD;
   // 入口标记与报名侧同一把尺子：转校后残留的授权不能继续点亮学院工作台。
-  const collegeId = canLeadCollegeMeet(detailCtx, lead, ownCollege) ? ownCollege : '';
+  const collegeId = canLeadCollegeMeet(enrichedCtx, lead, ownCollege) ? ownCollege : '';
+  const canSelfRegister = Boolean(
+    collegeMeetSelfReg
+    && detailCtx.schoolMember && detailCtx.schoolMember.status === 'active'
+    && detailCtx.actor && detailCtx.actor.primarySchoolId === detailCtx.schoolId
+    && detailCtx.schoolMember.collegeId === met.hostCollegeId,
+  );
 
   const events = await listEventsOf(ctx.repo, detailCtx);
   if (canManage) {
@@ -930,8 +1247,12 @@ async function getSportsMeet(payload = {}, ctx) {
     meet: { ...meetSummary(met), registration: registrationView(met, detailCtx.now) },
     events,
     // canLeadCollege 决定「学院报名工作台」入口给谁看：部长与管理员，其他人不必看到
-    permissions: { canManage, collegeId,
-      canLeadCollege: Boolean(collegeId) || canPublishMeetResult(detailCtx) },
+    permissions: {
+      canManage,
+      collegeId,
+      canLeadCollege: !collegeMeetSelfReg && (Boolean(collegeId) || canPublishMeetResult(enrichedCtx)),
+      canSelfRegister,
+    },
   });
 }
 
@@ -1157,6 +1478,8 @@ module.exports = {
   setMeetEventProcedure,
   removeMeetEvent,
   listMeetColleges,
+  listMeetUnits,
+  saveMeetUnits,
   updateMeetDraft,
   configureMeetEvent,
   publishMeetRegistration,

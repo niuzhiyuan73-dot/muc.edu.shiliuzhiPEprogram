@@ -153,6 +153,7 @@ const SCHOOL_WRITE_ACTIONS = [
   'updateMeetDraft',
   'removeMeetEvent',
   'setMeetEventProcedure',
+  'saveMeetUnits',
   'configureMeetEvent',
   'publishMeetRegistration',
   'deleteSportsMeet',
@@ -164,6 +165,8 @@ const SCHOOL_WRITE_ACTIONS = [
   // 运动会报名（B5）：意向、正式名单、审核、补报窗口
   'submitMeetInterest',
   'withdrawMeetInterest',
+  'submitMeetSelfEntry',
+  'withdrawMeetSelfEntry',
   'submitMeetCollegeEntry',
   'withdrawMeetCollegeEntry',
   'reviewMeetEntry',

@@ -31,6 +31,11 @@ Page(withDetailExperience({
     registrationUpcoming: false,
     /** 能不能进学院报名工作台：学院部长或管理员 */
     canLeadCollege: false,
+    /** 院级运动会自助报名 */
+    isCollegeSelfReg: false,
+    canSelfRegister: false,
+    units: [],
+    unitIndex: 0,
     /** 补报窗口面板（D27）：管理员在报名截止后临时开一段时间 */
     lateOpen: false,
     lateStartDate: '',
@@ -107,6 +112,8 @@ Page(withDetailExperience({
       const isRegistration = (result.meet.status === 'registration' || isLate) && inWindow;
       const registrationUpcoming = Boolean(windowState?.upcoming);
       const registrationClosed = result.meet.status === 'registration' && !inWindow && !registrationUpcoming;
+      const isCollegeSelfReg = Boolean(result.meet.level === 'college' && result.meet.registrationMode !== 'college_lead');
+      const canSelfRegister = Boolean(result.permissions && result.permissions.canSelfRegister);
       this.update({
         loading: false,
         meet: result.meet,
@@ -116,7 +123,12 @@ Page(withDetailExperience({
         isRegistration,
         registrationClosed, registrationUpcoming,
         canLeadCollege: Boolean(result.permissions && result.permissions.canLeadCollege),
+        isCollegeSelfReg,
+        canSelfRegister,
       });
+      if (isCollegeSelfReg && result.meet.unitMode === 'custom') {
+        this.loadMeetUnits();
+      }
       if (result.meet.status !== 'draft') {
         const tasks = [this.loadParticipation()];
         // 报名期不可能有已发布成绩，跳过高成本的成绩元数据整表扫描。
@@ -260,6 +272,19 @@ Page(withDetailExperience({
     } finally { this.update({ busy: false }); }
   },
 
+  async loadMeetUnits() {
+    try {
+      const res = await this.client().listMeetUnits({});
+      this.update({ units: (res && res.units) || [], unitIndex: 0 });
+    } catch (_err) {
+      this.update({ units: [] });
+    }
+  },
+
+  onUnitChange(event) {
+    this.update({ unitIndex: Number(event.detail.value) || 0 });
+  },
+
   /** 报名期：我的意向/入选状态 + 管理员视角的待审队列 */
   async loadParticipation() {
     try {
@@ -267,17 +292,25 @@ Page(withDetailExperience({
       // 把「我在这个项目上的状态」贴到项目行上：WXML 不能查表，只能读字段
       const byEvent = new Map(mine.interests.map((row) => [row.eventKey, row.status]));
       const entryByEvent = new Map();
+      const entryKeyByEvent = new Map();
+      const selfRegByEvent = new Map();
       for (const entry of mine.entries) {
         const previous = entryByEvent.get(entry.eventKey);
         if (!previous || entry.status === 'approved' || (previous === 'rejected' && entry.status === 'pending_review')) {
           entryByEvent.set(entry.eventKey, entry.status);
+          entryKeyByEvent.set(entry.eventKey, entry.entryKey || '');
+          selfRegByEvent.set(entry.eventKey, Boolean(entry.selfRegistered));
         }
       }
       this.update({
         interests: mine.interests,
         myEntries: mine.entries,
         events: this.data.events.map((row) => ({
-          ...row, myInterestStatus: byEvent.get(row.eventKey) || '', myEntryStatus: entryByEvent.get(row.eventKey) || '',
+          ...row,
+          myInterestStatus: byEvent.get(row.eventKey) || '',
+          myEntryStatus: entryByEvent.get(row.eventKey) || '',
+          myEntryKey: entryKeyByEvent.get(row.eventKey) || '',
+          myEntrySelfRegistered: Boolean(selfRegByEvent.get(row.eventKey)),
         })),
       });
     } catch (err) {
@@ -294,6 +327,50 @@ Page(withDetailExperience({
       this.update({ pendingEntries: all.items.filter((row) => row.status === 'pending_review') });
     } catch (err) {
       this.update({ pendingEntries: [] });
+    }
+  },
+
+  /** 学生在院级运动会自助报名（直报即过 / 自报待审） */
+  async onSelfEntry(event) {
+    if (this.data.busy) return undefined;
+    const eventKey = event.currentTarget.dataset.eventKey;
+    if (!eventKey) return undefined;
+    const unit = this.data.meet && this.data.meet.unitMode === 'custom'
+      ? (this.data.units[this.data.unitIndex] || null)
+      : null;
+    if (this.data.meet && this.data.meet.unitMode === 'custom' && !unit) {
+      this.update({ error: '请先选择所属班级/分队' });
+      return undefined;
+    }
+    this.update({ busy: true, error: '', notice: '' });
+    try {
+      const res = await this.client().submitMeetSelfEntry({
+        eventKey,
+        unitId: unit ? unit.unitId : '',
+      });
+      this.update({
+        busy: false,
+        notice: res && res.directApproved ? '报名成功' : '已提交报名，等待主办方审核',
+      });
+      return this.loadParticipation();
+    } catch (err) {
+      this.update({ busy: false, error: (err && err.message) || '报名失败' });
+      return undefined;
+    }
+  },
+
+  async onWithdrawSelfEntry(event) {
+    if (this.data.busy) return undefined;
+    const entryKey = event.currentTarget.dataset.entryKey;
+    if (!entryKey) return undefined;
+    this.update({ busy: true, error: '', notice: '' });
+    try {
+      await this.client().withdrawMeetSelfEntry({ entryKey });
+      this.update({ busy: false, notice: '已撤回报名' });
+      return this.loadParticipation();
+    } catch (err) {
+      this.update({ busy: false, error: (err && err.message) || '撤回失败' });
+      return undefined;
     }
   },
 

@@ -271,6 +271,8 @@ function forMeet(input) {
     removeMeetEvent: payload => request('removeMeetEvent', payload),
     setMeetEventProcedure: payload => request('setMeetEventProcedure', payload),
     listMeetColleges: payload => request('listMeetColleges', payload),
+    listMeetUnits: payload => request('listMeetUnits', payload),
+    saveMeetUnits: payload => request('saveMeetUnits', payload),
     listSportsMeets: payload => request('listSportsMeets', payload),
     getSportsMeet: payload => request('getSportsMeet', payload),
     listSportsEventTemplates: payload => request('listSportsEventTemplates', payload),
@@ -285,6 +287,8 @@ function forMeet(input) {
     // 报名主链（B5）
     submitMeetInterest: payload => request('submitMeetInterest', payload),
     withdrawMeetInterest: payload => request('withdrawMeetInterest', payload),
+    submitMeetSelfEntry: payload => request('submitMeetSelfEntry', payload),
+    withdrawMeetSelfEntry: payload => request('withdrawMeetSelfEntry', payload),
     getMyMeetParticipation: payload => request('getMyMeetParticipation', payload),
     listMeetCollegeEvents: payload => request('listMeetCollegeEvents', payload),
     getMeetApplicantPool: payload => request('getMeetApplicantPool', payload),

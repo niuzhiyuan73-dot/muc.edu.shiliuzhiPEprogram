@@ -25,23 +25,25 @@
     </view>
 
     <block wx:else>
-      <view class="meet-section-title">学院总榜</view>
-      <view class="card meet-table">
-        <view class="meet-tr meet-th">
-          <text class="meet-rank">名次</text>
-          <text class="meet-college">学院</text>
-          <text class="meet-total">总分</text>
-          <text class="meet-medal">奖牌</text>
-          <text class="meet-medal">参赛 / 获奖</text>
+      <block wx:if="{{unitMode !== 'none'}}">
+        <view class="meet-section-title">{{unitMode === 'custom' ? '班级 / 分队总榜' : '学院总榜'}}</view>
+        <view class="card meet-table">
+          <view class="meet-tr meet-th">
+            <text class="meet-rank">名次</text>
+            <text class="meet-college">{{unitLabel}}</text>
+            <text class="meet-total">总分</text>
+            <text class="meet-medal">奖牌</text>
+            <text class="meet-medal">参赛 / 获奖</text>
+          </view>
+          <view wx:for="{{board}}" wx:key="collegeId" class="meet-tr">
+            <text class="meet-rank">{{item.rank}}</text>
+            <text class="meet-college">{{item.collegeName}}</text>
+            <text class="meet-total">{{item.total}}</text>
+            <text class="meet-medal">{{item.gold || item.silver || item.bronze ? (item.gold ? '金' + item.gold : '') + (item.silver ? ' 银' + item.silver : '') + (item.bronze ? ' 铜' + item.bronze : '') : '—'}}</text>
+            <text class="meet-medal">{{item.participantCount}} / {{item.awardeeCount}}</text>
+          </view>
         </view>
-        <view wx:for="{{board}}" wx:key="collegeId" class="meet-tr">
-          <text class="meet-rank">{{item.rank}}</text>
-          <text class="meet-college">{{item.collegeName}}</text>
-          <text class="meet-total">{{item.total}}</text>
-          <text class="meet-medal">{{item.gold || item.silver || item.bronze ? (item.gold ? '金' + item.gold : '') + (item.silver ? ' 银' + item.silver : '') + (item.bronze ? ' 铜' + item.bronze : '') : '—'}}</text>
-          <text class="meet-medal">{{item.participantCount}} / {{item.awardeeCount}}</text>
-        </view>
-      </view>
+      </block>
 
       <!-- 我的荣誉：未参赛的人显示空态，不是报错 -->
       <view class="meet-section-title">我的荣誉</view>
