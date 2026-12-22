@@ -133,17 +133,26 @@
     </view>
 
     <view wx:if="{{selectedCollegeId}}" class="card pm-form">
-      <view class="pm-form-title">{{selectedCollegeName || selectedCollegeId}} · 授权范围与人选</view>
-      <view class="pm-item-meta">当前任命：{{currentLead ? (currentLead.name + '（' + currentLead.scopesText + '）') : '暂未任命'}}</view>
+      <view class="pm-form-title">{{selectedCollegeName || selectedCollegeId}} · 体育部长与协管（部长≤5 / 协管≤20）</view>
+      <view wx:if="{{!currentLeads.length}}" class="pm-item-meta">暂未任命任何体育部长或协管</view>
+      <view wx:for="{{currentLeads}}" wx:key="userId" class="pm-candidate" data-user-id="{{item.userId}}" bindtap="onSelectLeadForEdit">
+        <text>{{item.name}}（{{item.leadRoleLabel}} · {{item.scopesText}}）</text>
+        <text class="pm-candidate-act" data-user-id="{{item.userId}}" catchtap="onRevokeLead">撤销</text>
+      </view>
+      <view class="pm-themes">
+        <view class="pm-theme-chip {{leadRole === 'director' ? 'is-active' : ''}}" data-role="director" bindtap="onPickLeadRole">体育部长</view>
+        <view class="pm-theme-chip {{leadRole === 'assistant' ? 'is-active' : ''}}" data-role="assistant" bindtap="onPickLeadRole">学院协管</view>
+      </view>
       <view class="pm-themes">
         <view class="pm-theme-chip {{leadScopeMeet ? 'is-active' : ''}}" data-scope="meet" bindtap="onToggleLeadScope">{{leadScopeMeet ? '✓ ' : ''}}运动会</view>
         <view class="pm-theme-chip {{leadScopeCup ? 'is-active' : ''}}" data-scope="cup" bindtap="onToggleLeadScope">{{leadScopeCup ? '✓ ' : ''}}石榴籽杯</view>
+        <view class="pm-theme-chip {{leadScopeCollegeHost ? 'is-active' : ''}}" data-scope="college_host" bindtap="onToggleLeadScope">{{leadScopeCollegeHost ? '✓ ' : ''}}院级办赛</view>
       </view>
       <view wx:if="{{currentLead}}" class="pm-form-actions">
-        <button class="btn btn-outline" disabled="{{busy}}" bindtap="onSaveLeadScopes">更新授权范围</button>
-        <button class="btn btn-outline" disabled="{{busy}}" bindtap="onRevokeLead">撤销授权</button>
+        <button class="btn btn-outline" disabled="{{busy}}" bindtap="onSaveLeadScopes">更新 {{currentLead.name}} 的角色/范围</button>
+        <button class="btn btn-outline" disabled="{{busy}}" data-user-id="{{currentLead.userId}}" bindtap="onRevokeLead">撤销 {{currentLead.name}}</button>
       </view>
-      <input class="pm-input" value="{{leadKeyword}}" bindinput="onLeadKeyword" placeholder="搜索本院成员姓名或学号" />
+      <input class="pm-input" value="{{leadKeyword}}" bindinput="onLeadKeyword" placeholder="搜索本院成员姓名或学号以添加授权" />
       <view
         wx:for="{{memberCandidates}}"
         wx:key="userId"
@@ -152,7 +161,7 @@
         bindtap="onPickLeadCandidate"
       >
         <text>{{item.name}}</text>
-        <text class="pm-candidate-act">设为总领队</text>
+        <text class="pm-candidate-act">{{leadRole === 'assistant' ? '设为协管' : '设为部长'}}</text>
       </view>
       <view wx:if="{{candidateError}}" class="pm-error">{{candidateError}}</view>
       <view wx:elif="{{candidatesLoading}}" class="pm-item-meta">正在查找成员…</view>

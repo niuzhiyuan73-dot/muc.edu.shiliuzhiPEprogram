@@ -13,6 +13,19 @@
   </view>
 
   <block wx:else>
+    <view wx:if="{{transferNotice}}" class="card meet-card">{{transferNotice}}</view>
+    <view wx:if="{{incomingTransfer}}" class="card meet-card">
+      <view class="meet-card-head">
+        <view class="meet-card-name">部长交接邀请 · {{incomingTransfer.collegeName || incomingTransfer.collegeId}}</view>
+      </view>
+      <view class="meet-card-meta">{{incomingTransfer.fromName || incomingTransfer.fromUserId}} 邀请你接任学院体育部长</view>
+      <view class="meet-card-meta">{{incomingTransfer.warning}}</view>
+      <view class="meet-toolbar">
+        <button class="btn btn-primary" disabled="{{busy}}" bindtap="onAcceptTransfer">同意接任</button>
+        <button class="btn btn-ghost" disabled="{{busy}}" bindtap="onRejectTransfer">拒绝</button>
+      </view>
+    </view>
+
     <view class="meet-toolbar">
       <input
         class="meet-search"

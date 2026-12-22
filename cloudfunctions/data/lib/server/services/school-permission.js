@@ -1,25 +1,25 @@
 /** 校级能力独立于旧 ROLE.ADMIN 数值。资源归属校验始终先于局部角色。 */
 const { PLATFORM_STATUS, PLATFORM_ROLE, SCHOOL_MEMBER_STATUS, SCHOOL_ROLE } = require('../../shared/utils/school.js');
-const { COLLEGE_LEAD_SCOPE, hasCollegeLeadScope } = require('../../shared/utils/meet-scope.js');
+const { COLLEGE_LEAD_SCOPE, hasCollegeLeadScope, isCollegeLeadDoc } = require('../../shared/utils/meet-scope.js');
 const { ASSOCIATION_KIND } = require('../../shared/associations/custom.js');
 
 /**
  * 可授予的校级权限。三档与三种角色一一对应：
- *   schoolAdmin        写 school_roles（校级管理员）
- *   associationLeader  写 memberships.role='leader'（协会负责人）
- *   collegeLeader      写 memberships.role='staff' + collegeId（学院负责人）
+ *   schoolAdmin           写 school_roles（校级管理员）
+ *   associationLeader     写 memberships.role='leader'（协会负责人）
+ *   associationAssistant  写 memberships.role='staff'（协会协管，不分学院）
  */
 const PERMISSION = Object.freeze({
   SCHOOL_ADMIN: 'schoolAdmin',
   ASSOCIATION_LEADER: 'associationLeader',
-  COLLEGE_LEADER: 'collegeLeader',
+  ASSOCIATION_ASSISTANT: 'associationAssistant',
 });
 
 /** 权限的中文名，供界面拼选项与列表标签 */
 const PERMISSION_LABEL = Object.freeze({
   schoolAdmin: '校级管理员',
   associationLeader: '协会负责人',
-  collegeLeader: '学院负责人',
+  associationAssistant: '协会协管',
 });
 
 /** 目标没有管理角色时的兜底标签 */
@@ -37,11 +37,11 @@ function permissionOf(schoolRole, membership) {
   if (schoolRole && schoolRole.status === 'active' && schoolRole.role === SCHOOL_ROLE.ADMIN) {
     return PERMISSION.SCHOOL_ADMIN;
   }
-  if (membership && membership.status === 'active' && membership.role === 'leader') {
+  if (membership && membership.kind !== 'transfer' && membership.status === 'active' && membership.role === 'leader') {
     return PERMISSION.ASSOCIATION_LEADER;
   }
-  if (membership && membership.status === 'active' && membership.role === 'staff' && membership.collegeId) {
-    return PERMISSION.COLLEGE_LEADER;
+  if (membership && membership.kind !== 'transfer' && membership.status === 'active' && membership.role === 'staff') {
+    return PERMISSION.ASSOCIATION_ASSISTANT;
   }
   return '';
 }
@@ -100,14 +100,14 @@ function canReadSchool(ctx) {
 function grantablePermissions(ctx) {
   if (!schoolReadable(ctx)) return [];
   if (isPlatformAdminCtx(ctx)) {
-    return [PERMISSION.SCHOOL_ADMIN, PERMISSION.ASSOCIATION_LEADER, PERMISSION.COLLEGE_LEADER];
+    return [PERMISSION.SCHOOL_ADMIN, PERMISSION.ASSOCIATION_LEADER, PERMISSION.ASSOCIATION_ASSISTANT];
   }
   if (!isLocalActiveMember(ctx)) return [];
-  const schoolAdmin = ctx.schoolRole && ctx.schoolRole.status === 'active' &&
+  const schoolAdmin = ctx.schoolRole && ctx.schoolRole.kind !== 'transfer' && ctx.schoolRole.status === 'active' &&
     ctx.schoolRole.role === SCHOOL_ROLE.ADMIN;
-  const leader = ctx.membership && ctx.membership.status === 'active' && ctx.membership.role === 'leader';
-  if (schoolAdmin) return [PERMISSION.ASSOCIATION_LEADER, PERMISSION.COLLEGE_LEADER];
-  if (leader) return [PERMISSION.COLLEGE_LEADER];
+  const leader = ctx.membership && ctx.membership.kind !== 'transfer' && ctx.membership.status === 'active' && ctx.membership.role === 'leader';
+  if (schoolAdmin) return [PERMISSION.ASSOCIATION_LEADER, PERMISSION.ASSOCIATION_ASSISTANT];
+  if (leader) return [PERMISSION.ASSOCIATION_ASSISTANT];
   return [];
 }
 
@@ -122,18 +122,27 @@ function canGrantPermission(ctx, permission) {
 }
 
 /**
- * 校级「学院总领队」在无协会石榴籽杯（kind === 'cup_only'）下是否具备目标学院管理权。
- * 常设协会项目绝不穿透借权；存量未显式授予 'cup' 范围的运动会部长不放行。
+ * 校级「学院体育部长 / 学院协管」在石榴籽杯及全部运动项目（含常设协会与 cup_only）下
+ * 是否具备目标学院管理权。
+ * 存量未显式授予 'cup' 范围的记录仍不放行。
  */
 function isActiveCupCollegeLead(ctx, collegeId = '') {
-  if (!ctx || !ctx.associationConfig || ctx.associationConfig.kind !== ASSOCIATION_KIND.CUP_ONLY) {
-    return false;
-  }
   if (!isLocalActiveMember(ctx)) return false;
-  const lead = ctx.cupCollegeLead;
-  if (!lead || lead.schoolId !== ctx.schoolId || lead.userId !== ctx.actorId) return false;
+  const lead = ctx.collegeLead || ctx.cupCollegeLead;
+  if (!lead || !isCollegeLeadDoc(lead) || lead.schoolId !== ctx.schoolId || lead.userId !== ctx.actorId) return false;
   if (!lead.collegeId || (collegeId && lead.collegeId !== collegeId)) return false;
   return hasCollegeLeadScope(lead, COLLEGE_LEAD_SCOPE.CUP);
+}
+
+/**
+ * 校级「学院体育部长 / 学院协管」是否具备本院院级办赛权（'college_host'）。
+ */
+function isActiveCollegeHost(ctx, collegeId = '') {
+  if (!isLocalActiveMember(ctx)) return false;
+  const lead = ctx.collegeLead || ctx.cupCollegeLead;
+  if (!lead || !isCollegeLeadDoc(lead) || lead.schoolId !== ctx.schoolId || lead.userId !== ctx.actorId) return false;
+  if (!lead.collegeId || (collegeId && lead.collegeId !== collegeId)) return false;
+  return hasCollegeLeadScope(lead, COLLEGE_LEAD_SCOPE.COLLEGE_HOST);
 }
 
 function canSchoolAction(ctx, action, resource) {
@@ -151,14 +160,13 @@ function canSchoolAction(ctx, action, resource) {
   if (action === 'participate') return Boolean(memberActive);
   if (ctx.actor.platformRole === PLATFORM_ROLE.ADMIN) return true;
   if (!memberActive) return false;
-  const schoolAdmin = ctx.schoolRole && ctx.schoolRole.status === 'active' && ctx.schoolRole.role === 'admin';
-  const membership = ctx.membership && ctx.membership.status === 'active' ? ctx.membership : null;
+  const schoolAdmin = ctx.schoolRole && ctx.schoolRole.kind !== 'transfer' && ctx.schoolRole.status === 'active' && ctx.schoolRole.role === 'admin';
+  const membership = ctx.membership && ctx.membership.kind !== 'transfer' && ctx.membership.status === 'active' ? ctx.membership : null;
+  const isAssocManager = Boolean(membership && (membership.role === 'leader' || membership.role === 'staff'));
   if (action === 'readMembers') return true;
   if (action === 'reviewMembers' || action === 'manageSchool') return Boolean(schoolAdmin);
-  if (action === 'manageAssociation') return Boolean(schoolAdmin || membership && membership.role === 'leader');
-  return Boolean(schoolAdmin || (membership && (membership.role === 'leader' ||
-    membership.role === 'staff' && resource.collegeId && membership.collegeId === resource.collegeId))
-    || isActiveCupCollegeLead(ctx, resource.collegeId));
+  if (action === 'manageAssociation') return Boolean(schoolAdmin || isAssocManager);
+  return Boolean(schoolAdmin || isAssocManager || isActiveCupCollegeLead(ctx, resource.collegeId));
 }
 
 module.exports = {
@@ -168,6 +176,7 @@ module.exports = {
   isPlatformAdminCtx,
   isLocalActiveMember,
   isActiveCupCollegeLead,
+  isActiveCollegeHost,
   permissionOf,
   permissionLabelOf,
   grantablePermissions,

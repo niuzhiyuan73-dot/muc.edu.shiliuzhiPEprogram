@@ -6,7 +6,7 @@ const schoolHomeService = require('../server/services/school-home-service.js');
 const schoolAssociationService = require('../server/services/school-association-service.js');
 const { buildSchoolContext } = require('../server/services/school-context.js');
 const { buildMeetContext } = require('../server/services/meet-context.js');
-const { meetRequestScope } = require('../shared/utils/meet-scope.js');
+const { meetRequestScope, meetCollegeLeadKey, COLLEGE_LEAD_ROLE, COLLEGE_LEAD_SCOPE } = require('../shared/utils/meet-scope.js');
 const {
   LEGACY_SCHOOL_ID, schoolScope, schoolKey,
   schoolMemberKey, schoolMembershipKey,
@@ -213,9 +213,14 @@ function reset(options = {}) {
   seed.schoolMembers.push({ _id: schoolMemberKey('demo_muc_college_leader', LEGACY_SCHOOL_ID),
     userId: 'demo_muc_college_leader', schoolId: LEGACY_SCHOOL_ID, collegeId: 'c02',
     studentId: 'demo-college-leader', status: 'active', simulated: true });
-  seed.memberships.push({ _id: schoolMembershipKey('demo_muc_college_leader', { schoolId: LEGACY_SCHOOL_ID, association: 'pkb' }),
-    userId: 'demo_muc_college_leader', schoolId: LEGACY_SCHOOL_ID, association: 'pkb',
-    role: 'staff', collegeId: 'c02', status: 'active', simulated: true });
+  seed.sportsMeetCollegeLeads = seed.sportsMeetCollegeLeads || [];
+  seed.sportsMeetCollegeLeads.push({
+    _id: meetCollegeLeadKey(LEGACY_SCHOOL_ID, 'c02', 'demo_muc_college_leader'),
+    schoolId: LEGACY_SCHOOL_ID, collegeId: 'c02', userId: 'demo_muc_college_leader',
+    leadRole: COLLEGE_LEAD_ROLE.DIRECTOR,
+    scopes: [COLLEGE_LEAD_SCOPE.MEET, COLLEGE_LEAD_SCOPE.CUP],
+    status: 'active', simulated: true,
+  });
   attachLegacyMembers(seed);
   if (options.withDemoContent !== false) {
     const content = createSchoolDemoContent();

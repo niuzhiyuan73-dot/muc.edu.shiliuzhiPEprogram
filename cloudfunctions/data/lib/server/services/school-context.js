@@ -2,7 +2,7 @@
 const {
   schoolScope, schoolAssociationKey, schoolMemberKey, schoolRoleKey, schoolMembershipKey,
 } = require('../../shared/utils/school.js');
-const { meetCollegeLeadKey } = require('../../shared/utils/meet-scope.js');
+const { findCollegeLeadDoc } = require('./meet-permission.js');
 const { getBuiltinAssociation } = require('../../shared/associations/registry.js');
 const { ASSOCIATION_KIND, resolveAssociationConfig } = require('../../shared/associations/custom.js');
 const contextCache = require('./context-cache.js');
@@ -13,6 +13,7 @@ const SCHOOL_ONLY_ALLOWED = new Set([
   'applySchoolMembership', 'getMySchoolMembership', 'getSchoolApplications', 'reviewSchoolMembership',
   'applySchoolTransfer', 'reviewSchoolTransfer', 'cancelSchoolTransfer',
   'updateSchoolProfile', 'deactivateMySchoolAccount',
+  'requestSchoolRoleTransfer', 'respondSchoolRoleTransfer', 'cancelSchoolRoleTransfer',
   'listSchoolAnnouncements', 'publishSchoolAnnouncement', 'archiveSchoolAnnouncement',
 ]);
 
@@ -92,11 +93,37 @@ async function buildSchoolContext({
   }
   const owned = (doc) => doc && doc.schoolId === target.schoolId && doc.userId === actor._id ? doc : null;
   const ownedMember = owned(member);
+  const ownedRole = owned(role);
+  let ownedMembership = owned(membership) && membership.kind !== 'transfer' && membership.association === target.association ? membership : null;
+  if (ownedMembership && ownedMembership.status === 'active' && ownedMembership.role === 'staff' && ownedMembership.appointedBy) {
+    const appointerMb = await repo.memberships.get(schoolMembershipKey(ownedMembership.appointedBy, target));
+    const appointerActive = Boolean(
+      appointerMb
+      && appointerMb.kind !== 'transfer'
+      && appointerMb.schoolId === target.schoolId
+      && appointerMb.association === target.association
+      && appointerMb.userId === ownedMembership.appointedBy
+      && appointerMb.status === 'active'
+      && appointerMb.role === 'leader',
+    );
+    if (!appointerActive) ownedMembership = null;
+  }
+  const alreadyCoversCollege = Boolean(
+    (actor && actor.platformStatus === 'active' && actor.platformRole === 'admin')
+    || (ownedRole && ownedRole.status === 'active' && ownedRole.role === 'admin')
+    || (ownedMembership && ownedMembership.status === 'active' && (
+      ownedMembership.role === 'leader' || ownedMembership.role === 'staff'
+    )),
+  );
   let cupCollegeLead = null;
-  if (associationConfig && associationConfig.kind === ASSOCIATION_KIND.CUP_ONLY && actor && ownedMember
+  if (!alreadyCoversCollege && associationConfig && actor && ownedMember
     && ownedMember.status === 'active' && ownedMember.collegeId && repo.sportsMeetCollegeLeads) {
-    const rawLead = await repo.sportsMeetCollegeLeads.getById(
-      meetCollegeLeadKey(target.schoolId, ownedMember.collegeId),
+    const rawLead = await findCollegeLeadDoc(
+      repo.sportsMeetCollegeLeads,
+      target.schoolId,
+      ownedMember.collegeId,
+      actor._id,
+      { parallel: !serial },
     );
     if (rawLead && rawLead.schoolId === target.schoolId && rawLead.collegeId === ownedMember.collegeId) {
       cupCollegeLead = rawLead;
@@ -106,9 +133,10 @@ async function buildSchoolContext({
   // 云端按 OpenID 解析 actor；模拟端按 actorId 解析，回填该账号的 openId 以对齐语义。
   const resolvedOpenId = openId || (actor && actor.openId) || '';
   const docs = { actor, openId: resolvedOpenId, actorId: actor ? actor._id : '',
-    school, schoolAssociation: associationConfig ? schoolAssociation : null, associationConfig, schoolMember: ownedMember, schoolRole: owned(role),
-    membership: owned(membership) && membership.association === target.association ? membership : null,
-    cupCollegeLead };
+    school, schoolAssociation: associationConfig ? schoolAssociation : null, associationConfig, schoolMember: ownedMember, schoolRole: ownedRole,
+    membership: ownedMembership,
+    cupCollegeLead,
+    collegeLead: cupCollegeLead };
   // 学校身份不能写进协会读缓存，也不能携带已停用项目的管理权。
   if (!associationConfig) docs.schoolIdentityAction = identityAction;
   if (cacheable && associationConfig) contextCache.set(cacheKey, docs, readStartedAt);

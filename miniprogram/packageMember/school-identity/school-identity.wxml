@@ -14,6 +14,20 @@
   <view wx:if="{{notice}}" class="card hint">{{notice}}</view>
   <view wx:if="{{loading}}" class="card hint">正在读取学校信息…</view>
   <block wx:else>
+    <view wx:for="{{incomingRoleTransfers}}" wx:key="permission" class="card">
+      <view class="card-title">收到{{item.permissionLabel}}交接邀请</view>
+      <view class="hint">{{item.fromName || item.fromUserId}} 邀请你接任{{item.permissionLabel}}</view>
+      <view class="hint">{{item.warning}}</view>
+      <view class="actions">
+        <button size="mini" class="btn btn-primary" data-permission="{{item.permission}}" disabled="{{submitting}}" bindtap="onAcceptRoleTransfer">同意接任</button>
+        <button size="mini" data-permission="{{item.permission}}" disabled="{{submitting}}" bindtap="onRejectRoleTransfer">拒绝</button>
+      </view>
+    </view>
+    <view wx:for="{{outgoingRoleTransfers}}" wx:key="permission" class="card">
+      <view class="card-title">已发起{{item.permissionLabel}}交接</view>
+      <view class="hint">等待 {{item.toName || item.toUserId}} 确认（{{item.warning}}）。</view>
+      <button size="mini" class="btn btn-ghost" data-permission="{{item.permission}}" data-to-user-id="{{item.toUserId}}" disabled="{{submitting}}" bindtap="onCancelRoleTransfer">撤回交接</button>
+    </view>
     <view wx:if="{{user}}" class="card">
       <view class="card-title">{{user.nickName || '当前账号'}} · {{statusText}}</view>
       <view wx:if="{{account.reviewReason}}" class="hint">审核说明：{{account.reviewReason}}</view>
@@ -69,25 +83,16 @@
         <view class="member-main">
           <view class="applicant-name">{{item.nickName}}</view>
           <view class="hint member-meta">学籍：{{item.collegeName || '学院待补充'}}<block wx:if="{{!readOnly}}"> · {{item.permissionLabel}}</block></view>
-          <view wx:if="{{!readOnly && item.managedCollegeName}}" class="hint">管理：{{item.managedCollegeName}}</view>
         </view>
         <view class="member-actions">
           <button wx:if="{{grants.length && item.userId !== user.userId}}" size="mini" data-user-id="{{item.userId}}" disabled="{{submitting}}" bindtap="onGrant">指定权限</button>
+          <button wx:if="{{(canTransferSchoolAdmin || canTransferAssociationLeader) && item.userId !== user.userId}}" size="mini" class="btn btn-outline" data-user-id="{{item.userId}}" disabled="{{submitting}}" bindtap="onRequestRoleTransfer">传位交接</button>
           <button wx:if="{{grants.length && item.userId !== user.userId}}" size="mini" class="btn btn-outline" data-user-id="{{item.userId}}" disabled="{{submitting}}" bindtap="onAdjustRating">调整评级</button>
         </view>
       </view>
       <view wx:if="{{!members.length && memberHasMore}}" class="hint">正在跳过失效记录，请继续加载成员。</view>
       <!-- 名册分页：一页 50 人（回包体积有上限，见 getSchoolMembers 的说明） -->
       <button wx:if="{{memberHasMore}}" size="mini" class="btn btn-ghost" disabled="{{memberLoadingMore}}" bindtap="onLoadMoreMembers">{{memberLoadingMore ? '加载中…' : '加载更多'}}</button>
-    </view>
-    <view wx:if="{{grantEditor}}" class="card">
-      <view class="card-title">为 {{grantEditor.name}} 指定管理学院</view>
-      <picker range="{{colleges}}" range-key="name" value="{{grantEditor.collegeIndex}}" disabled="{{submitting}}" bindchange="onGrantCollegeChange">
-        <view class="selection">{{colleges[grantEditor.collegeIndex].name}} ›</view>
-      </picker>
-      <view class="hint">管理学院可以与学籍学院不同。</view>
-      <button class="btn btn-primary" disabled="{{submitting}}" bindtap="onConfirmGrant">确认授权</button>
-      <button class="btn btn-ghost" disabled="{{submitting}}" bindtap="onCancelGrant">取消</button>
     </view>
     <!-- 管理员评级调整：审计必填原因，且不产生比赛记录（Elo 交接 §5.3） -->
     <view wx:if="{{ratingEditor}}" class="card">

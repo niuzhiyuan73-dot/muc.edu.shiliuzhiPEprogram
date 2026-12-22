@@ -5,7 +5,7 @@ const { schoolMembershipKey } = require('../../shared/utils/school');
 const { isLocalActiveMember } = require('./school-permission');
 const { PLATFORM_STATUS } = require('../../shared/utils/school');
 const { canManageAssociationSpace } = require('./association-space-permission');
-const { canManageMeet } = require('./meet-permission');
+const { canManageMeet, findCollegeLeadDoc } = require('./meet-permission');
 const { legacyRoleOf } = require('./school-actor');
 const { canConfirm, needsScore } = require('../../shared/services/match-record');
 const { formatDateTime } = require('../../shared/utils/format');
@@ -28,12 +28,17 @@ async function authority(ctx) {
     && ctx.schoolMember.schoolId === ctx.schoolId && ctx.schoolMember.collegeId)
     ? ctx.schoolMember.collegeId
     : '';
-  const hasCupProject = activeConfigs.some(assoc => assoc.kind === ASSOCIATION_KIND.CUP_ONLY);
-  const leadDoc = hasCupProject && leadCollegeId && ctx.repo.sportsMeetCollegeLeads
-    ? await ctx.repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(ctx.schoolId, leadCollegeId))
+  const leadDoc = leadCollegeId && ctx.repo.sportsMeetCollegeLeads
+    ? await findCollegeLeadDoc(
+      ctx.repo.sportsMeetCollegeLeads,
+      ctx.schoolId,
+      leadCollegeId,
+      ctx.actorId,
+      { parallel: true },
+    )
     : null;
   const activeCupLead = Boolean(
-    leadDoc && leadDoc.schoolId === ctx.schoolId && leadDoc.collegeId === leadCollegeId
+    leadDoc && leadDoc.kind !== 'counter' && leadDoc.schoolId === ctx.schoolId && leadDoc.collegeId === leadCollegeId
     && leadDoc.status === 'active' && leadDoc.userId === ctx.actorId
     && hasCollegeLeadScope(leadDoc, COLLEGE_LEAD_SCOPE.CUP),
   );
@@ -43,11 +48,20 @@ async function authority(ctx) {
       schoolId: ctx.schoolId, association: assoc.id, status: 'active',
     };
     const membership = await ctx.repo.memberships.get(schoolMembershipKey(ctx.actorId, target));
-    const owned = membership && membership.schoolId === ctx.schoolId && membership.association === assoc.id && membership.userId === ctx.actorId ? membership : null;
-    const cupCollegeLead = assoc.kind === ASSOCIATION_KIND.CUP_ONLY && activeCupLead ? leadDoc : null;
-    const scoped = { ...ctx, ...target, schoolAssociation, associationConfig: assoc, membership: owned, cupCollegeLead };
-    const collegeId = (owned && owned.status === 'active' && owned.role === 'staff' ? owned.collegeId || '' : '')
-      || (cupCollegeLead ? leadCollegeId : '');
+    let owned = membership && membership.kind !== 'transfer' && membership.schoolId === ctx.schoolId
+      && membership.association === assoc.id && membership.userId === ctx.actorId ? membership : null;
+    if (owned && owned.status === 'active' && owned.role === 'staff' && owned.appointedBy) {
+      const appointerMb = await ctx.repo.memberships.get(schoolMembershipKey(owned.appointedBy, target));
+      const appointerActive = Boolean(
+        appointerMb && appointerMb.kind !== 'transfer' && appointerMb.schoolId === ctx.schoolId
+        && appointerMb.association === assoc.id && appointerMb.userId === owned.appointedBy
+        && appointerMb.status === 'active' && appointerMb.role === 'leader',
+      );
+      if (!appointerActive) owned = null;
+    }
+    const cupCollegeLead = activeCupLead ? leadDoc : null;
+    const scoped = { ...ctx, ...target, schoolAssociation, associationConfig: assoc, membership: owned, cupCollegeLead, collegeLead: cupCollegeLead };
+    const collegeId = cupCollegeLead ? leadCollegeId : '';
     return { association: assoc.id, sportName: assoc.sportName, managed: canManageAssociationSpace(scoped), role: legacyRoleOf(scoped),
       collegeId };
   });

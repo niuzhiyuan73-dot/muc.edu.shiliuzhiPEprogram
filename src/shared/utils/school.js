@@ -11,6 +11,12 @@ const SCHOOL_MEMBER_STATUS = Object.freeze({
 const PLATFORM_STATUS = Object.freeze({ ACTIVE: 'active', DISABLED: 'disabled' });
 const PLATFORM_ROLE = Object.freeze({ MEMBER: 'member', ADMIN: 'admin' });
 const SCHOOL_ROLE = Object.freeze({ ADMIN: 'admin' });
+const ROLE_TRANSFER_STATUS = Object.freeze({
+  PENDING: 'pending', ACCEPTED: 'accepted', REJECTED: 'rejected', CANCELED: 'canceled',
+});
+const SCHOOL_ADMIN_TRANSFER_WARNING = '交接经对方确认生效后，你将卸任本校校级管理员；此前你任命的其他人员不受影响';
+const ASSOCIATION_LEADER_TRANSFER_WARNING = '交接经对方确认生效后，你将卸任本协会负责人，且由你任命的协会协管将自动撤销权限';
+const ASSOCIATION_ASSISTANT_MAX = 20;
 const LEGACY_SCHOOL_ID = 'muc';
 
 /** 单个键字段的长度上限（见 schoolKey 里的说明）。 */
@@ -67,6 +73,7 @@ function keyDigest(input) {
 
 const schoolMemberKey = (userId, schoolId) => schoolKey('sm', requireSchoolId(schoolId), userId);
 const schoolRoleKey = (userId, schoolId) => schoolKey('sr', requireSchoolId(schoolId), userId);
+const schoolRoleTransferKey = (schoolId, toUserId) => schoolKey('srtr', requireSchoolId(schoolId), toUserId);
 const schoolAssociationKey = (scope) => {
   const s = schoolScope(scope);
   return schoolKey('sa', s.schoolId, s.association);
@@ -74,6 +81,10 @@ const schoolAssociationKey = (scope) => {
 const schoolMembershipKey = (userId, scope) => {
   const s = schoolScope(scope);
   return schoolKey('mb', s.schoolId, s.association, userId);
+};
+const associationLeaderTransferKey = (scope, toUserId) => {
+  const s = schoolScope(scope);
+  return schoolKey('mbtr', s.schoolId, s.association, toUserId);
 };
 const collegeKey = (schoolId, collegeId) => schoolKey('co', requireSchoolId(schoolId), collegeId);
 // 会员评级表（Elo 逐场结算）：每个「学校 + 协会 + 用户 + 池」一条。
@@ -225,8 +236,11 @@ function belongsToSchoolScope(doc, scope) {
 
 module.exports = {
   SCHOOL_STATUS, SCHOOL_MEMBER_STATUS, PLATFORM_STATUS, PLATFORM_ROLE, SCHOOL_ROLE,
+  ROLE_TRANSFER_STATUS, SCHOOL_ADMIN_TRANSFER_WARNING, ASSOCIATION_LEADER_TRANSFER_WARNING,
+  ASSOCIATION_ASSISTANT_MAX,
   LEGACY_SCHOOL_ID, requireSchoolId, schoolScope, schoolKey, keyDigest, schoolMemberKey,
-  schoolRoleKey, schoolAssociationKey, schoolMembershipKey, collegeKey,
+  schoolRoleKey, schoolRoleTransferKey, schoolAssociationKey, schoolMembershipKey,
+  associationLeaderTransferKey, collegeKey,
   scopeKey, belongsToSchoolScope,
   associationGroupKey, associationGroupMemberKey, associationGroupNameKey,
   associationNoticeKey, associationTrainingKey, trainingRegistrationKey,

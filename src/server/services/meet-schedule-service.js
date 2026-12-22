@@ -26,7 +26,9 @@ const {
 const { schoolMemberKey, SCHOOL_MEMBER_STATUS } = require('../../shared/utils/school.js');
 const { MEET_SCORE_TYPE, getTemplate, HEAT_MODE } = require('../../shared/services/meet-event-catalog.js');
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
-const { meetReadable, canManageMeet, isChiefJudge } = require('./meet-permission.js');
+const {
+  meetReadable, canManageMeet, isChiefJudge, findCollegeLeadDoc, isActiveCollegeDirector,
+} = require('./meet-permission.js');
 const { loadColleges } = require('./college-directory.js');
 const { registrationStillOpen } = require('./meet-registration-service.js');
 
@@ -905,11 +907,23 @@ async function getMyMeetJudgeTasks(payload = {}, ctx) {
  */
 async function listMeetJudgeCandidates(payload = {}, ctx) {
   if (!meetReadable(ctx) || !ctx.meetId) return refused('请先登录');
-  if (!canManageMeet(ctx)) return refused('只有校级管理员及以上可以指派裁判');
+  const isAdmin = canManageMeet(ctx);
+  let restrictCollegeId = '';
+  if (!isAdmin) {
+    const ownCollege = ctx.schoolMember && ctx.schoolMember.collegeId ? ctx.schoolMember.collegeId : '';
+    const lead = ownCollege
+      ? await findCollegeLeadDoc(ctx.repo.sportsMeetCollegeLeads, ctx.schoolId, ownCollege, ctx.actorId, { parallel: true })
+      : null;
+    if (!isActiveCollegeDirector(ctx, lead, ownCollege)) {
+      return refused('只有校级管理员及以上可以指派裁判');
+    }
+    restrictCollegeId = ownCollege;
+  }
 
   const keyword = String(payload.keyword || '').trim();
   const members = await ctx.repo.schoolMembers.listBySchool(ctx.schoolId);
-  const active = members.filter((doc) => doc.status === SCHOOL_MEMBER_STATUS.ACTIVE);
+  const active = members.filter((doc) => doc.status === SCHOOL_MEMBER_STATUS.ACTIVE
+    && (!restrictCollegeId || doc.collegeId === restrictCollegeId));
   const users = active.length
     ? await ctx.repo.users.listByIds(active.map(member => member.userId))
     : [];

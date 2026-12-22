@@ -22,7 +22,7 @@ const { createBasketballLive, applyBasketballOperation, basketballLiveView, BASK
 const { buildDirectory } = require('./school-actor.js');
 const { loadTeamProfileData, indexMatches } = require('./team-profile-data.js');
 const { buildSchoolContext } = require('./school-context.js');
-const { canSchoolAction } = require('./school-permission.js');
+const { canSchoolAction, isActiveCupCollegeLead } = require('./school-permission.js');
 const { schoolKey, schoolMemberKey, schoolMembershipKey, teamMemberKey, collegeTeamKey, PLATFORM_STATUS } = require('../../shared/utils/school.js');
 const {
   TEAM_STATUS, TEAM_MEMBER_STATUS, TEAM_EVENT_STATUS, TEAM_ENTRY_STATUS, TEAM_MATCH_STATUS,
@@ -311,8 +311,7 @@ async function listTeamEvents(payload = {}, ctx) {
 
   // 「我能不能报名」：本院院队的报名处在什么状态。
   // 院队编号是确定性派生的，所以不必先把队读出来就能与报名记录比对。
-  const managedCollegeId = (ctx.membership && ctx.membership.status === 'active'
-    && ctx.membership.role === 'staff' && ctx.membership.collegeId) || '';
+  const managedCollegeId = (isActiveCupCollegeLead(ctx) && (ctx.collegeLead || ctx.cupCollegeLead).collegeId) || '';
   const myCollegeId = managedCollegeId || (ctx.schoolMember && ctx.schoolMember.collegeId) || '';
   const myTeamId = myCollegeId ? collegeTeamKey(myCollegeId, ctx) : '';
   const canManageMyCollege = Boolean(myCollegeId) && canSchoolAction(ctx, 'manageCollege', {
@@ -562,8 +561,7 @@ async function getTeamEvent(payload = {}, ctx) {
  * 必须用同一份范围：否则管理员看到的候选与统计的人数会来自不同集合。
  */
 function collegeEntryScope(ctx, dir, manage) {
-  const managedCollegeId = (ctx.membership && ctx.membership.status === 'active'
-    && ctx.membership.role === 'staff' && ctx.membership.collegeId) || '';
+  const managedCollegeId = (isActiveCupCollegeLead(ctx) && (ctx.collegeLead || ctx.cupCollegeLead).collegeId) || '';
   const myCollegeId = managedCollegeId || dir.collegeIdOf(ctx.actorId) || '';
   const managesOwn = Boolean(myCollegeId) && canSchoolAction(ctx, 'manageCollege', {
     schoolId: ctx.schoolId, association: ctx.association, collegeId: myCollegeId,

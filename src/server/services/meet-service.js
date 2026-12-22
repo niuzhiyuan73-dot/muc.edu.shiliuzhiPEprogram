@@ -42,8 +42,9 @@ const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const { schoolMemberKey } = require('../../shared/utils/school.js');
 const { countsTowardPersonalQuota } = require('../../shared/services/meet-measure.js');
 const { registrationWindow, registrationStillOpen } = require('./meet-registration-service.js');
-const { meetReadable, canManageMeet, canPublishMeetResult, canLeadCollegeMeet } = require('./meet-permission.js');
-const { meetCollegeLeadKey } = require('../../shared/utils/meet-scope.js');
+const {
+  meetReadable, canManageMeet, canPublishMeetResult, canLeadCollegeMeet, findCollegeLeadDoc,
+} = require('./meet-permission.js');
 const { compareCode } = require('../../shared/utils/text-order.js');
 
 // 【DTO 为什么也带 ok:true】（2026-10-28 第十轮只读审计 P2）
@@ -890,7 +891,13 @@ async function getSportsMeet(payload = {}, ctx) {
 
   const ownCollege = detailCtx.schoolMember ? detailCtx.schoolMember.collegeId : '';
   const lead = ownCollege
-    ? await ctx.repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(detailCtx.schoolId, ownCollege))
+    ? await findCollegeLeadDoc(
+      ctx.repo.sportsMeetCollegeLeads,
+      detailCtx.schoolId,
+      ownCollege,
+      detailCtx.actorId,
+      { parallel: true },
+    )
     : null;
   // 入口标记与报名侧同一把尺子：转校后残留的授权不能继续点亮学院工作台。
   const collegeId = canLeadCollegeMeet(detailCtx, lead, ownCollege) ? ownCollege : '';

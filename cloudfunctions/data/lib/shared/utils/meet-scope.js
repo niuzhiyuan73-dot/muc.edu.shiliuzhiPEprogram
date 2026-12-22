@@ -295,17 +295,65 @@ const MEET_COLLEGE_LEAD_STATUS = Object.freeze({
   REVOKED: 'revoked',
 });
 
-/** 学院总领队 / 学院部长可授权的业务范围（存量记录缺省仅 ['meet']）。 */
+/** 学院总领队 / 学院体育部长 / 学院协管可授权的业务范围（存量记录缺省仅 ['meet']）。 */
 const COLLEGE_LEAD_SCOPE = Object.freeze({
   MEET: 'meet',
   CUP: 'cup',
+  COLLEGE_HOST: 'college_host',
 });
 const DEFAULT_COLLEGE_LEAD_SCOPES = Object.freeze([COLLEGE_LEAD_SCOPE.MEET]);
 const VALID_COLLEGE_LEAD_SCOPES = new Set(Object.values(COLLEGE_LEAD_SCOPE));
 
+/** 学院授权角色：体育部长（director，可任免本院协管）与协管（assistant，业务权限同部长）。 */
+const COLLEGE_LEAD_ROLE = Object.freeze({
+  DIRECTOR: 'director',
+  ASSISTANT: 'assistant',
+});
+const DEFAULT_COLLEGE_LEAD_ROLE = COLLEGE_LEAD_ROLE.DIRECTOR;
+const COLLEGE_LEAD_ROLE_LABEL = Object.freeze({
+  [COLLEGE_LEAD_ROLE.DIRECTOR]: '学院体育部长',
+  [COLLEGE_LEAD_ROLE.ASSISTANT]: '学院协管',
+});
+const COLLEGE_DIRECTOR_MAX = 5;
+const COLLEGE_ASSISTANT_MAX = 20;
+
+/** 归一化学院授权角色：缺省兼容存量记录为 director；非法值返回 null。 */
+function normalizeCollegeLeadRole(input) {
+  if (input === undefined || input === null || String(input).trim() === '') {
+    return DEFAULT_COLLEGE_LEAD_ROLE;
+  }
+  const role = String(input).trim();
+  if (role === COLLEGE_LEAD_ROLE.DIRECTOR || role === COLLEGE_LEAD_ROLE.ASSISTANT) return role;
+  return null;
+}
+
+/** 授权记录是否为有效的在任学院体育部长（director，排除人数版本锚点与交接单文档）。 */
+function isCollegeLeadDoc(doc) {
+  return Boolean(doc && doc.kind !== 'counter' && doc.kind !== 'transfer');
+}
+
+function isCollegeDirector(leadDoc) {
+  return Boolean(leadDoc
+    && isCollegeLeadDoc(leadDoc)
+    && leadDoc.status === MEET_COLLEGE_LEAD_STATUS.ACTIVE
+    && typeof leadDoc.userId === 'string' && leadDoc.userId
+    && normalizeCollegeLeadRole(leadDoc.leadRole) === COLLEGE_LEAD_ROLE.DIRECTOR);
+}
+
+/** 部长位置交接状态（双向确认）。 */
+const MEET_TRANSFER_STATUS = Object.freeze({
+  PENDING: 'pending',
+  ACCEPTED: 'accepted',
+  REJECTED: 'rejected',
+  CANCELED: 'canceled',
+});
+
+/** 部长传位强提醒文案（发起方与接收方确认弹窗共用同一口径）。 */
+const DIRECTOR_TRANSFER_WARNING = '交接经对方确认生效后，你将立即卸任学院体育部长，且由你任命的所有学院协管将自动注销失效';
+
 /**
- * 归一化学院部长/总领队授权范围。
- * 存量无 scopes 字段的记录按 ['meet'] 处理，绝不隐式放开石榴籽杯权限。
+ * 归一化学院部长/协管授权范围。
+ * 存量无 scopes 字段的记录按 ['meet'] 处理，绝不隐式放开石榴籽杯或院级办赛权限。
  * 显式传入非法值时返回 null。
  */
 function normalizeCollegeLeadScopes(input) {
@@ -320,23 +368,33 @@ function normalizeCollegeLeadScopes(input) {
   return normalized.length > 0 ? normalized : null;
 }
 
-/** 授权记录是否有效且包含目标业务范围（'meet' 或 'cup'）。 */
+/** 授权记录是否有效且包含目标业务范围（'meet'、'cup' 或 'college_host'）。 */
 function hasCollegeLeadScope(leadDoc, scope = COLLEGE_LEAD_SCOPE.MEET) {
-  if (!leadDoc || leadDoc.status !== MEET_COLLEGE_LEAD_STATUS.ACTIVE) return false;
+  if (!isCollegeLeadDoc(leadDoc) || leadDoc.status !== MEET_COLLEGE_LEAD_STATUS.ACTIVE) return false;
   if (typeof leadDoc.userId !== 'string' || !leadDoc.userId) return false;
   const scopes = normalizeCollegeLeadScopes(leadDoc.scopes);
   return Array.isArray(scopes) && scopes.includes(scope);
 }
 
 /**
- * 学院部长授权主键：**按学校 + 学院**，不含届次。
- *
- * 学院部长是常设角色（一届结束仍在任，下一届继续报名），所以不进 sportsMeets 范围；
- * 主键做成「一院一条」，由存储层直接保证 D12 的「一院一名」——并发授予时两条写入
- * 会撞在同一个文档上，不需要先查后写。
+ * 学院授权主键：
+ * - 传 userId：新主键 `mtl:<学校>:<学院>:<userPart(userId)>`，支持同院多人并行授权（部长 + 协管）；
+ * - 省略 userId：兼容历史单人主键 `mtl:<学校>:<学院>`（供存量兜底点读与迁移使用）。
  */
-function meetCollegeLeadKey(schoolId, collegeId) {
-  return `mtl:${part(schoolId, '学校')}:${part(collegeId, '学院')}`;
+function meetCollegeLeadKey(schoolId, collegeId, userId = '') {
+  const base = `mtl:${part(schoolId, '学校')}:${part(collegeId, '学院')}`;
+  const uid = String(userId == null ? '' : userId).trim();
+  return uid ? `${base}:${userPart(uid, '用户')}` : base;
+}
+
+/** 学院授权人数版本锚点主键：事务外计数 + 事务内比对递增，防并发超限。 */
+function meetCollegeLeadFenceKey(schoolId, collegeId) {
+  return `mtlcnt:${part(schoolId, '学校')}:${part(collegeId, '学院')}`;
+}
+
+/** 部长位置交接单主键：按接收人唯一，天然拦截两人同时向同一人传位。 */
+function meetCollegeTransferKey(schoolId, collegeId, toUserId) {
+  return `mttr:${part(schoolId, '学校')}:${part(collegeId, '学院')}:${userPart(toUserId, '用户')}`;
 }
 
 /**
@@ -361,6 +419,16 @@ module.exports = {
   MEET_COLLEGE_LEAD_STATUS,
   COLLEGE_LEAD_SCOPE,
   DEFAULT_COLLEGE_LEAD_SCOPES,
+  COLLEGE_LEAD_ROLE,
+  DEFAULT_COLLEGE_LEAD_ROLE,
+  COLLEGE_LEAD_ROLE_LABEL,
+  COLLEGE_DIRECTOR_MAX,
+  COLLEGE_ASSISTANT_MAX,
+  normalizeCollegeLeadRole,
+  isCollegeLeadDoc,
+  isCollegeDirector,
+  MEET_TRANSFER_STATUS,
+  DIRECTOR_TRANSFER_WARNING,
   normalizeCollegeLeadScopes,
   hasCollegeLeadScope,
   MEET_EVENT_STATUS,
@@ -373,6 +441,8 @@ module.exports = {
   meetEventKey,
   meetCollegeKey,
   meetCollegeLeadKey,
+  meetCollegeLeadFenceKey,
+  meetCollegeTransferKey,
   meetInterestKey,
   meetEntryKey,
   meetQuotaKey,

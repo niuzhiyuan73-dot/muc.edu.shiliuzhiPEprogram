@@ -37,9 +37,18 @@ function fixture() {
   };
   add('staff_c01', 'c01');
   add('staff_c02', 'c02');
-  // 学院负责人 = staff + collegeId（与学院赛交名单同一档）
-  seed.memberships.find(row => row.userId === 'staff_c01').role = 'staff';
-  seed.memberships.find(row => row.userId === 'staff_c02').role = 'staff';
+  // 学院负责人 = sportsMeetCollegeLeads + cup 范围
+  const { meetCollegeLeadKey, COLLEGE_LEAD_ROLE, COLLEGE_LEAD_SCOPE } = require('../src/shared/utils/meet-scope');
+  seed.sportsMeetCollegeLeads = seed.sportsMeetCollegeLeads || [];
+  for (const [uid, cid] of [['staff_c01', 'c01'], ['staff_c02', 'c02']]) {
+    seed.sportsMeetCollegeLeads.push({
+      _id: meetCollegeLeadKey('muc', cid, uid),
+      schoolId: 'muc', collegeId: cid, userId: uid,
+      leadRole: COLLEGE_LEAD_ROLE.DIRECTOR,
+      scopes: [COLLEGE_LEAD_SCOPE.MEET, COLLEGE_LEAD_SCOPE.CUP],
+      status: 'active',
+    });
+  }
   for (let i = 1; i <= 5; i += 1) add(`c02_p${i}`, 'c02');
   // c03：有会员、但从来没有学院负责人（校管代报的场景）
   for (let i = 1; i <= 5; i += 1) add(`c03_p${i}`, 'c03');

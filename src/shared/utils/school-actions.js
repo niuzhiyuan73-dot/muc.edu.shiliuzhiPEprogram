@@ -37,6 +37,7 @@ const SCHOOL_IDENTITY_ACTIONS = Object.freeze([
   'deactivateMySchoolAccount',
   'listSchoolAssociations',   'createSchoolAssociation',  'updateSchoolAssociation',
   'setSchoolAssociationStatus',
+  'requestSchoolRoleTransfer', 'respondSchoolRoleTransfer', 'cancelSchoolRoleTransfer',
 ]);
 
 /** 协会空间（`forAssociationSpace` 声明，119 个）。 */
@@ -118,9 +119,12 @@ const SCHOOL_MEET_ACTIONS = Object.freeze([
   'getSportsMeet',               'listSportsEventTemplates', 'configureMeetEvent',
   'publishMeetRegistration',     'deleteSportsMeet',            'removeMeetEvent',
   'listMeetColleges',            'setMeetEventProcedure',
-  // 学院部长授权（B3）
+  // 学院部长授权（B3）与双向确认交接（P0.5）
   'grantMeetCollegeLead',        'revokeMeetCollegeLead',
   'listMeetCollegeLeads',        'getMyMeetCollegeLead',
+  'requestMeetCollegeDirectorTransfer',
+  'respondMeetCollegeDirectorTransfer',
+  'cancelMeetCollegeDirectorTransfer',
   // 报名主链（B5）：学生意向 / 学院提交 / 校级审核 / 补报窗口
   'submitMeetInterest',          'withdrawMeetInterest',        'getMyMeetParticipation',
   'listMeetCollegeEvents',       'getMeetApplicantPool',

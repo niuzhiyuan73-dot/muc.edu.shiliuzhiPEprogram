@@ -65,10 +65,20 @@ function emptyForm() {
 
 function scopeTextOf(scopes) {
   const list = Array.isArray(scopes) && scopes.length > 0 ? scopes : ['meet'];
-  const hasM = list.includes('meet');
-  const hasC = list.includes('cup');
-  if (hasM && hasC) return '运动会 + 石榴籽杯';
-  return hasC ? '仅石榴籽杯' : '仅运动会';
+  const labels = [];
+  if (list.includes('meet')) labels.push('运动会');
+  if (list.includes('cup')) labels.push('石榴籽杯');
+  if (list.includes('college_host')) labels.push('院级办赛');
+  return labels.length > 0 ? labels.join(' + ') : '仅运动会';
+}
+
+function summarizeCollegeLeads(leads) {
+  if (!Array.isArray(leads) || leads.length === 0) return '未任命';
+  const first = leads[0];
+  const firstName = first.name || first.userId;
+  return leads.length === 1
+    ? `${firstName}（${first.leadRoleLabel || '学院体育部长'}）`
+    : `${firstName} 等 ${leads.length} 人`;
 }
 
 function genRequestId(prefix = 'pm') {
@@ -105,8 +115,11 @@ Page({
     selectedCollegeId: '',
     selectedCollegeName: '',
     currentLead: null,
+    currentLeads: [],
+    leadRole: 'director',
     leadScopeMeet: true,
     leadScopeCup: true,
+    leadScopeCollegeHost: false,
     leadKeyword: '',
     memberCandidates: [],
     memberCursor: '',
@@ -206,22 +219,31 @@ Page({
       const colleges = (collegeRes && collegeRes.items) || [];
       const leadItems = ((leadRes && leadRes.items) || []).map((row) => ({
         ...row,
+        leadRole: row.leadRole || 'director',
+        leadRoleLabel: row.leadRoleLabel || (row.leadRole === 'assistant' ? '学院协管' : '学院体育部长'),
         scopesText: scopeTextOf(row.scopes),
       }));
-      const leadByCollege = new Map(leadItems.map((row) => [row.collegeId, row]));
+      const leadsByCollege = new Map();
+      for (const row of leadItems) {
+        if (!leadsByCollege.has(row.collegeId)) leadsByCollege.set(row.collegeId, []);
+        leadsByCollege.get(row.collegeId).push(row);
+      }
       const enrichedColleges = colleges.map((c) => {
-        const lead = leadByCollege.get(c.collegeId) || null;
+        const rows = leadsByCollege.get(c.collegeId) || [];
         return {
           ...c,
-          lead,
-          leadSummary: lead ? `${lead.name || lead.userId}（${lead.scopesText}）` : '未任命',
+          leads: rows,
+          lead: rows[0] || null,
+          leadSummary: summarizeCollegeLeads(rows),
         };
       });
       const selectedCollegeId = this.data.selectedCollegeId && enrichedColleges.some(c => c.collegeId === this.data.selectedCollegeId)
         ? this.data.selectedCollegeId
         : (enrichedColleges[0] ? enrichedColleges[0].collegeId : '');
       const pickedCollege = enrichedColleges.find(c => c.collegeId === selectedCollegeId) || null;
-      const currentLead = pickedCollege ? pickedCollege.lead : null;
+      const currentLeads = pickedCollege ? pickedCollege.leads : [];
+      const currentLead = (this.data.currentLead && currentLeads.find(r => r.userId === this.data.currentLead.userId))
+        || currentLeads[0] || null;
       const currentScopes = currentLead && Array.isArray(currentLead.scopes) && currentLead.scopes.length
         ? currentLead.scopes : ['meet', 'cup'];
       this.setData({
@@ -231,9 +253,12 @@ Page({
         leads: leadItems,
         selectedCollegeId,
         selectedCollegeName: pickedCollege ? pickedCollege.name : '',
+        currentLeads,
         currentLead,
+        leadRole: currentLead ? (currentLead.leadRole || 'director') : 'director',
         leadScopeMeet: currentLead ? currentScopes.includes('meet') : true,
         leadScopeCup: currentLead ? currentScopes.includes('cup') : true,
+        leadScopeCollegeHost: currentLead ? currentScopes.includes('college_host') : false,
       });
       this._leadsLoaded = true;
       await this.loadMemberCandidates(true);
@@ -247,6 +272,7 @@ Page({
         selectedCollegeId: '',
         selectedCollegeName: '',
         currentLead: null,
+        currentLeads: [],
         memberCandidates: [],
         memberCursor: '',
         memberHasMore: false,
@@ -264,22 +290,31 @@ Page({
       if (this.unloaded) return undefined;
       const leadItems = ((leadRes && leadRes.items) || []).map((row) => ({
         ...row,
+        leadRole: row.leadRole || 'director',
+        leadRoleLabel: row.leadRoleLabel || (row.leadRole === 'assistant' ? '学院协管' : '学院体育部长'),
         scopesText: scopeTextOf(row.scopes),
       }));
-      const leadByCollege = new Map(leadItems.map((row) => [row.collegeId, row]));
+      const leadsByCollege = new Map();
+      for (const row of leadItems) {
+        if (!leadsByCollege.has(row.collegeId)) leadsByCollege.set(row.collegeId, []);
+        leadsByCollege.get(row.collegeId).push(row);
+      }
       const enrichedColleges = (this.data.colleges || []).map((c) => {
-        const lead = leadByCollege.get(c.collegeId) || null;
+        const rows = leadsByCollege.get(c.collegeId) || [];
         return {
           ...c,
-          lead,
-          leadSummary: lead ? `${lead.name || lead.userId}（${lead.scopesText}）` : '未任命',
+          leads: rows,
+          lead: rows[0] || null,
+          leadSummary: summarizeCollegeLeads(rows),
         };
       });
       const selectedCollegeId = this.data.selectedCollegeId && enrichedColleges.some(c => c.collegeId === this.data.selectedCollegeId)
         ? this.data.selectedCollegeId
         : (enrichedColleges[0] ? enrichedColleges[0].collegeId : '');
       const pickedCollege = enrichedColleges.find(c => c.collegeId === selectedCollegeId) || null;
-      const currentLead = pickedCollege ? pickedCollege.lead : null;
+      const currentLeads = pickedCollege ? pickedCollege.leads : [];
+      const currentLead = (this.data.currentLead && currentLeads.find(r => r.userId === this.data.currentLead.userId))
+        || currentLeads[0] || null;
       const currentScopes = currentLead && Array.isArray(currentLead.scopes) && currentLead.scopes.length
         ? currentLead.scopes : ['meet', 'cup'];
       this.setData({
@@ -289,9 +324,12 @@ Page({
         leads: leadItems,
         selectedCollegeId,
         selectedCollegeName: pickedCollege ? pickedCollege.name : '',
+        currentLeads,
         currentLead,
+        leadRole: currentLead ? (currentLead.leadRole || 'director') : 'director',
         leadScopeMeet: currentLead ? currentScopes.includes('meet') : true,
         leadScopeCup: currentLead ? currentScopes.includes('cup') : true,
+        leadScopeCollegeHost: currentLead ? currentScopes.includes('college_host') : false,
       });
       return undefined;
     } catch (err) {
@@ -567,24 +605,48 @@ Page({
     const collegeId = event.currentTarget.dataset.collegeId || (this.data.colleges[Number(event.detail.value)] || {}).collegeId;
     const picked = (this.data.colleges || []).find(c => c.collegeId === collegeId) || null;
     if (!picked) return;
-    const currentLead = picked.lead || null;
+    const currentLeads = Array.isArray(picked.leads) ? picked.leads : (picked.lead ? [picked.lead] : []);
+    const currentLead = currentLeads[0] || null;
     const scopes = currentLead && Array.isArray(currentLead.scopes) && currentLead.scopes.length
       ? currentLead.scopes : ['meet', 'cup'];
     this.setData({
       leadKeyword: '',
       selectedCollegeId: picked.collegeId,
       selectedCollegeName: picked.name,
+      currentLeads,
       currentLead,
+      leadRole: currentLead ? (currentLead.leadRole || 'director') : 'director',
       leadScopeMeet: currentLead ? scopes.includes('meet') : true,
       leadScopeCup: currentLead ? scopes.includes('cup') : true,
+      leadScopeCollegeHost: currentLead ? scopes.includes('college_host') : false,
     });
     return this.loadMemberCandidates(true);
+  },
+
+  onPickLeadRole(event) {
+    const role = event.currentTarget.dataset.role === 'assistant' ? 'assistant' : 'director';
+    this.setData({ leadRole: role });
+  },
+
+  onSelectLeadForEdit(event) {
+    const { userId } = event.currentTarget.dataset;
+    const target = (this.data.currentLeads || []).find(r => r.userId === userId);
+    if (!target) return;
+    const scopes = Array.isArray(target.scopes) && target.scopes.length ? target.scopes : ['meet'];
+    this.setData({
+      currentLead: target,
+      leadRole: target.leadRole || 'director',
+      leadScopeMeet: scopes.includes('meet'),
+      leadScopeCup: scopes.includes('cup'),
+      leadScopeCollegeHost: scopes.includes('college_host'),
+    });
   },
 
   onToggleLeadScope(event) {
     const { scope } = event.currentTarget.dataset;
     if (scope === 'meet') this.setData({ leadScopeMeet: !this.data.leadScopeMeet });
     if (scope === 'cup') this.setData({ leadScopeCup: !this.data.leadScopeCup });
+    if (scope === 'college_host') this.setData({ leadScopeCollegeHost: !this.data.leadScopeCollegeHost });
   },
 
   onLeadKeyword(event) {
@@ -603,24 +665,25 @@ Page({
     const scopes = [];
     if (this.data.leadScopeMeet) scopes.push('meet');
     if (this.data.leadScopeCup) scopes.push('cup');
+    if (this.data.leadScopeCollegeHost) scopes.push('college_host');
     return scopes;
   },
 
   async onSaveLeadScopes() {
     if (this.data.busy || !this.data.currentLead) return undefined;
-    return this.submitLeadGrant(this.data.currentLead.userId);
+    return this.submitLeadGrant(this.data.currentLead.userId, this.data.leadRole);
   },
 
   onPickLeadCandidate(event) {
     const { userId } = event.currentTarget.dataset;
-    if (userId) return this.submitLeadGrant(userId);
+    if (userId) return this.submitLeadGrant(userId, this.data.leadRole);
     return undefined;
   },
 
-  async submitLeadGrant(userId) {
+  async submitLeadGrant(userId, leadRole = this.data.leadRole || 'director') {
     const scopes = this.selectedScopes();
     if (scopes.length === 0) {
-      this.setData({ error: '请至少选择一个授权范围（运动会 / 石榴籽杯）' });
+      this.setData({ error: '请至少选择一个授权范围（运动会 / 石榴籽杯 / 院级办赛）' });
       return undefined;
     }
     if (!this.data.selectedCollegeId || this.data.busy) return undefined;
@@ -629,10 +692,11 @@ Page({
       await this.meetClient().grantMeetCollegeLead({
         collegeId: this.data.selectedCollegeId,
         userId,
+        leadRole,
         scopes,
       });
       if (this.unloaded) return undefined;
-      this.setData({ busy: false, notice: '已保存学院总领队授权' });
+      this.setData({ busy: false, notice: '已保存学院授权' });
       await this.refreshLeadsOnly();
       return { ok: true };
     } catch (err) {
@@ -642,13 +706,19 @@ Page({
     }
   },
 
-  async onRevokeLead() {
-    if (this.data.busy || !this.data.selectedCollegeId || !this.data.currentLead) return undefined;
+  async onRevokeLead(event) {
+    const targetUserId = (event && event.currentTarget && event.currentTarget.dataset && event.currentTarget.dataset.userId)
+      || (this.data.currentLead && this.data.currentLead.userId)
+      || '';
+    if (this.data.busy || !this.data.selectedCollegeId || !targetUserId) return undefined;
     this.setData({ busy: true, error: '', notice: '' });
     try {
-      await this.meetClient().revokeMeetCollegeLead({ collegeId: this.data.selectedCollegeId });
+      await this.meetClient().revokeMeetCollegeLead({
+        collegeId: this.data.selectedCollegeId,
+        userId: targetUserId,
+      });
       if (this.unloaded) return undefined;
-      this.setData({ busy: false, notice: '已撤销学院总领队授权' });
+      this.setData({ busy: false, notice: '已撤销学院授权' });
       await this.refreshLeadsOnly();
       return { ok: true };
     } catch (err) {

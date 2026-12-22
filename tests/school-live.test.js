@@ -324,12 +324,16 @@ test('学院负责人判球：只读这场两队成员的学院，且权限判�
       seed.schoolMembers.push({ _id: schoolMemberKey(id, 'muc'), userId: id, schoolId: 'muc',
         collegeId, studentId: id, status: 'active', simulated: true });
     });
-  // demo_muc_member_3 是 c01 的学院负责人：这一档才会走到 involvesCollege，
-  // 也就是"这位操作者的学院，是否等于某个参赛者的学院"。
-  seed.memberships.push({
-    _id: schoolMembershipKey('demo_muc_member_3', { schoolId: 'muc', association: 'pkb' }),
-    userId: 'demo_muc_member_3', schoolId: 'muc', association: 'pkb',
-    role: 'staff', collegeId: 'c01', status: 'active',
+  // demo_muc_member_3 是 c01 的学院负责人（sportsMeetCollegeLeads + cup）：
+  // 这一档才会走到 involvesCollege，也就是"这位操作者的学院，是否等于某个参赛者的学院"。
+  const { meetCollegeLeadKey, COLLEGE_LEAD_ROLE, COLLEGE_LEAD_SCOPE } = require('../src/shared/utils/meet-scope');
+  seed.sportsMeetCollegeLeads = seed.sportsMeetCollegeLeads || [];
+  seed.sportsMeetCollegeLeads.push({
+    _id: meetCollegeLeadKey('muc', 'c01', 'demo_muc_member_3'),
+    schoolId: 'muc', collegeId: 'c01', userId: 'demo_muc_member_3',
+    leadRole: COLLEGE_LEAD_ROLE.DIRECTOR,
+    scopes: [COLLEGE_LEAD_SCOPE.MEET, COLLEGE_LEAD_SCOPE.CUP],
+    status: 'active',
   });
   const repo = createSchoolMemoryRepo(seed);
   const matchId = await seedMatch(repo);   // 两队都是 c01 的人

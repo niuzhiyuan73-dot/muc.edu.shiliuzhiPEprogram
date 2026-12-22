@@ -867,6 +867,21 @@ test('P1-4, P2-2 & UX #1~#5: 页面交互（项目管理、总领队 scopes、�
     const grantRes = await pm.submitLeadGrant(c01Candidate.userId);
     assert.equal(grantRes.ok, true);
     assert.deepEqual(pm.data.currentLead.scopes, ['meet', 'cup']);
+    assert.equal(pm.data.currentLead.leadRole, 'director');
+    // 同院可继续添加协管并勾选 college_host
+    const c01Other = pm.data.memberCandidates.find(m => m.collegeId === 'c01' && m.userId !== c01Candidate.userId);
+    if (c01Other) {
+      pm.onPickLeadRole({ currentTarget: { dataset: { role: 'assistant' } } });
+      pm.onToggleLeadScope({ currentTarget: { dataset: { scope: 'college_host' } } });
+      const asstRes = await pm.submitLeadGrant(c01Other.userId);
+      assert.equal(asstRes.ok, true);
+      assert.ok(pm.data.currentLeads.length >= 2);
+      const added = pm.data.currentLeads.find(r => r.userId === c01Other.userId);
+      assert.equal(added.leadRole, 'assistant');
+      assert.ok(added.scopes.includes('college_host'));
+      await pm.onRevokeLead({ currentTarget: { dataset: { userId: c01Other.userId } } });
+      assert.equal(pm.data.currentLeads.some(r => r.userId === c01Other.userId), false);
+    }
 
     // 2) meet-college 页面传显式 scopes
     const mcConfig = loadMpModule('packageMeet/meet-college/meet-college.js', 'Page');
@@ -1403,7 +1418,7 @@ test('注销期间并发授予项目权限时拒绝旧快照，重试后完整�
     const rows = await list(id);
     repo.memberships.listByUser = list;
     const grant = await req(repo, { association, action: 'grantSchoolPermission',
-      payload: { userId, permission: 'collegeLeader', collegeId: 'c01', make: true } });
+      payload: { userId, permission: 'associationAssistant', make: true } });
     assert.equal(grant.ok, true);
     return rows;
   };
@@ -1563,7 +1578,7 @@ test('注销在退队前核对授权，保留唯一队长的球队，重试不�
     const grant = await req(repo, {
       association,
       action: 'grantSchoolPermission',
-      payload: { userId, permission: 'collegeLeader', collegeId: 'c01', make: true },
+      payload: { userId, permission: 'associationAssistant', make: true },
     });
     assert.equal(grant.ok, true);
     return rows;
@@ -1977,7 +1992,7 @@ test('修复 6：动态协会插件移除后，转校审批与账号注销仍可
     assert.equal((await req(repo, {
       association: 'hx',
       action: 'grantSchoolPermission',
-      payload: { userId: 'muc_p2', permission: 'collegeLeader', collegeId: 'c01', make: true },
+      payload: { userId: 'muc_p2', permission: 'associationAssistant', make: true },
     })).ok, true);
 
     cloudRegistry.unregisterAssociationPlugin('hx');

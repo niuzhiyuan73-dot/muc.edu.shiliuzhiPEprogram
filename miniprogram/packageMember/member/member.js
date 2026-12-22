@@ -29,7 +29,7 @@ const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 const PERMISSION_LABEL = {
   schoolAdmin: '校级管理员',
   associationLeader: '协会负责人',
-  collegeLeader: '学院负责人',
+  associationAssistant: '协会协管',
 };
 
 const memberPage = createMemberPage({
@@ -107,8 +107,6 @@ Page({
 
     const options = [];
     for (const grant of state.grants) {
-      // 学院负责人要落到本校有效学院；对方没登记学院时这一档无从指定
-      if (grant.permission === 'collegeLeader' && !target.collegeId) continue;
       const holding = target.permission === grant.permission;
       const name = PERMISSION_LABEL[grant.permission] || grant.label;
       options.push({
@@ -142,7 +140,7 @@ Page({
         userId: target.userId,
         permission: option.permission,
         make: option.make,
-        collegeId: option.permission === 'collegeLeader' ? target.collegeId : '',
+        collegeId: '',
       });
       if (!result || result.ok === false) {
         if (wx.showToast) wx.showToast({ title: (result && result.message) || '设置失败', icon: 'none' });

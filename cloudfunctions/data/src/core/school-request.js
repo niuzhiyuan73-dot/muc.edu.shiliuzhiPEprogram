@@ -68,11 +68,13 @@ const MEET_SCOPE_INVALIDATION = new Set([
 const IDENTITY_INVALIDATION_ACTIONS = new Set([
   'registerSchoolAccount', 'applySchoolMembership', 'reviewSchoolMembership',
   'grantSchoolPermission', 'updateSchoolProfile', 'deactivateMySchoolAccount',
+  'requestSchoolRoleTransfer', 'respondSchoolRoleTransfer', 'cancelSchoolRoleTransfer',
   'applySchoolTransfer', 'reviewSchoolTransfer', 'cancelSchoolTransfer',
   'createSchoolAssociation', 'updateSchoolAssociation', 'setSchoolAssociationStatus',
   'createSportsMeet', 'updateMeetDraft', 'publishMeetRegistration',
   'deleteSportsMeet', 'finishSportsMeet', 'appointMeetChiefJudge',
   'revokeMeetChiefJudge', 'grantMeetCollegeLead', 'revokeMeetCollegeLead',
+  'requestMeetCollegeDirectorTransfer', 'respondMeetCollegeDirectorTransfer', 'cancelMeetCollegeDirectorTransfer',
 ]);
 
 const SCHOOL_LEVEL_IDENTITY_ACTIONS = new Set([

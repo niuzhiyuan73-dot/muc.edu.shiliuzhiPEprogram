@@ -57,40 +57,33 @@ test('会员审核页：旧版本转校审核被拒，不能误走普通入会�
   assert.equal(page.data.view.rows[0].userId, row.userId);
 });
 
-test('权限页：选择管理B院，学籍A院保持不变；会话、名册显示管理学院且可撤销', async () => {
+test('权限页：协会协管不分学院，无需选学院弹层直接授权与撤销', async () => {
   mock.setDemoActor('demo_muc_admin');
   const page = instantiate(loadPage('school-identity')); await page.onLoad();
   const userId = 'demo_muc_member';
-  const original = page.data.members.find(row => row.userId === userId).collegeId;
-  page.chooseGrant(userId, 'collegeLeader', true);
-  assert.ok(page.data.grantEditor);
-  const index = page.data.colleges.findIndex(row => row.collegeId !== original);
-  const target = page.data.colleges[index].collegeId;
-  page.onGrantCollegeChange(input(index)); await page.onConfirmGrant();
+  await page.chooseGrant(userId, 'associationAssistant', true);
+  assert.equal(page.data.grantEditor, undefined, '不再需要选学院弹层');
   const member = page.data.members.find(row => row.userId === userId);
-  assert.equal(member.collegeId, original);
-  assert.equal(member.managedCollegeId, target);
-  assert.ok(member.managedCollegeName);
+  assert.equal(member.permission, 'associationAssistant');
+  assert.equal(member.permissionLabel, '协会协管');
   mock.setDemoActor(userId);
   const own = await identity.forSchoolIdentity(SCOPE).getSchoolIdentitySession();
-  assert.equal(own.managedCollegeId, target);
-  assert.equal(own.account.collegeId, original);
+  assert.equal(own.permission, 'associationAssistant');
+  assert.equal(own.canManageAssociation, true);
+  assert.equal(own.canManageCollege, true);
+  assert.deepEqual(own.grants, []);
   mock.setDemoActor('demo_muc_admin');
-  await page.submitGrant(userId, 'collegeLeader', false);
-  assert.equal(page.data.members.find(row => row.userId === userId).managedCollegeId, '');
+  await page.submitGrant(userId, 'associationAssistant', false);
+  assert.equal(page.data.members.find(row => row.userId === userId).permission, '');
 });
 
-test('学院名单页：学籍A院、授权B院时默认B院并可实际提交；管理员可切换学院', async () => withWx(async () => {
+test('学院名单页：学院负责人默认本院 c02 并可实际提交；显式请求未获授权学院拒绝；管理员可切换学院', async () => withWx(async () => {
   mock.setDemoActor('demo_muc_admin');
   const api = space.forScope(SCOPE);
-  const grant = await identity.forSchoolIdentity(SCOPE).grantSchoolPermission({
-    userId: 'demo_muc_member', permission: 'collegeLeader', make: true, collegeId: 'c02',
-  });
-  assert.equal(grant.ok, true);
   const created = await api.publishCollegeEvent({ requestId: 'frontend-college', title: '授权学院报名测试',
     legPlan: ['MS'], startTime: '2027-01-01T10:00:00Z', rosterMin: 1, rosterMax: 8, courtCount: 1 });
   assert.equal(created.ok, true, created.message);
-  mock.setDemoActor('demo_muc_member');
+  mock.setDemoActor('demo_muc_college_leader');
   const page = instantiate(loadPage('college-entry'));
   await page.onLoad({ eventId: created.event.eventId });
   assert.equal(page.data.view.collegeId, 'c02');

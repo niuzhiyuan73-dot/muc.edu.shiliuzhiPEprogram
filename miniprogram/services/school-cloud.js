@@ -66,6 +66,9 @@ function forSchoolIdentity(input) {
     getSchoolHomeSummary: payload => request('getSchoolHomeSummary', payload),
     getSchoolMembers: payload => request('getSchoolMembers', payload),
     grantSchoolPermission: payload => request('grantSchoolPermission', payload),
+    requestSchoolRoleTransfer: payload => request('requestSchoolRoleTransfer', payload),
+    respondSchoolRoleTransfer: payload => request('respondSchoolRoleTransfer', payload),
+    cancelSchoolRoleTransfer: payload => request('cancelSchoolRoleTransfer', payload),
     updateSchoolProfile: payload => request('updateSchoolProfile', payload),
     deactivateMySchoolAccount: payload => request('deactivateMySchoolAccount', payload),
     // 转校：申请 / 目标学校审批 / 申请人撤回（原学校无需同意）
@@ -271,11 +274,14 @@ function forMeet(input) {
     listSportsMeets: payload => request('listSportsMeets', payload),
     getSportsMeet: payload => request('getSportsMeet', payload),
     listSportsEventTemplates: payload => request('listSportsEventTemplates', payload),
-    // 学院部长授权（B3）
+    // 学院部长授权（B3）与双向确认交接（P0.5）
     grantMeetCollegeLead: payload => request('grantMeetCollegeLead', payload),
     revokeMeetCollegeLead: payload => request('revokeMeetCollegeLead', payload),
     listMeetCollegeLeads: payload => request('listMeetCollegeLeads', payload),
     getMyMeetCollegeLead: payload => request('getMyMeetCollegeLead', payload),
+    requestMeetCollegeDirectorTransfer: payload => request('requestMeetCollegeDirectorTransfer', payload),
+    respondMeetCollegeDirectorTransfer: payload => request('respondMeetCollegeDirectorTransfer', payload),
+    cancelMeetCollegeDirectorTransfer: payload => request('cancelMeetCollegeDirectorTransfer', payload),
     // 报名主链（B5）
     submitMeetInterest: payload => request('submitMeetInterest', payload),
     withdrawMeetInterest: payload => request('withdrawMeetInterest', payload),

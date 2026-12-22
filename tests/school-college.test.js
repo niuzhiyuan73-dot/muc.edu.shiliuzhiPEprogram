@@ -60,11 +60,15 @@ function fixture() {
   add('demo_muc_member_2', C01);
   add('demo_muc_member_3', C02);
   add('demo_muc_member_4', C02);
-  // c02 的学院负责人：staff + collegeId，与学校身份页授予的「学院负责人」同形。
-  seed.memberships.push({
-    _id: schoolMembershipKey('demo_muc_member_3', { schoolId: 'muc', association: 'pkb' }),
-    userId: 'demo_muc_member_3', schoolId: 'muc', association: 'pkb',
-    role: 'staff', collegeId: C02, status: 'active', simulated: true,
+  // c02 的学院负责人：sportsMeetCollegeLeads + cup 范围
+  const { meetCollegeLeadKey, COLLEGE_LEAD_ROLE, COLLEGE_LEAD_SCOPE } = require('../src/shared/utils/meet-scope');
+  seed.sportsMeetCollegeLeads = seed.sportsMeetCollegeLeads || [];
+  seed.sportsMeetCollegeLeads.push({
+    _id: meetCollegeLeadKey('muc', C02, 'demo_muc_member_3'),
+    schoolId: 'muc', collegeId: C02, userId: 'demo_muc_member_3',
+    leadRole: COLLEGE_LEAD_ROLE.DIRECTOR,
+    scopes: [COLLEGE_LEAD_SCOPE.MEET, COLLEGE_LEAD_SCOPE.CUP],
+    status: 'active', simulated: true,
   });
   return createSchoolMemoryRepo(seed);
 }
@@ -90,29 +94,40 @@ async function publish(repo, token, extra = {}, opts = {}) {
 
 /* ------------------------------------------------------------ 发布 */
 
-test('正式授权：学籍在 c01，仅管理 c02，不能借学籍提交 c01 名单；事务内改授权也拒绝', async () => {
+test('学院负责人授权（sportsMeetCollegeLeads）：仅管理授权学院 c02，不能提交 c01 名单；事务内撤权也拒绝；协会协管不分学院', async () => {
+  const { meetCollegeLeadKey, COLLEGE_LEAD_ROLE, COLLEGE_LEAD_SCOPE } = require('../src/shared/utils/meet-scope');
   const repo = fixture();
   const scope = { schoolId: 'muc', association: 'pkb' };
-  const admin = await buildSchoolContext({ repo, actorId: 'demo_muc_admin', scope, now: NOW });
-  const granted = (await require('../src/server/services/school-membership-service').createSchoolHandlers({}).grantSchoolPermission({
-    userId: 'demo_muc_member', permission: 'collegeLeader', collegeId: C02, make: true,
-  }, admin)).data;
-  assert.equal(granted.ok, true, granted.message);
   const event = await publish(repo, 'assigned-college');
-  const payload = { eventId: event.eventId, collegeId: C01, memberIds: ['demo_muc_member'] };
-  assert.equal((await call(repo, 'submitCollegeEntry', payload, { actor: 'demo_muc_member' })).ok, false);
-  const validPayload = { ...payload, collegeId: C02, memberIds: ['demo_muc_member_4'] };
-  assert.equal((await call(repo, 'submitCollegeEntry', validPayload, { actor: 'demo_muc_member' })).ok, true);
+  const c01Payload = { eventId: event.eventId, collegeId: C01, memberIds: ['demo_muc_member'] };
+  const c02Payload = { eventId: event.eventId, collegeId: C02, memberIds: ['demo_muc_member_4'] };
+  // demo_muc_member_3 是 c02 的学院负责人
+  assert.equal((await call(repo, 'submitCollegeEntry', c01Payload, { actor: 'demo_muc_member_3' })).ok, false);
+  assert.equal((await call(repo, 'submitCollegeEntry', c02Payload, { actor: 'demo_muc_member_3' })).ok, true);
+  // 事务内撤权立即拒绝
   const before = await repo.collegeEntries.list();
+  const leadKey = meetCollegeLeadKey('muc', C02, 'demo_muc_member_3');
   const transaction = repo.transaction;
   repo.transaction = async work => {
-    const key = schoolMembershipKey('demo_muc_member', scope);
-    await repo.memberships.set(key, { ...await repo.memberships.get(key), collegeId: C01 });
+    const doc = await repo.sportsMeetCollegeLeads.getById(leadKey);
+    await repo.sportsMeetCollegeLeads.set(leadKey, { ...doc, status: 'revoked' });
     return transaction(work);
   };
-  const result = await call(repo, 'submitCollegeEntry', validPayload, { actor: 'demo_muc_member' });
+  const result = await call(repo, 'submitCollegeEntry', c02Payload, { actor: 'demo_muc_member_3' });
   assert.equal(result.ok, false);
   assert.deepEqual(await repo.collegeEntries.list(), before);
+  repo.transaction = transaction;
+  // 协会协管不分学院：可管理 c01 与 c02
+  const admin = await buildSchoolContext({ repo, actorId: 'demo_muc_admin', scope, now: NOW });
+  const granted = (await require('../src/server/services/school-membership-service').createSchoolHandlers({}).grantSchoolPermission({
+    userId: 'demo_muc_member', permission: 'associationAssistant', make: true,
+  }, admin)).data;
+  assert.equal(granted.ok, true, granted.message);
+  assert.equal((await call(repo, 'submitCollegeEntry', c01Payload, { actor: 'demo_muc_member' })).ok, true);
+  assert.equal((await call(repo, 'submitCollegeEntry', c02Payload, { actor: 'demo_muc_member' })).ok, true);
+  // 复核学院负责人角色枚举未被破坏
+  assert.equal(COLLEGE_LEAD_ROLE.DIRECTOR, 'director');
+  assert.equal(COLLEGE_LEAD_SCOPE.CUP, 'cup');
 });
 
 test('置顶：审计失败整体回滚，不能留下半次写入', async () => {

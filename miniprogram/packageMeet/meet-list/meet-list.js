@@ -12,6 +12,7 @@
 const meet = require('../services/meet.js');
 const { updateMeetPage } = require('../utils/meet-ui.js');
 const session = require('../../services/school-session.js');
+const { DIRECTOR_TRANSFER_WARNING } = require('../../shared/utils/meet-scope.js');
 
 const PAGE_SIZE = 20;
 
@@ -49,6 +50,8 @@ Page({
     hasMore: false,
     canManage: false,
     busy: false,
+    incomingTransfer: null,
+    transferNotice: '',
   },
 
   onLoad() {
@@ -99,11 +102,78 @@ Page({
         hasMore: result.items.length < result.total,
         canManage: Boolean(result.permissions && result.permissions.canManage),
       });
+      this.loadIncomingTransfer();
     } catch (err) {
       if (!this.unloaded && version === this.queryVersion && key === JSON.stringify(this.query())) {
         this.update({ loading: false, items: [], total: 0, offset: 0, hasMore: false, canManage: false, error: (err && err.message) || '加载失败' });
       }
     }
+  },
+
+  async loadIncomingTransfer() {
+    const client = this.client();
+    if (!client || typeof client.getMyMeetCollegeLead !== 'function') return undefined;
+    try {
+      const res = await client.getMyMeetCollegeLead({});
+      if (this.unloaded) return undefined;
+      this.update({ incomingTransfer: (res && res.incomingTransfer) || null });
+    } catch (_err) {
+      // 探测失败不影响运动会列表主流程
+    }
+    return undefined;
+  },
+
+  confirmModal(title, content) {
+    if (typeof wx === 'undefined' || typeof wx.showModal !== 'function') return Promise.resolve(true);
+    return new Promise((resolve) => {
+      wx.showModal({
+        title,
+        content,
+        confirmText: '确认',
+        cancelText: '取消',
+        success: (res) => resolve(Boolean(res && res.confirm)),
+        fail: () => resolve(false),
+      });
+    });
+  },
+
+  async onAcceptTransfer() {
+    const tr = this.data.incomingTransfer;
+    if (!tr || this.data.busy) return undefined;
+    const confirmed = await this.confirmModal(
+      '确认接任学院体育部长',
+      `${tr.fromName || tr.fromUserId} 邀请你接任 ${tr.collegeName || tr.collegeId} 学院体育部长。\n${DIRECTOR_TRANSFER_WARNING}`,
+    );
+    if (!confirmed || this.unloaded) return undefined;
+    this.update({ busy: true, error: '', transferNotice: '' });
+    try {
+      await this.client().respondMeetCollegeDirectorTransfer({
+        collegeId: tr.collegeId,
+        decision: 'accept',
+        confirmed: true,
+      });
+      this.update({ busy: false, incomingTransfer: null, transferNotice: '已同意接任学院体育部长' });
+      return this.reload();
+    } catch (err) {
+      this.update({ busy: false, error: (err && err.message) || '接任失败' });
+      return undefined;
+    }
+  },
+
+  async onRejectTransfer() {
+    const tr = this.data.incomingTransfer;
+    if (!tr || this.data.busy) return undefined;
+    this.update({ busy: true, error: '', transferNotice: '' });
+    try {
+      await this.client().respondMeetCollegeDirectorTransfer({
+        collegeId: tr.collegeId,
+        decision: 'reject',
+      });
+      this.update({ busy: false, incomingTransfer: null, transferNotice: '已拒绝部长交接邀请' });
+    } catch (err) {
+      this.update({ busy: false, error: (err && err.message) || '操作失败' });
+    }
+    return undefined;
   },
 
   query(extra = {}) {

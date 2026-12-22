@@ -21,10 +21,19 @@
 const meet = require('../services/meet.js');
 const { updateMeetPage } = require('../utils/meet-ui.js');
 const session = require('../../services/school-session.js');
-const { MEET_ENTRY_MAX_MEMBERS } = require('../../shared/utils/meet-scope.js');
+const { MEET_ENTRY_MAX_MEMBERS, DIRECTOR_TRANSFER_WARNING } = require('../../shared/utils/meet-scope.js');
 
 /** 人数不限时选人面板的硬上限，与服务端单条名单预算上限共用一处 */
 const OPEN_MEMBER_CAP = MEET_ENTRY_MAX_MEMBERS;
+
+function scopeTextOfMeetLead(scopes) {
+  const list = Array.isArray(scopes) && scopes.length > 0 ? scopes : ['meet'];
+  const labels = [];
+  if (list.includes('meet')) labels.push('运动会');
+  if (list.includes('cup')) labels.push('石榴籽杯');
+  if (list.includes('college_host')) labels.push('院级办赛');
+  return labels.length > 0 ? labels.join(' + ') : '仅运动会';
+}
 
 Page({
   data: {
@@ -38,6 +47,8 @@ Page({
     collegeName: '',
     byAdmin: false,
     canManage: false,
+    canManageAssistants: false,
+    myLeadScopes: [],
     canProxy: false,
     rows: [],
     // 管理员：学院选择
@@ -56,18 +67,26 @@ Page({
     memberCap: 1,
     /** 报名窗口是否还开着：关了就只展示名单，不再提示「可报名」 */
     registrationClosed: false,
-    /** 学院部长（管理员可见）：本校各学院的任命情况 + 当前学院的部长 */
+    /** 学院部长与协管名单（管理员或本院在任部长可见） */
     leads: [],
+    currentLeads: [],
     currentLead: null,
-    /** 部长授权范围勾选：支持「运动会」与「石榴籽杯（无协会项目）」 */
+    leadRole: 'director',
+    /** 授权范围勾选：支持「运动会」「石榴籽杯」「院级办赛」 */
     leadScopeMeet: true,
     leadScopeCup: true,
+    leadScopeCollegeHost: false,
     /** 部长候选面板（可搜索）：actionSheet 最多 6 项，成员一多就选不到人 */
     leadOpen: false,
     leadKeyword: '',
     leadCandidates: [],
     /** 切换学院时记住原来的学院：取消切换要能回到它（没有则不给「取消」） */
     switchFromCollegeId: '',
+    /** 部长双向确认交接 */
+    transferOpen: false,
+    outgoingTransfer: null,
+    incomingTransfer: null,
+    transferWarning: DIRECTOR_TRANSFER_WARNING,
   },
 
   onLoad(options = {}) {
@@ -107,26 +126,31 @@ Page({
         this.client().listMeetEntries(this.scopePayload()),
       ]);
       const canManage = Boolean(board.canManage);
+      const canManageAssistants = Boolean(board.canManageAssistants || canManage);
+      const myLeadScopes = Array.isArray(board.myLeadScopes) ? board.myLeadScopes : [];
       const canProxy = Boolean(board.canProxy || board.byAdmin || canManage);
-      // 部长名单只有校级管理员能取；非管理员（含总裁判）不再发无权请求
-      const leads = canManage
-        ? await this.client().listMeetCollegeLeads({}).catch(() => ({ items: [] }))
-        : { items: [] };
       const boardCollegeId = board.collegeId;
-      const leadRows = leads.items || [];
-      const rawCurrent = leadRows.find((row) => row.collegeId === boardCollegeId) || null;
-      const scopeList = rawCurrent && Array.isArray(rawCurrent.scopes) && rawCurrent.scopes.length > 0
-        ? rawCurrent.scopes
-        : ['meet'];
-      const currentLead = rawCurrent
-        ? {
-          ...rawCurrent,
-          scopes: scopeList,
-          scopesText: scopeList.includes('meet') && scopeList.includes('cup')
-            ? '运动会 + 石榴籽杯'
-            : (scopeList.includes('cup') ? '仅石榴籽杯' : '仅运动会'),
-        }
+      // 只有校级管理员或本院在任部长可以拉取授权名单；普通协管与纯总裁判不发无权请求
+      const leads = (canManage || canManageAssistants)
+        ? await this.client().listMeetCollegeLeads(
+          canManage ? {} : { collegeId: boardCollegeId },
+        ).catch(() => ({ items: [] }))
+        : { items: [] };
+      const myLeadInfo = (!canManage && canManageAssistants && typeof this.client().getMyMeetCollegeLead === 'function')
+        ? await this.client().getMyMeetCollegeLead({}).catch(() => null)
         : null;
+      const leadRows = (leads.items || []).map((row) => ({
+        ...row,
+        leadRole: row.leadRole || 'director',
+        leadRoleLabel: row.leadRoleLabel || (row.leadRole === 'assistant' ? '学院协管' : '学院体育部长'),
+        scopes: Array.isArray(row.scopes) && row.scopes.length > 0 ? row.scopes : ['meet'],
+        scopesText: scopeTextOfMeetLead(row.scopes),
+      }));
+      const currentLeads = leadRows.filter((row) => row.collegeId === boardCollegeId);
+      const currentLead = (this.data.currentLead && currentLeads.find((row) => row.userId === this.data.currentLead.userId))
+        || currentLeads[0] || null;
+      const defaultRole = canManage ? (currentLead ? currentLead.leadRole : 'director') : 'assistant';
+      const scopeList = currentLead ? currentLead.scopes : (canManage ? ['meet', 'cup'] : (myLeadScopes.length ? myLeadScopes : ['meet']));
       this.update({
         loading: false,
         needCollege: false,
@@ -134,15 +158,22 @@ Page({
         collegeName: this.nameOfCollege(boardCollegeId) || this.data.collegeName,
         byAdmin: Boolean(board.byAdmin),
         canManage,
+        canManageAssistants,
+        myLeadScopes,
         canProxy,
         rows: board.items,
         entries: entries.items,
         registrationClosed: Boolean(board.registration && !board.registration.open
           && board.meetStatus !== 'draft'),
         leads: leadRows,
+        currentLeads,
         currentLead,
-        leadScopeMeet: currentLead ? currentLead.scopes.includes('meet') : true,
-        leadScopeCup: currentLead ? currentLead.scopes.includes('cup') : true,
+        leadRole: defaultRole,
+        leadScopeMeet: scopeList.includes('meet'),
+        leadScopeCup: scopeList.includes('cup'),
+        leadScopeCollegeHost: scopeList.includes('college_host'),
+        outgoingTransfer: (myLeadInfo && myLeadInfo.outgoingTransfer) || null,
+        incomingTransfer: (myLeadInfo && myLeadInfo.incomingTransfer) || null,
       });
     } catch (err) {
       // 仅在尚未选院且服务端明确要求指定学院时，才弹出学院选择页；
@@ -335,14 +366,9 @@ Page({
    * 不用 wx.showActionSheet：它最多 6 项，本校成员一多就选不到人。
    */
   async onAppointLead() {
-    if (this.data.busy || !this.data.canManage) return undefined;
+    if (this.data.busy || (!this.data.canManage && !this.data.canManageAssistants)) return undefined;
     if (!this.data.collegeId) {
       this.update({ error: '请先选择学院' });
-      return undefined;
-    }
-    // 一院一名：已有部长时必须先撤销，否则服务端会拒绝（这里先把话说在前面）
-    if (this.data.currentLead) {
-      this.update({ error: '该学院已有学院部长，请先撤销再改派' });
       return undefined;
     }
     if (this.data.leadOpen) {
@@ -385,10 +411,31 @@ Page({
     if (userId) this.submitLead(userId);
   },
 
+  onPickLeadRole(event) {
+    if (!this.data.canManage) return;
+    const role = event.currentTarget.dataset.role === 'assistant' ? 'assistant' : 'director';
+    this.update({ leadRole: role });
+  },
+
+  onSelectLeadForEdit(event) {
+    const userId = event.currentTarget.dataset.userId;
+    const target = (this.data.currentLeads || []).find((r) => r.userId === userId);
+    if (!target) return;
+    const scopes = Array.isArray(target.scopes) && target.scopes.length > 0 ? target.scopes : ['meet'];
+    this.update({
+      currentLead: target,
+      leadRole: this.data.canManage ? (target.leadRole || 'director') : 'assistant',
+      leadScopeMeet: scopes.includes('meet'),
+      leadScopeCup: scopes.includes('cup'),
+      leadScopeCollegeHost: scopes.includes('college_host'),
+    });
+  },
+
   selectedLeadScopes() {
     const scopes = [];
     if (this.data.leadScopeMeet !== false) scopes.push('meet');
     if (this.data.leadScopeCup === true) scopes.push('cup');
+    if (this.data.leadScopeCollegeHost === true) scopes.push('college_host');
     return scopes;
   },
 
@@ -400,8 +447,12 @@ Page({
     this.update({ leadScopeCup: !this.data.leadScopeCup });
   },
 
+  onToggleLeadScopeCollegeHost() {
+    this.update({ leadScopeCollegeHost: !this.data.leadScopeCollegeHost });
+  },
+
   async onSaveLeadScopes() {
-    if (this.data.busy || !this.data.canManage || !this.data.currentLead) return undefined;
+    if (this.data.busy || (!this.data.canManage && !this.data.canManageAssistants) || !this.data.currentLead) return undefined;
     return this.submitLead(this.data.currentLead.userId);
   },
 
@@ -409,13 +460,14 @@ Page({
     if (this.data.busy) return undefined;
     const scopes = this.selectedLeadScopes();
     if (scopes.length === 0) {
-      this.update({ error: '请至少选择「运动会」或「石榴籽杯」之一' });
+      this.update({ error: '请至少选择「运动会」「石榴籽杯」或「院级办赛」之一' });
       return undefined;
     }
+    const leadRole = this.data.canManage ? (this.data.leadRole || 'director') : 'assistant';
     this.update({ busy: true, error: '', notice: '' });
     try {
-      await this.client().grantMeetCollegeLead({ collegeId: this.data.collegeId, userId, scopes });
-      this.update({ busy: false, notice: '已保存学院总领队/部长授权' });
+      await this.client().grantMeetCollegeLead({ collegeId: this.data.collegeId, userId, leadRole, scopes });
+      this.update({ busy: false, notice: '已保存学院授权' });
       return this.reload();
     } catch (err) {
       this.update({ busy: false, error: (err && err.message) || '任命失败' });
@@ -423,15 +475,83 @@ Page({
     }
   },
 
-  async onRevokeLead() {
-    if (this.data.busy || !this.data.canManage || !this.data.currentLead) return undefined;
+  async onRevokeLead(event) {
+    const userId = (event && event.currentTarget && event.currentTarget.dataset && event.currentTarget.dataset.userId)
+      || (this.data.currentLead && this.data.currentLead.userId)
+      || '';
+    if (this.data.busy || (!this.data.canManage && !this.data.canManageAssistants) || !userId) return undefined;
     this.update({ busy: true, error: '', notice: '' });
     try {
-      await this.client().revokeMeetCollegeLead({ collegeId: this.data.currentLead.collegeId });
-      this.update({ busy: false, notice: '已撤销学院部长' });
+      await this.client().revokeMeetCollegeLead({ collegeId: this.data.collegeId, userId });
+      this.update({ busy: false, notice: '已撤销学院授权' });
       return this.reload();
     } catch (err) {
       this.update({ busy: false, error: (err && err.message) || '撤销失败' });
+      return undefined;
+    }
+  },
+
+  confirmModal(title, content) {
+    if (typeof wx === 'undefined' || typeof wx.showModal !== 'function') return Promise.resolve(true);
+    return new Promise((resolve) => {
+      wx.showModal({
+        title,
+        content,
+        confirmText: '确认',
+        cancelText: '取消',
+        success: (res) => resolve(Boolean(res && res.confirm)),
+        fail: () => resolve(false),
+      });
+    });
+  },
+
+  async onToggleTransfer() {
+    if (this.data.busy || !this.data.canManageAssistants || this.data.canManage) return undefined;
+    if (this.data.transferOpen) {
+      this.update({ transferOpen: false });
+      return undefined;
+    }
+    this.update({ transferOpen: true, leadOpen: false, leadKeyword: '' });
+    return this.loadLeadCandidates('');
+  },
+
+  async onPickTransferTarget(event) {
+    const toUserId = event.currentTarget.dataset.userId;
+    if (!toUserId || this.data.busy) return undefined;
+    const targetName = event.currentTarget.dataset.name || toUserId;
+    const confirmed = await this.confirmModal(
+      '确认发起部长交接',
+      `拟将你的学院体育部长位置传给「${targetName}」。\n${DIRECTOR_TRANSFER_WARNING}`,
+    );
+    if (!confirmed || this.unloaded) return undefined;
+    this.update({ busy: true, error: '', notice: '' });
+    try {
+      await this.client().requestMeetCollegeDirectorTransfer({
+        collegeId: this.data.collegeId,
+        toUserId,
+        confirmed: true,
+      });
+      this.update({ busy: false, transferOpen: false, notice: '已发起部长交接，等待对方确认' });
+      return this.reload();
+    } catch (err) {
+      this.update({ busy: false, error: (err && err.message) || '发起交接失败' });
+      return undefined;
+    }
+  },
+
+  async onCancelTransfer() {
+    const tr = this.data.outgoingTransfer;
+    if (!tr || this.data.busy) return undefined;
+    this.update({ busy: true, error: '', notice: '' });
+    try {
+      await this.client().cancelMeetCollegeDirectorTransfer({
+        collegeId: tr.collegeId,
+        toUserId: tr.toUserId,
+      });
+      this.update({ busy: false, outgoingTransfer: null, notice: '已撤回交接申请' });
+      return this.reload();
+    } catch (err) {
+      this.update({ busy: false, error: (err && err.message) || '撤回失败' });
       return undefined;
     }
   },

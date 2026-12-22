@@ -23,7 +23,9 @@ const {
   PLATFORM_STATUS, PLATFORM_ROLE, SCHOOL_MEMBER_STATUS, SCHOOL_ROLE,
 } = require('../../shared/utils/school.js');
 const {
-  MEET_COLLEGE_LEAD_STATUS, COLLEGE_LEAD_SCOPE, hasCollegeLeadScope,
+  MEET_COLLEGE_LEAD_STATUS, COLLEGE_LEAD_SCOPE, COLLEGE_LEAD_ROLE,
+  hasCollegeLeadScope, normalizeCollegeLeadRole,
+  isCollegeLeadDoc, isCollegeDirector, meetCollegeLeadKey,
 } = require('../../shared/utils/meet-scope.js');
 
 /** 账号本身有效（被停用的账号任何动作都不行）。 */
@@ -61,12 +63,89 @@ function canManageMeet(ctx) {
   return meetReadable(ctx) && (isPlatformAdminCtx(ctx) || isSchoolAdminCtx(ctx));
 }
 
-/** 授权记录是否有效：状态 active、有明确的人且具备运动会 ('meet') 授权范围。 */
-function isActiveMeetLead(leadDoc) {
+/**
+ * 内部非递归读取某人在指定学院的原始授权记录（新键优先，兼容历史 2 段旧键）。
+ * 排除 kind='counter' 与 kind='transfer' 文档。
+ */
+async function findRawCollegeLeadDoc(collection, schoolId, collegeId, userId, { parallel = false } = {}) {
+  if (!collection || !schoolId || !collegeId || !userId) return null;
+  const newKey = meetCollegeLeadKey(schoolId, collegeId, userId);
+  const legacyKey = meetCollegeLeadKey(schoolId, collegeId);
+  const matches = (doc) => Boolean(doc
+    && isCollegeLeadDoc(doc)
+    && doc.schoolId === schoolId
+    && doc.collegeId === collegeId
+    && doc.userId === userId);
+  if (parallel) {
+    const [newDoc, legacyDoc] = await Promise.all([
+      collection.getById(newKey),
+      collection.getById(legacyKey),
+    ]);
+    if (matches(newDoc)) return newDoc;
+    return matches(legacyDoc) ? legacyDoc : null;
+  }
+  const newDoc = await collection.getById(newKey);
+  if (newDoc) return matches(newDoc) ? newDoc : null;
+  const legacyDoc = await collection.getById(legacyKey);
+  return matches(legacyDoc) ? legacyDoc : null;
+}
+
+/**
+ * 读取某人在指定学院的有效授权记录（含读时双保险）：
+ * 若为部长任命的协管（appointedBy 非空），核验任命人是否仍为本院在任 director；
+ * 任命人一旦失去部长身份，协管立刻在读时视为失效，不依赖异步清理。
+ */
+async function findCollegeLeadDoc(collection, schoolId, collegeId, userId, options = {}) {
+  const doc = await findRawCollegeLeadDoc(collection, schoolId, collegeId, userId, options);
+  if (!doc) return null;
+  const role = normalizeCollegeLeadRole(doc.leadRole) || COLLEGE_LEAD_ROLE.DIRECTOR;
+  if (doc.status === MEET_COLLEGE_LEAD_STATUS.ACTIVE
+    && role === COLLEGE_LEAD_ROLE.ASSISTANT
+    && typeof doc.appointedBy === 'string' && doc.appointedBy) {
+    const appointer = await findRawCollegeLeadDoc(collection, schoolId, collegeId, doc.appointedBy, options);
+    if (!isCollegeDirector(appointer)) {
+      return { ...doc, status: MEET_COLLEGE_LEAD_STATUS.REVOKED, effectiveRevoked: true };
+    }
+  }
+  return doc;
+}
+
+/** 授权记录是否有效：状态 active、非锚点/交接单、有明确的人。 */
+function isActiveCollegeLead(leadDoc) {
   return Boolean(leadDoc
+    && isCollegeLeadDoc(leadDoc)
     && leadDoc.status === MEET_COLLEGE_LEAD_STATUS.ACTIVE
-    && typeof leadDoc.userId === 'string' && leadDoc.userId
-    && hasCollegeLeadScope(leadDoc, COLLEGE_LEAD_SCOPE.MEET));
+    && typeof leadDoc.userId === 'string' && leadDoc.userId);
+}
+
+/** 授权记录是否有效且具备运动会 ('meet') 授权范围（部长与协管一视同仁）。 */
+function isActiveMeetLead(leadDoc) {
+  return isActiveCollegeLead(leadDoc) && hasCollegeLeadScope(leadDoc, COLLEGE_LEAD_SCOPE.MEET);
+}
+
+/** 这个人是不是该学院当前有效的学院体育部长（director，具备任免协管权）。 */
+function isActiveCollegeDirector(ctx, leadDoc, collegeId) {
+  if (!isLocalActiveMember(ctx) || !collegeId) return false;
+  if (!isCollegeDirector(leadDoc)) return false;
+  return leadDoc.schoolId === ctx.schoolId
+    && leadDoc.collegeId === collegeId
+    && leadDoc.userId === ctx.actorId;
+}
+
+/** 能不能管理该学院的协管名单：校级管理员及以上，或本院在任学院体育部长。 */
+function canManageCollegeAssistants(ctx, leadDoc, collegeId) {
+  return canManageMeet(ctx) || isActiveCollegeDirector(ctx, leadDoc, collegeId);
+}
+
+/** 能不能发起/管理该学院的院级运动会：校级管理员及以上，或持有 college_host 的本院部长/协管。 */
+function canHostCollegeMeet(ctx, leadDoc, collegeId) {
+  if (canManageMeet(ctx)) return true;
+  if (!isLocalActiveMember(ctx) || !collegeId) return false;
+  if (!isActiveCollegeLead(leadDoc)) return false;
+  return leadDoc.schoolId === ctx.schoolId
+    && leadDoc.collegeId === collegeId
+    && leadDoc.userId === ctx.actorId
+    && hasCollegeLeadScope(leadDoc, COLLEGE_LEAD_SCOPE.COLLEGE_HOST);
 }
 
 /**
@@ -135,7 +214,12 @@ module.exports = {
   isSchoolAdminCtx,
   meetReadable,
   canManageMeet,
+  findCollegeLeadDoc,
+  isActiveCollegeLead,
   isActiveMeetLead,
+  isActiveCollegeDirector,
+  canManageCollegeAssistants,
+  canHostCollegeMeet,
   isChiefJudge,
   canLeadCollegeMeet,
   canSubmitForCollege,

@@ -43,27 +43,42 @@
   <view wx:if="{{loading}}" class="loading">正在加载…</view>
 
   <block wx:elif="{{!needCollege}}">
-    <view wx:if="{{canManage}}" class="card meet-row">
+    <view wx:if="{{canManage || canManageAssistants}}" class="card meet-row">
       <view class="meet-row-head">
         <view class="meet-row-main">
-          <view class="meet-row-name">{{collegeName || collegeId}} · 学院部长 / 总领队</view>
-          <view class="meet-row-meta">{{currentLead ? currentLead.name + '（' + (currentLead.scopesText || '仅运动会') + '）' : '未任命，学院无法自主提交名单'}}</view>
+          <view class="meet-row-name">{{collegeName || collegeId}} · {{canManage ? '学院体育部长与协管' : '学院协管管理'}}</view>
+          <view class="meet-row-meta">{{currentLeads.length ? ('当前在任 ' + currentLeads.length + ' 人（部长≤5 / 协管≤20）') : '未任命，学院无法自主提交名单'}}</view>
         </view>
         <view class="meet-actions">
-          <view class="meet-btn is-primary" bindtap="onAppointLead">{{leadOpen ? '收起' : (currentLead ? '更换部长' : '任命部长')}}</view>
-          <view wx:if="{{currentLead}}" class="meet-btn" bindtap="onSaveLeadScopes">保存范围</view>
-          <view wx:if="{{currentLead}}" class="meet-btn" bindtap="onRevokeLead">撤销</view>
+          <view class="meet-btn is-primary" bindtap="onAppointLead">{{leadOpen ? '收起' : (canManage ? '添加成员' : '添加协管')}}</view>
+          <view wx:if="{{!canManage && canManageAssistants && !outgoingTransfer}}" class="meet-btn" bindtap="onToggleTransfer">{{transferOpen ? '收起交接' : '交接我的部长位置'}}</view>
+          <view wx:if="{{currentLead && (canManage || currentLead.leadRole === 'assistant')}}" class="meet-btn" bindtap="onSaveLeadScopes">保存范围</view>
         </view>
+      </view>
+      <view wx:if="{{outgoingTransfer}}" class="meet-warn">
+        已向 {{outgoingTransfer.toName || outgoingTransfer.toUserId}} 发起部长交接，等待对方确认（确认后你将卸任，且你任命的协管将自动注销）。
+        <text class="meet-link" bindtap="onCancelTransfer"> 撤回交接</text>
+      </view>
+      <view wx:for="{{currentLeads}}" wx:key="userId" class="meet-person" data-user-id="{{item.userId}}" bindtap="onSelectLeadForEdit">
+        <text class="meet-person-name">{{item.name}}</text>
+        <text class="meet-person-gender">{{item.leadRoleLabel}} · {{item.scopesText}}</text>
+        <text wx:if="{{canManage || item.leadRole === 'assistant'}}" class="meet-person-check" data-user-id="{{item.userId}}" catchtap="onRevokeLead">撤销</text>
+      </view>
+      <view wx:if="{{canManage}}" class="meet-scopes">
+        <text class="meet-scope-label">角色：</text>
+        <view class="meet-scope-chip {{leadRole === 'director' ? 'is-on' : ''}}" data-role="director" bindtap="onPickLeadRole">体育部长</view>
+        <view class="meet-scope-chip {{leadRole === 'assistant' ? 'is-on' : ''}}" data-role="assistant" bindtap="onPickLeadRole">学院协管</view>
       </view>
       <view class="meet-scopes">
         <text class="meet-scope-label">授权范围：</text>
         <view class="meet-scope-chip {{leadScopeMeet ? 'is-on' : ''}}" bindtap="onToggleLeadScopeMeet">{{leadScopeMeet ? '✓ ' : ''}}运动会</view>
-        <view class="meet-scope-chip {{leadScopeCup ? 'is-on' : ''}}" bindtap="onToggleLeadScopeCup">{{leadScopeCup ? '✓ ' : ''}}石榴籽杯（无协会项目）</view>
+        <view class="meet-scope-chip {{leadScopeCup ? 'is-on' : ''}}" bindtap="onToggleLeadScopeCup">{{leadScopeCup ? '✓ ' : ''}}石榴籽杯</view>
+        <view class="meet-scope-chip {{leadScopeCollegeHost ? 'is-on' : ''}}" bindtap="onToggleLeadScopeCollegeHost">{{leadScopeCollegeHost ? '✓ ' : ''}}院级办赛</view>
       </view>
 
       <view wx:if="{{leadOpen}}" class="meet-pool">
         <input class="meet-search" placeholder="搜索姓名或学院" value="{{leadKeyword}}" bindinput="onLeadKeyword" />
-        <view wx:if="{{leadCandidates.length === 0}}" class="meet-pool-empty">没有匹配的本校成员</view>
+        <view wx:if="{{leadCandidates.length === 0}}" class="meet-pool-empty">没有匹配的本院成员</view>
         <view
           wx:for="{{leadCandidates}}"
           wx:for-item="person"
@@ -74,7 +89,26 @@
         >
           <text class="meet-person-name">{{person.name}}</text>
           <text class="meet-person-gender">{{person.collegeName}}</text>
-          <text class="meet-person-check">任命</text>
+          <text class="meet-person-check">{{leadRole === 'assistant' || !canManage ? '设为协管' : '任命'}}</text>
+        </view>
+      </view>
+
+      <view wx:if="{{transferOpen}}" class="meet-pool">
+        <view class="meet-warn">{{transferWarning}}</view>
+        <input class="meet-search" placeholder="搜索本院接任人姓名" value="{{leadKeyword}}" bindinput="onLeadKeyword" />
+        <view wx:if="{{leadCandidates.length === 0}}" class="meet-pool-empty">没有匹配的本院成员</view>
+        <view
+          wx:for="{{leadCandidates}}"
+          wx:for-item="person"
+          wx:key="userId"
+          class="meet-person"
+          data-user-id="{{person.userId}}"
+          data-name="{{person.name}}"
+          bindtap="onPickTransferTarget"
+        >
+          <text class="meet-person-name">{{person.name}}</text>
+          <text class="meet-person-gender">{{person.collegeName}}</text>
+          <text class="meet-person-check">传位给 TA</text>
         </view>
       </view>
     </view>

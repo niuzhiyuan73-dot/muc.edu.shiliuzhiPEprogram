@@ -7,11 +7,12 @@ const { createMemoryRepo } = require('./helpers/memory-repo');
 const { buildSchoolContext } = require('../src/server/services/school-context');
 const handlers = require('../src/server/services/association-notice-service');
 const { schoolMembershipKey } = require('../src/shared/utils/school');
+const { meetCollegeLeadKey, COLLEGE_LEAD_ROLE, COLLEGE_LEAD_SCOPE } = require('../src/shared/utils/meet-scope');
 
 const NOW = new Date('2026-10-13T10:00:00Z');
 
-/** 演示种子 + 可选负责人身份 + 学院负责人身份，用于权限矩阵。 */
-function fixture({ leader = false, collegeLeader = false } = {}) {
+/** 演示种子 + 可选负责人 / 协会协管 / 学院负责人身份，用于权限矩阵。 */
+function fixture({ leader = false, assistant = false, collegeLeader = false } = {}) {
   const seed = createSchoolDemoSeed();
   seed.users.push({ _id: 'demo_platform_admin', openId: 'mock_openid_platform_admin',
     nickName: '平台管理员', platformStatus: 'active', platformRole: 'admin', simulated: true });
@@ -19,9 +20,19 @@ function fixture({ leader = false, collegeLeader = false } = {}) {
     seed.memberships.push({ _id: schoolMembershipKey('demo_muc_member', { schoolId: 'muc', association: 'pkb' }),
       userId: 'demo_muc_member', schoolId: 'muc', association: 'pkb', role: 'leader', status: 'active' });
   }
-  if (collegeLeader) {
+  if (assistant) {
     seed.memberships.push({ _id: schoolMembershipKey('demo_muc_member', { schoolId: 'muc', association: 'pkb' }),
-      userId: 'demo_muc_member', schoolId: 'muc', association: 'pkb', role: 'staff', collegeId: 'c01', status: 'active' });
+      userId: 'demo_muc_member', schoolId: 'muc', association: 'pkb', role: 'staff', collegeId: '', status: 'active' });
+  }
+  if (collegeLeader) {
+    seed.sportsMeetCollegeLeads = seed.sportsMeetCollegeLeads || [];
+    seed.sportsMeetCollegeLeads.push({
+      _id: meetCollegeLeadKey('muc', 'c01', 'demo_muc_member'),
+      schoolId: 'muc', collegeId: 'c01', userId: 'demo_muc_member',
+      leadRole: COLLEGE_LEAD_ROLE.DIRECTOR,
+      scopes: [COLLEGE_LEAD_SCOPE.MEET, COLLEGE_LEAD_SCOPE.CUP],
+      status: 'active',
+    });
   }
   return createMemoryRepo(seed);
 }
@@ -42,11 +53,9 @@ async function publish(repo, token, extra = {}, opts = {}) {
 
 const noticeRows = async (repo) => (await repo.associationNotices.list()).filter(doc => !doc.nameClaim);
 
-test('发布权限：普通会员与学院负责人被拒，管理员 / 协会负责人 / 平台管理员可发', async () => {
+test('发布权限：普通会员与学院负责人被拒，管理员 / 协会负责人 / 协会协管 / 平台管理员可发', async () => {
   const repo = fixture({ collegeLeader: true });
   assert.equal((await call(repo, 'publishAssociationNotice', { requestId: 'r1', ...valid() }, { actor: 'demo_muc_member' })).ok,
-    false, '普通会员不能发通知');
-  assert.equal((await call(repo, 'publishAssociationNotice', { requestId: 'r2', ...valid() }, { actor: 'demo_muc_member' })).ok,
     false, '学院负责人不能发通知');
   assert.equal((await repo.announcements.list()).length, 0, '被拒时无写入');
   assert.equal((await call(repo, 'publishAssociationNotice', { requestId: 'r3', ...valid() })).ok, true, '校管理员可发');
@@ -56,6 +65,10 @@ test('发布权限：普通会员与学院负责人被拒，管理员 / 协会�
   const led = fixture({ leader: true });
   assert.equal((await call(led, 'publishAssociationNotice', { requestId: 'r1', ...valid() }, { actor: 'demo_muc_member' })).ok,
     true, '协会负责人可发');
+
+  const asst = fixture({ assistant: true });
+  assert.equal((await call(asst, 'publishAssociationNotice', { requestId: 'r1', ...valid() }, { actor: 'demo_muc_member' })).ok,
+    true, '协会协管可发');
 });
 
 test('N01 空间通知只在本协会可见，不进入全局公告集合', async () => {

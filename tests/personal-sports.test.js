@@ -149,13 +149,28 @@ test('待确认比分复用正式确认规则：录入者不能自己确认，�
   assert.equal((await f.call({ section: 'tasks' }, 'r')).items.length, 1);
 });
 
-test('学院退回待办按授权学院B而非学籍学院A；普通会员没有审核及退回管理任务', async () => {
-  const f = fixture({ collegeEvents: [{ _id: 'ce', ...SCOPE, title: '学院杯', status: 0 }], collegeEntries: ['A', 'B'].map(collegeId => ({ _id: collegeId, ...SCOPE, eventId: 'ce', collegeId, status: 2, updatedAt: AT })),
-    memberships: [{ _id: schoolMembershipKey('u', SCOPE), ...SCOPE, userId: 'u', role: 'staff', collegeId: 'B', status: 'active' }] });
+test('学院退回待办按授权学院B（sportsMeetCollegeLeads）而非学籍学院A；普通会员没有审核及退回管理任务', async () => {
+  const { meetCollegeLeadKey, COLLEGE_LEAD_ROLE, COLLEGE_LEAD_SCOPE } = require('../src/shared/utils/meet-scope');
+  const leadId = meetCollegeLeadKey('muc', 'B', 'u');
+  const f = fixture({
+    collegeEvents: [{ _id: 'ce', ...SCOPE, title: '学院杯', status: 0 }],
+    collegeEntries: ['A', 'B'].map(collegeId => ({ _id: collegeId, ...SCOPE, eventId: 'ce', collegeId, status: 2, updatedAt: AT })),
+    schoolMembers: [
+      { _id: schoolMemberKey('u', 'muc'), schoolId: 'muc', userId: 'u', collegeId: 'B', status: 'active' },
+      { _id: schoolMemberKey('v', 'muc'), schoolId: 'muc', userId: 'v', collegeId: 'A', status: 'active' },
+      { _id: schoolMemberKey('r', 'muc'), schoolId: 'muc', userId: 'r', collegeId: 'A', status: 'active' },
+    ],
+    sportsMeetCollegeLeads: [{
+      _id: leadId, schoolId: 'muc', collegeId: 'B', userId: 'u',
+      leadRole: COLLEGE_LEAD_ROLE.DIRECTOR,
+      scopes: [COLLEGE_LEAD_SCOPE.MEET, COLLEGE_LEAD_SCOPE.CUP],
+      status: 'active',
+    }],
+  });
   const result = await f.call({ section: 'tasks' });
   assert.deepEqual(result.items.map(row => row.target.collegeId), ['B']);
   assert.equal((await f.call({ section: 'tasks' }, 'v')).items.length, 0);
-  await patch(f.repo.memberships, schoolMembershipKey('u', SCOPE), { status: 'revoked' });
+  await patch(f.repo.sportsMeetCollegeLeads, leadId, { status: 'revoked' });
   assert.equal((await f.call({ section: 'tasks' })).items.length, 0);
 });
 
@@ -361,8 +376,14 @@ test('meetSchedule 对非数组 entryKeys 脏数据不崩溃，游标前置与�
   assert.ok(cursorMatchIdx > 0 && cursorMatchIdx < groupIdx, '游标应在 $group 去重前先过滤');
 });
 
-test('未开设仅杯赛项目时，个人体育中心不读取学院总领队', async () => {
+test('全项目启用 cup 授权后，个人体育中心按本人学院读取学院部长/协管授权', async () => {
   const { repo, call } = fixture();
-  repo.sportsMeetCollegeLeads.getById = async () => assert.fail('无需读取杯赛总领队');
+  let leadReads = 0;
+  const orig = repo.sportsMeetCollegeLeads.getById.bind(repo.sportsMeetCollegeLeads);
+  repo.sportsMeetCollegeLeads.getById = async (id) => {
+    leadReads += 1;
+    return orig(id);
+  };
   assert.equal((await call({ section: 'overview' })).ok, true);
+  assert.ok(leadReads >= 1, 'P0 后 cup scope 覆盖全部常设协会，应读取本人学院授权');
 });

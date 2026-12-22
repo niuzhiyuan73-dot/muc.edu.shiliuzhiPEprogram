@@ -174,9 +174,13 @@ test('buildCompatUser —— 由 S2 会话派生旧栈形状，能力档位映�
   assert.strictEqual(platform.role, ROLE.ADMIN);
   assert.strictEqual(platform.isGlobalAdmin, true);
 
-  // 学院负责人 → 学院职员；普通会员 → 会员
+  // 协会协管 → 管理员（不分学院）；纯学院授权 → 学院职员；普通会员 → 会员
   assert.strictEqual(
-    appSession.buildCompatUser({ session: sessionDto({ permission: 'collegeLeader' }) }).role,
+    appSession.buildCompatUser({ session: sessionDto({ permission: 'associationAssistant' }) }).role,
+    ROLE.ADMIN
+  );
+  assert.strictEqual(
+    appSession.buildCompatUser({ session: sessionDto({ permission: '', canManageCollege: true, canManageAssociation: false }) }).role,
     ROLE.STAFF
   );
   assert.strictEqual(
@@ -391,11 +395,9 @@ test('退出登录把统一会话与学校范围一起清掉', async () => {
   assert.strictEqual(schoolSession.getSchoolId(), '', '浏览学校不复用上一人的');
 });
 
-test('切换协会后按新协会重解能力 —— 学院/协会角色不跨协会', async () => {
-  // 2026-10-18：旧种子给 u01–u24 落的那批管理角色已撤掉（权限只由演示身份切换器
-  // 给出的账号承载），所以这里改用「学院负责人」演示身份：
-  // demo_muc_college_leader 在 pkb 是 staff + c02，切到别的协会就是普通会员。
-  // 守的仍是同一件事：登录快照里的角色是切协会之前写下的，切换后必须按新协会重解。
+test('切换协会后按新协会重解能力 —— 学院负责人（cup）跨协会有效，协会协管不跨协会', async () => {
+  // 学院负责人（sportsMeetCollegeLeads + cup）在全部协会都解为 ROLE.STAFF；
+  // 而协会身份（memberships）仍按协会隔离。
   appConfig.globalData = {
     dataSource: DATA_SOURCE.MOCK,
     cloudEnvId: '',
@@ -416,12 +418,12 @@ test('切换协会后按新协会重解能力 —— 学院/协会角色不跨�
 
   appConfig.setAssociation('tt');
   await appConfig.whenViewerRoleReady();
-  assert.strictEqual(appConfig.globalData.userInfo.role, ROLE.MEMBER, 'tt 里只是普通会员');
+  assert.strictEqual(appConfig.globalData.userInfo.role, ROLE.STAFF, 'cup 范围学院负责人跨协会仍为学院负责人');
   assert.strictEqual(appConfig.globalData.userInfo.isGlobalAdmin, false, '学院负责人不是全局管理员');
 
   appConfig.setAssociation('bd');
   await appConfig.whenViewerRoleReady();
-  assert.strictEqual(appConfig.globalData.userInfo.role, ROLE.MEMBER, 'bd 里也不带学院负责人身份');
+  assert.strictEqual(appConfig.globalData.userInfo.role, ROLE.STAFF, 'bd 里同样具备学院负责人身份');
 
   // 复位，别把协会状态漏给后续用例
   appConfig.setAssociation(defaultAssociationId());

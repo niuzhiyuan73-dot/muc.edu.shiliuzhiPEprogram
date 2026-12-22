@@ -36,8 +36,9 @@ const { schoolMemberKey, collegeKey, SCHOOL_MEMBER_STATUS } = require('../../sha
 const { buildMeetContext, freshMeetContext } = require('./meet-context.js');
 const {
   meetReadable, canManageMeet, canPublishMeetResult, canLeadCollegeMeet,
+  findCollegeLeadDoc, isActiveCollegeDirector,
 } = require('./meet-permission.js');
-const { meetCollegeLeadKey } = require('../../shared/utils/meet-scope.js');
+const { normalizeCollegeLeadScopes } = require('../../shared/utils/meet-scope.js');
 const { countsTowardPersonalQuota } = require('../../shared/services/meet-measure.js');
 const { GENDER } = require('../../shared/utils/constants.js');
 
@@ -139,10 +140,16 @@ async function counterOf(tx, meetId, userId) {
   return { personal: Number((doc && doc.personal) || 0), team: Number((doc && doc.team) || 0), doc };
 }
 
-/** 取学院部长（用于判定操作者能管哪个学院） */
+/** 取当前操作者在指定学院的授权记录（新键优先，兼容历史旧键） */
 async function leadOf(ctx, collegeId) {
   if (!collegeId) return null;
-  return ctx.repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(ctx.schoolId, collegeId));
+  return findCollegeLeadDoc(
+    ctx.repo.sportsMeetCollegeLeads,
+    ctx.schoolId,
+    collegeId,
+    ctx.actorId,
+    { parallel: !(ctx.repo && ctx.repo.inTx) },
+  );
 }
 
 /** 当前操作者在某届运动会里负责的学院：部长取授权学院，管理员或总裁判可代报指定学院（D13）。 */
@@ -517,11 +524,21 @@ async function listMeetCollegeEvents(payload = {}, ctx) {
     };
   });
 
+  const ownCollege = ctx.schoolMember && ctx.schoolMember.collegeId ? ctx.schoolMember.collegeId : '';
+  const ownLead = ownCollege && ownCollege === collegeId ? await leadOf(ctx, ownCollege) : null;
+  const canManage = canManageMeet(ctx);
+  const canManageAssistants = canManage || isActiveCollegeDirector(ctx, ownLead, collegeId);
+  const myLeadScopes = ownLead && ownLead.status === 'active'
+    ? (normalizeCollegeLeadScopes(ownLead.scopes) || ['meet'])
+    : [];
+
   return ok({
     collegeId,
     byAdmin: resolved.byAdmin,
     canProxy: canPublishMeetResult(ctx),
-    canManage: canManageMeet(ctx),
+    canManage,
+    canManageAssistants,
+    myLeadScopes,
     meetStatus: ctx.meet.status,
     registration: registrationWindow(ctx.meet, ctx.now),
     items: rows,

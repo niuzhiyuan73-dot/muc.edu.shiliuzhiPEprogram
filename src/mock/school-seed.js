@@ -13,6 +13,7 @@ const {
   schoolMembershipKey, schoolEventKey, schoolEventSignupKey, schoolMatchKey,
   schoolAnnouncementKey, schoolKey, memberRatingKey,
 } = require('../shared/utils/school.js');
+const { meetCollegeLeadKey, COLLEGE_LEAD_ROLE, COLLEGE_LEAD_SCOPE } = require('../shared/utils/meet-scope.js');
 // 演示比赛的评级与结算快照由**同一个纯结算内核**产出（Elo 逐场结算改造）：
 // 与线上确认路径同一份纯函数，演示数据与真实数据从此不可能分叉。
 const { materializeRatings, computeSettlement } = require('../server/services/school-rating-service.js');
@@ -79,7 +80,7 @@ const DEMO_ACCOUNTS = [
   { id: 'demo_buaa_member_2', schoolId: 'buaa', nickName: '北航模拟会员二', gender: 'M', collegeId: 'c02', studentId: 'TEST003' },
   { id: 'demo_buaa_member_3', schoolId: 'buaa', nickName: '北航模拟会员三', gender: 'F', collegeId: 'c02', studentId: 'TEST004' },
   { id: 'demo_buaa_college_leader', schoolId: 'buaa', nickName: '北航学院负责人', gender: 'M', collegeId: 'c01', studentId: 'TEST005',
-    membership: { role: 'staff', collegeId: 'c01' } },
+    collegeLead: { collegeId: 'c01', leadRole: COLLEGE_LEAD_ROLE.DIRECTOR, scopes: [COLLEGE_LEAD_SCOPE.MEET, COLLEGE_LEAD_SCOPE.CUP] } },
   { id: 'demo_buaa_leader', schoolId: 'buaa', nickName: '北航协会负责人', gender: 'M', collegeId: 'c01', studentId: 'TEST006',
     membership: { role: 'leader' } },
   // 民大扩充（2026-10-16）：北航有会员二 / 三，民大只有一位会员，两校人数不对称；
@@ -118,6 +119,13 @@ function createSchoolDemoSeed() {
     userId: account.id, schoolId: account.schoolId, association: 'pkb',
     role: account.membership.role,
     ...(account.membership.collegeId ? { collegeId: account.membership.collegeId } : {}),
+    status: 'active', simulated: true,
+  }));
+  seed.sportsMeetCollegeLeads = DEMO_ACCOUNTS.filter((account) => account.collegeLead).map((account) => ({
+    _id: meetCollegeLeadKey(account.schoolId, account.collegeLead.collegeId, account.id),
+    schoolId: account.schoolId, collegeId: account.collegeLead.collegeId, userId: account.id,
+    leadRole: account.collegeLead.leadRole || COLLEGE_LEAD_ROLE.DIRECTOR,
+    scopes: [...(account.collegeLead.scopes || [COLLEGE_LEAD_SCOPE.MEET, COLLEGE_LEAD_SCOPE.CUP])],
     status: 'active', simulated: true,
   }));
   return seed;

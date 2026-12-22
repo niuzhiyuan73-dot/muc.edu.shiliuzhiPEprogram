@@ -175,24 +175,24 @@ test('unified grant is tiered by identity and cross-school browsing is read-only
   const roster = (openId = 'mock_openid_muc_admin', schoolId = 'muc') =>
     request(repo, 'getSchoolMembers', {}, openId, schoolId);
 
-  // 平台管理员三档全开；校管理员收窄到协会 / 学院两档
+  // 平台管理员三档全开；校管理员收窄到协会 / 协会协管两档
   assert.deepEqual((await request(repo, 'getSchoolIdentitySession', {}, 'openid_platform_admin')).data
-    .grants.map(g => g.permission), ['schoolAdmin', 'associationLeader', 'collegeLeader']);
+    .grants.map(g => g.permission), ['schoolAdmin', 'associationLeader', 'associationAssistant']);
   assert.deepEqual((await request(repo, 'getSchoolIdentitySession', {}, 'mock_openid_muc_admin')).data
-    .grants.map(g => g.permission), ['associationLeader', 'collegeLeader']);
+    .grants.map(g => g.permission), ['associationLeader', 'associationAssistant']);
 
   assert.equal((await grant({ userId: 'new1', permission: 'associationLeader', make: true })).data.ok, true);
   let rows = (await roster()).data;
   assert.equal(rows.readOnly, false);
   assert.equal(rows.members.find(m => m.userId === 'new1').permissionLabel, '协会负责人');
-  // 升任协会负责人后只剩学院一档可授
+  // 升任协会负责人后只剩协会协管一档可授
   assert.deepEqual((await request(repo, 'getSchoolIdentitySession', {}, 'new1')).data
-    .grants.map(g => g.permission), ['collegeLeader']);
-  // 学院负责人须落到本校有效学院
-  assert.equal((await grant({ userId: 'demo_muc_member', permission: 'collegeLeader', make: true }, 'mock_openid_muc_admin')).data.ok, false);
-  assert.equal((await grant({ userId: 'demo_muc_member', permission: 'collegeLeader', make: true, collegeId: 'c01' }, 'mock_openid_muc_admin')).data.ok, true);
+    .grants.map(g => g.permission), ['associationAssistant']);
+  // 协会协管不分学院，无需传 collegeId
+  assert.equal((await grant({ userId: 'demo_muc_member', permission: 'associationAssistant', make: true }, 'mock_openid_muc_admin')).data.ok, true);
   rows = (await roster()).data;
-  assert.equal(rows.members.find(m => m.userId === 'demo_muc_member').permission, 'collegeLeader');
+  assert.equal(rows.members.find(m => m.userId === 'demo_muc_member').permission, 'associationAssistant');
+  assert.equal(rows.members.find(m => m.userId === 'demo_muc_member').permissionLabel, '协会协管');
 
   // 跨校只读：可读外校名单，但没有授权入口，也无法越权写入
   const remote = (await roster('mock_openid_muc_admin', 'buaa')).data;
@@ -200,10 +200,9 @@ test('unified grant is tiered by identity and cross-school browsing is read-only
   assert.deepEqual(remote.grants, []);
   assert.ok(remote.members.some(m => m.userId === 'demo_buaa_member'));
   // 第十七轮 P2-1：只读浏览者能看名单，但不该拿到外校的组织架构
-  assert.ok(remote.members.every(m => !('permission' in m) && !('permissionLabel' in m)
-    && !('managedCollegeId' in m) && !('managedCollegeName' in m)),
-  '跨校名录不得下发权限档位与管辖学院');
-  assert.equal((await grant({ userId: 'demo_buaa_member', permission: 'collegeLeader', make: true, collegeId: 'c01' }, 'mock_openid_muc_admin', 'buaa')).data.ok, false);
+  assert.ok(remote.members.every(m => !('permission' in m) && !('permissionLabel' in m)),
+  '跨校名录不得下发权限档位');
+  assert.equal((await grant({ userId: 'demo_buaa_member', permission: 'associationAssistant', make: true }, 'mock_openid_muc_admin', 'buaa')).data.ok, false);
   // 不能给自己指定权限
   assert.equal((await grant({ userId: 'platformAdmin', permission: 'schoolAdmin', make: true })).data.ok, false);
 });
@@ -481,15 +480,17 @@ test('身份 session discloses the actor own permission tier and college-manage 
   assert.equal(member.permissionLabel, '会员');
   assert.equal(member.canManageCollege, false);
 
-  // 授予学院负责人后：档位与「管得动本学院」同时为真——这正是旧栈会话里
-  // 无从分辨、页面推不出来的那一档
+  // 授予协会协管后：档位、管协会、管全院同时为真，且无任免/交接权
   await request(repo, 'grantSchoolPermission',
-    { userId: 'demo_muc_member', permission: 'collegeLeader', make: true, collegeId: 'c01' },
+    { userId: 'demo_muc_member', permission: 'associationAssistant', make: true },
     'mock_openid_muc_admin', 'muc');
-  const leader = await session('mock_openid_muc_member');
-  assert.equal(leader.permission, 'collegeLeader');
-  assert.equal(leader.permissionLabel, '学院负责人');
-  assert.equal(leader.canManageCollege, true);
+  const assistant = await session('mock_openid_muc_member');
+  assert.equal(assistant.permission, 'associationAssistant');
+  assert.equal(assistant.permissionLabel, '协会协管');
+  assert.equal(assistant.canManageAssociation, true);
+  assert.equal(assistant.canManageCollege, true);
+  assert.deepEqual(assistant.grants, []);
+  assert.equal(assistant.canTransferAssociationLeader, false);
 
   // 跨校只读与访客：不下发权限档，也管不了任何学院
   const remote = await session('mock_openid_muc_admin', 'buaa');
@@ -623,17 +624,197 @@ test('授权：目标账号不属于本校时拒绝', async () => {
   assert.match(res.message, /不属于本校/);
 });
 
-test('授权：撤销协会负责人不能误撤学院负责人', async () => {
+test('授权：撤销协会负责人不能误撤协会协管', async () => {
   const repo = fixture();
   await join(repo, 'new1', 'muc', 'MUC001');
   const grant = (permission, make) => request(repo, 'grantSchoolPermission',
-    { userId: 'new1', permission, make, collegeId: 'c01' }, 'mock_openid_muc_admin', 'muc');
-  assert.equal((await grant('collegeLeader', true)).data.ok, true);
+    { userId: 'new1', permission, make }, 'mock_openid_muc_admin', 'muc');
+  assert.equal((await grant('associationAssistant', true)).data.ok, true);
   const revoke = await grant('associationLeader', false);
   assert.equal(revoke.data.ok, false);
-  assert.match(revoke.data.message, /学院负责人/);
+  assert.match(revoke.data.message, /协会协管/);
   const { schoolMembershipKey } = require('../src/shared/utils/school');
   const membership = await repo.memberships.get(schoolMembershipKey('new1', { schoolId: 'muc', association: 'pkb' }));
   assert.equal(membership.role, 'staff');
   assert.equal(membership.status, 'active');
+});
+
+test('校级管理员双向确认交接：三道拦截 + 无级联撤销下级 + 撤权自动作废', async () => {
+  const { schoolMembershipKey } = require('../src/shared/utils/school');
+  const repo = fixture();
+  await repo.users.set('platformAdmin', { _id: 'platformAdmin', openId: 'openid_platform_admin',
+    platformStatus: 'active', platformRole: 'admin' });
+  await repo.users.set('new3', { _id: 'new3', openId: 'new3', platformStatus: 'active', platformRole: 'member' });
+  await join(repo, 'new1', 'muc', 'MUC001');
+  await join(repo, 'new2', 'muc', 'MUC002');
+  await join(repo, 'new3', 'muc', 'MUC003');
+  // 设 new2 为第二个校级管理员；由 demo_muc_admin 任命 new3 为协会负责人
+  const g1 = (await request(repo, 'grantSchoolPermission', { userId: 'new2', permission: 'schoolAdmin', make: true }, 'openid_platform_admin', 'muc')).data;
+  assert.equal(g1.ok, true, g1.message);
+  const g2 = (await request(repo, 'grantSchoolPermission', { userId: 'new3', permission: 'associationLeader', make: true }, 'mock_openid_muc_admin', 'muc')).data;
+  assert.equal(g2.ok, true, g2.message);
+
+  // 未确认被拒
+  const noConfirm = (await request(repo, 'requestSchoolRoleTransfer',
+    { permission: 'schoolAdmin', toUserId: 'new1' }, 'mock_openid_muc_admin', 'muc')).data;
+  assert.equal(noConfirm.ok, false);
+  assert.match(noConfirm.message, /不受影响/);
+
+  // 拦传给自己
+  const selfTx = (await request(repo, 'requestSchoolRoleTransfer',
+    { permission: 'schoolAdmin', toUserId: 'demo_muc_admin', confirmed: true }, 'mock_openid_muc_admin', 'muc')).data;
+  assert.equal(selfTx.ok, false);
+  assert.match(selfTx.message, /传给自己/);
+
+  // 拦传给已经是校级管理员的人
+  const dupRole = (await request(repo, 'requestSchoolRoleTransfer',
+    { permission: 'schoolAdmin', toUserId: 'new2', confirmed: true }, 'mock_openid_muc_admin', 'muc')).data;
+  assert.equal(dupRole.ok, false);
+  assert.match(dupRole.message, /已经是校级管理员/);
+
+  // 发起交接给 new1
+  const req1 = (await request(repo, 'requestSchoolRoleTransfer',
+    { permission: 'schoolAdmin', toUserId: 'new1', confirmed: true }, 'mock_openid_muc_admin', 'muc')).data;
+  assert.equal(req1.ok, true, req1.message);
+
+  // 拦第二个校管同时传位给同一个人 new1
+  const dupTarget = (await request(repo, 'requestSchoolRoleTransfer',
+    { permission: 'schoolAdmin', toUserId: 'new1', confirmed: true }, 'new2', 'muc')).data;
+  assert.equal(dupTarget.ok, false);
+  assert.match(dupTarget.message, /重复传位给同一个人/);
+
+  // 会话里双方分别可见 incomingRoleTransfers / outgoingRoleTransfers
+  const sIn = (await request(repo, 'getSchoolIdentitySession', {}, 'new1', 'muc')).data;
+  assert.equal(sIn.incomingRoleTransfers.length, 1);
+  assert.equal(sIn.incomingRoleTransfers[0].fromUserId, 'demo_muc_admin');
+  const sOut = (await request(repo, 'getSchoolIdentitySession', {}, 'mock_openid_muc_admin', 'muc')).data;
+  assert.equal(sOut.outgoingRoleTransfers.length, 1);
+
+  // 拒绝与撤回
+  assert.equal((await request(repo, 'respondSchoolRoleTransfer',
+    { permission: 'schoolAdmin', decision: 'reject' }, 'new1', 'muc')).data.ok, true);
+  assert.equal((await repo.schoolRoles.getById(schoolRoleKey('demo_muc_admin', 'muc'))).status, 'active');
+
+  await request(repo, 'requestSchoolRoleTransfer',
+    { permission: 'schoolAdmin', toUserId: 'new1', confirmed: true }, 'mock_openid_muc_admin', 'muc');
+  assert.equal((await request(repo, 'cancelSchoolRoleTransfer',
+    { permission: 'schoolAdmin', toUserId: 'new1' }, 'mock_openid_muc_admin', 'muc')).data.ok, true);
+
+  // 重新发起并双向确认生效
+  await request(repo, 'requestSchoolRoleTransfer',
+    { permission: 'schoolAdmin', toUserId: 'new1', confirmed: true }, 'mock_openid_muc_admin', 'muc');
+  const acceptNoConfirm = (await request(repo, 'respondSchoolRoleTransfer',
+    { permission: 'schoolAdmin', decision: 'accept' }, 'new1', 'muc')).data;
+  assert.equal(acceptNoConfirm.ok, false);
+  const accepted = (await request(repo, 'respondSchoolRoleTransfer',
+    { permission: 'schoolAdmin', decision: 'accept', confirmed: true }, 'new1', 'muc')).data;
+  assert.equal(accepted.ok, true, accepted.message);
+  assert.equal((await repo.schoolRoles.getById(schoolRoleKey('demo_muc_admin', 'muc'))).status, 'disabled');
+  assert.equal((await repo.schoolRoles.getById(schoolRoleKey('new1', 'muc'))).status, 'active');
+  // 原校管任命的协会负责人 new3 不受影响
+  const leaderMb = await repo.memberships.get(schoolMembershipKey('new3', { schoolId: 'muc', association: 'pkb' }));
+  assert.equal(leaderMb.status, 'active');
+  assert.equal(leaderMb.role, 'leader');
+});
+
+test('协会负责人双向确认交接：级联撤销其任命的协会协管（保留校管任命），且撤权后挂起交接作废', async () => {
+  const { schoolMembershipKey } = require('../src/shared/utils/school');
+  const repo = fixture();
+  await repo.users.set('new3', { _id: 'new3', openId: 'new3', platformStatus: 'active', platformRole: 'member' });
+  await repo.users.set('new4', { _id: 'new4', openId: 'new4', platformStatus: 'active', platformRole: 'member' });
+  await repo.users.set('new5', { _id: 'new5', openId: 'new5', platformStatus: 'active', platformRole: 'member' });
+  await join(repo, 'new1', 'muc', 'MUC001');
+  await join(repo, 'new2', 'muc', 'MUC002');
+  await join(repo, 'new3', 'muc', 'MUC003');
+  await join(repo, 'new4', 'muc', 'MUC004');
+  await join(repo, 'new5', 'muc', 'MUC005');
+  await request(repo, 'grantSchoolPermission', { userId: 'new1', permission: 'associationLeader', make: true }, 'mock_openid_muc_admin', 'muc');
+  // new1 任命 new2、new3 为协会协管；校管任命 new4 为协会协管；new5 为另一位协会负责人
+  await request(repo, 'grantSchoolPermission', { userId: 'new2', permission: 'associationAssistant', make: true }, 'new1', 'muc');
+  await request(repo, 'grantSchoolPermission', { userId: 'new3', permission: 'associationAssistant', make: true }, 'new1', 'muc');
+  await request(repo, 'grantSchoolPermission', { userId: 'new4', permission: 'associationAssistant', make: true }, 'mock_openid_muc_admin', 'muc');
+  await request(repo, 'grantSchoolPermission', { userId: 'new5', permission: 'associationLeader', make: true }, 'mock_openid_muc_admin', 'muc');
+
+  // 协会协管不能任免其他人，也不能发起交接
+  const asstGrant = (await request(repo, 'grantSchoolPermission', { userId: 'new4', permission: 'associationAssistant', make: false }, 'new3', 'muc')).data;
+  assert.equal(asstGrant.ok, false);
+  const asstTransfer = (await request(repo, 'requestSchoolRoleTransfer', { permission: 'associationLeader', toUserId: 'new4', confirmed: true }, 'new3', 'muc')).data;
+  assert.equal(asstTransfer.ok, false);
+  // 另一位负责人 new5 不能撤销 new1 任命的协管 new3
+  const crossRevoke = (await request(repo, 'grantSchoolPermission', { userId: 'new3', permission: 'associationAssistant', make: false }, 'new5', 'muc')).data;
+  assert.equal(crossRevoke.ok, false);
+  assert.match(crossRevoke.message, /自己任命/);
+
+  // new1 传位给自己任命的协管 new2：new2 晋升不被撤销，new3 自动撤销，校管任命的 new4 保留
+  const req1 = (await request(repo, 'requestSchoolRoleTransfer',
+    { permission: 'associationLeader', toUserId: 'new2', confirmed: true }, 'new1', 'muc')).data;
+  assert.equal(req1.ok, true, req1.message);
+  assert.match(req1.warning, /自动撤销/);
+
+  const accepted = (await request(repo, 'respondSchoolRoleTransfer',
+    { permission: 'associationLeader', decision: 'accept', confirmed: true }, 'new2', 'muc')).data;
+  assert.equal(accepted.ok, true, accepted.message);
+  assert.equal(accepted.revokedAssistants, 1);
+  assert.equal((await repo.memberships.get(schoolMembershipKey('new1', { schoolId: 'muc', association: 'pkb' }))).status, 'revoked');
+  const newLeader = await repo.memberships.get(schoolMembershipKey('new2', { schoolId: 'muc', association: 'pkb' }));
+  assert.equal(newLeader.status, 'active');
+  assert.equal(newLeader.role, 'leader');
+  // new3（原负责人 new1 任命的协管）自动撤销
+  const revokedAsst = await repo.memberships.get(schoolMembershipKey('new3', { schoolId: 'muc', association: 'pkb' }));
+  assert.equal(revokedAsst.status, 'revoked');
+  assert.equal(revokedAsst.revokedReason, 'appointer_lost_leader');
+  // new4（校管任命的协管）不受影响
+  const adminAsst = await repo.memberships.get(schoolMembershipKey('new4', { schoolId: 'muc', association: 'pkb' }));
+  assert.equal(adminAsst.status, 'active');
+  assert.equal(adminAsst.role, 'staff');
+
+  // 校管撤权负责人 new2：其任命的协管也级联撤销；挂起交接作废
+  await request(repo, 'grantSchoolPermission', { userId: 'new3', permission: 'associationAssistant', make: true }, 'new2', 'muc');
+  await request(repo, 'requestSchoolRoleTransfer',
+    { permission: 'associationLeader', toUserId: 'new1', confirmed: true }, 'new2', 'muc');
+  await request(repo, 'grantSchoolPermission',
+    { userId: 'new2', permission: 'associationLeader', make: false }, 'mock_openid_muc_admin', 'muc');
+  assert.equal((await repo.memberships.get(schoolMembershipKey('new3', { schoolId: 'muc', association: 'pkb' }))).status, 'revoked');
+  const staleAccept = (await request(repo, 'respondSchoolRoleTransfer',
+    { permission: 'associationLeader', decision: 'accept', confirmed: true }, 'new1', 'muc')).data;
+  assert.equal(staleAccept.ok, false);
+  assert.match(staleAccept.message, /没有待确认|已不在任/);
+
+  // 读时双保险：直接把负责人置为 revoked 时，协管立即失去 manageAssociation 且名录不再展示协管
+  await request(repo, 'grantSchoolPermission', { userId: 'new3', permission: 'associationAssistant', make: true }, 'new5', 'muc');
+  const new5Key = schoolMembershipKey('new5', { schoolId: 'muc', association: 'pkb' });
+  await repo.memberships.set(new5Key, { ...(await repo.memberships.get(new5Key)), status: 'revoked' });
+  const ghostSess = (await request(repo, 'getSchoolIdentitySession', {}, 'new3', 'muc')).data;
+  assert.equal(ghostSess.canManageAssociation, false);
+  assert.equal(ghostSess.permission, '');
+  const ghostRoster = (await request(repo, 'getSchoolMembers', {}, 'mock_openid_muc_admin', 'muc')).data;
+  assert.equal(ghostRoster.members.find(m => m.userId === 'new3').permission, '');
+});
+
+test('协会负责人注销或转校：级联撤销其任命的协会协管', async () => {
+  const { schoolMembershipKey } = require('../src/shared/utils/school');
+  const repo = fixture();
+  await repo.users.set('new3', { _id: 'new3', openId: 'new3', platformStatus: 'active', platformRole: 'member' });
+  await repo.users.set('new4', { _id: 'new4', openId: 'new4', platformStatus: 'active', platformRole: 'member' });
+  await join(repo, 'new1', 'muc', 'MUC001');
+  await join(repo, 'new2', 'muc', 'MUC002');
+  await join(repo, 'new3', 'muc', 'MUC003');
+  await join(repo, 'new4', 'muc', 'MUC004');
+  await request(repo, 'grantSchoolPermission', { userId: 'new1', permission: 'associationLeader', make: true }, 'mock_openid_muc_admin', 'muc');
+  await request(repo, 'grantSchoolPermission', { userId: 'new2', permission: 'associationAssistant', make: true }, 'new1', 'muc');
+  await request(repo, 'grantSchoolPermission', { userId: 'new3', permission: 'associationLeader', make: true }, 'mock_openid_muc_admin', 'muc');
+  await request(repo, 'grantSchoolPermission', { userId: 'new4', permission: 'associationAssistant', make: true }, 'new3', 'muc');
+
+  // new1 注销 → new2 自动撤销
+  const deact = (await request(repo, 'deactivateMySchoolAccount', { confirm: true }, 'new1', 'muc')).data;
+  assert.equal(deact.deactivated, true, deact.message);
+  assert.equal((await repo.memberships.get(schoolMembershipKey('new2', { schoolId: 'muc', association: 'pkb' }))).status, 'revoked');
+
+  // new3 转校到北航 → new4 自动撤销
+  const apply = (await request(repo, 'applySchoolTransfer', { collegeId: 'c01', studentId: 'BUAA903' }, 'new3', 'buaa')).data;
+  assert.equal(apply.ok, true, apply.message);
+  const moved = (await request(repo, 'reviewSchoolTransfer',
+    { userId: 'new3', decision: 'approve', revision: apply.account.revision }, 'mock_openid_buaa_admin', 'buaa')).data;
+  assert.equal(moved.ok, true, moved.message);
+  assert.equal((await repo.memberships.get(schoolMembershipKey('new4', { schoolId: 'muc', association: 'pkb' }))).status, 'revoked');
 });

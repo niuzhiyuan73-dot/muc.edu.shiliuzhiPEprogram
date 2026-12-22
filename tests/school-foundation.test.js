@@ -119,7 +119,8 @@ test('inactive identities, stale transfer roles and platform suspension deny wri
   assert.equal(canSchoolAction({ ...ctx, school: { ...ctx.school, status: 'disabled' } }, 'manageSchool', MUC), false);
 });
 
-test('association leaders do not acquire school review authority; college staff are scoped', async () => {
+test('association leaders and assistants do not acquire school review authority; assistants are college-agnostic and college leads are college-scoped', async () => {
+  const { meetCollegeLeadKey, COLLEGE_LEAD_ROLE, COLLEGE_LEAD_SCOPE } = require('../src/shared/utils/meet-scope');
   const repo = createMemoryRepo(createSchoolDemoSeed());
   const userId = 'demo_muc_member';
   const id = S.schoolMembershipKey(userId, MUC);
@@ -127,8 +128,24 @@ test('association leaders do not acquire school review authority; college staff 
   let ctx = await buildSchoolContext({ repo, openId: 'mock_openid_muc_member', scope: MUC });
   assert.equal(canSchoolAction(ctx, 'manageAssociation', MUC), true);
   assert.equal(canSchoolAction(ctx, 'reviewMembers', MUC), false);
-  await repo.memberships.set(id, { ...MUC, userId, role: 'staff', status: 'active', collegeId: 'c01' });
+  // 协会协管（memberships.role='staff'）：不分学院，管本协会全部学院，但不具备校级审核权
+  await repo.memberships.set(id, { ...MUC, userId, role: 'staff', status: 'active', collegeId: '' });
   ctx = await buildSchoolContext({ repo, openId: 'mock_openid_muc_member', scope: MUC });
+  assert.equal(canSchoolAction(ctx, 'manageAssociation', MUC), true);
+  assert.equal(canSchoolAction(ctx, 'manageCollege', { ...MUC, collegeId: 'c01' }), true);
+  assert.equal(canSchoolAction(ctx, 'manageCollege', { ...MUC, collegeId: 'c02' }), true);
+  assert.equal(canSchoolAction(ctx, 'reviewMembers', MUC), false);
+  assert.equal(canSchoolAction(ctx, 'manageCollege', { ...BUAA, collegeId: 'c01' }), false);
+  // 学院负责人（sportsMeetCollegeLeads + cup）：仅限本学院 c01
+  await repo.memberships.set(id, { ...MUC, userId, role: 'member', status: 'revoked', collegeId: '' });
+  await repo.sportsMeetCollegeLeads.set(meetCollegeLeadKey('muc', 'c01', userId), {
+    schoolId: 'muc', collegeId: 'c01', userId,
+    leadRole: COLLEGE_LEAD_ROLE.DIRECTOR,
+    scopes: [COLLEGE_LEAD_SCOPE.MEET, COLLEGE_LEAD_SCOPE.CUP],
+    status: 'active',
+  });
+  ctx = await buildSchoolContext({ repo, openId: 'mock_openid_muc_member', scope: MUC });
+  assert.equal(canSchoolAction(ctx, 'manageAssociation', MUC), false);
   assert.equal(canSchoolAction(ctx, 'manageCollege', { ...MUC, collegeId: 'c01' }), true);
   assert.equal(canSchoolAction(ctx, 'manageCollege', { ...MUC, collegeId: 'c02' }), false);
   assert.equal(canSchoolAction(ctx, 'manageCollege', { ...BUAA, collegeId: 'c01' }), false);

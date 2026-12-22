@@ -538,6 +538,11 @@ describe('6. 合规闭环：脱敏、UGC 内容安全与账号注销', () => {
       _id: meetCollegeLeadKey('muc', 'c01'), schoolId: 'muc', collegeId: 'c01',
       userId: 'u_bye', status: 'active', grantedAt: '2026-09-01T00:00:00.000Z',
     });
+    seed.sportsMeetCollegeLeads.push({
+      _id: meetCollegeLeadKey('muc', 'c01', 'u_bye_asst'), schoolId: 'muc', collegeId: 'c01',
+      userId: 'u_bye_asst', leadRole: 'assistant', appointedBy: 'u_bye',
+      status: 'active', grantedAt: '2026-09-01T00:00:00.000Z',
+    });
     for (const meetId of ['meet_deact', 'meet_deact_2']) {
       seed.sportsMeets.push({
         _id: meetId, schoolId: 'muc', meetId, name: '注销测试运动会',
@@ -607,6 +612,8 @@ describe('6. 合规闭环：脱敏、UGC 内容安全与账号注销', () => {
 
     const leadAfter = await repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey('muc', 'c01'));
     assert.equal(leadAfter.status, 'revoked', '注销必须撤销在任学院部长');
+    const depAsstAfter = await repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey('muc', 'c01', 'u_bye_asst'));
+    assert.equal(depAsstAfter.status, 'revoked', '部长注销必须级联撤销其任命的协管');
     for (const meetId of ['meet_deact', 'meet_deact_2']) {
       const meetAfter = await repo.sportsMeets.getById(meetId);
       assert.equal(meetAfter.chiefJudge.status, 'revoked', '注销必须撤销每一届在任总裁判');
@@ -673,7 +680,7 @@ describe('6. 合规闭环：脱敏、UGC 内容安全与账号注销', () => {
       assert.equal(retry.deactivated, true, retry.message);
       const status = authorization.collection === 'sportsMeets'
         ? (await repo.sportsMeets.getById(meetId)).chiefJudge.status
-        : (await repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(schoolId, 'c01'))).status;
+        : (await repo.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(schoolId, 'c01', userId))).status;
       assert.equal(status, 'revoked');
       const after = await authorization.appoint(authorization.payload, ctx);
       assert.equal(after.ok, false, '注销后不能再任命');

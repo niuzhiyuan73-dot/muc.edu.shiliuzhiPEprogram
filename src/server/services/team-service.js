@@ -29,7 +29,7 @@ const { canManageAssociationSpace, canParticipateInAssociation, canReadAssociati
 const { buildDirectory, buildCollegeDirectory } = require('./school-actor.js');
 const { buildSchoolContext } = require('./school-context.js');
 const { checkUgcContent } = require('./ugc-safety.js');
-const { canSchoolAction } = require('./school-permission.js');
+const { canSchoolAction, isActiveCupCollegeLead } = require('./school-permission.js');
 const { teamKey, teamMemberKey, collegeTeamKey, schoolMemberKey, schoolMembershipKey, schoolKey } = require('../../shared/utils/school.js');
 const {
   TEAM_STATUS, TEAM_STATUS_LABEL, TEAM_TYPE, TEAM_TYPE_LABEL,
@@ -314,8 +314,7 @@ async function listTeams(payload = {}, ctx) {
   // 组队列表本身仍不列院队——那会把自由组队淹掉；但「我的球队」里少了院队，
   // 院队详情就没有入口，负责人挑人只能靠报名面板兜着（2026-10-20 修复）。
   if (mineOnly) {
-    const managedCollegeId = (ctx.membership && ctx.membership.status === 'active'
-      && ctx.membership.role === 'staff' && ctx.membership.collegeId) || '';
+    const managedCollegeId = (isActiveCupCollegeLead(ctx) && (ctx.collegeLead || ctx.cupCollegeLead).collegeId) || '';
     const myCollegeId = managedCollegeId || dir.collegeIdOf(ctx.actorId);
     if (myCollegeId) {
       const teamId = collegeTeamKey(myCollegeId, ctx);

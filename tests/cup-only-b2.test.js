@@ -150,21 +150,36 @@ test('共用学院部长名单 scopes 精准隔离 + 全院选人池 + GenericTe
   });
   assert.equal(c01MeetCheck.collegeId, 'c01', '同时授予 meet 与 cup 应保留运动会学院部长身份');
 
-  // 具备 ['meet', 'cup'] 的 lead_c01 绝不可越权常设协会（如 bk）
+  // 具备 ['meet', 'cup'] 的 lead_c01 可以管理常设协会（如 bk）本院院队并提交石榴籽杯报名，但仍不可越权 c02
   const bkEvent = await req(repo, {
     association: 'bk', action: 'createTeamEvent',
     payload: { name: '篮球学院杯', format: 'single_elim', cupMode: 'college', requestId: 'bk_1' },
   });
   const bkTeamId = collegeTeamKey('c01', { schoolId: 'muc', association: 'bk' });
-  const bkDenied = await req(repo, {
+  const bkOtherTeamId = collegeTeamKey('c02', { schoolId: 'muc', association: 'bk' });
+  const bkAllowed = await req(repo, {
     openId: 'oid_lead_c01', association: 'bk', action: 'getTeamEvent', payload: { eventId: bkEvent.eventId },
   });
-  assert.equal(bkDenied.entryPanel.mode, 'member', '常设协会不得穿透借用校级总领队权限');
-  const bkSubmitDenied = await req(repo, {
+  assert.equal(bkAllowed.entryPanel.mode, 'college_staff', '具备 cup scope 的学院部长应可管理常设协会本院报名');
+  const bkCrossDenied = await req(repo, {
     openId: 'oid_lead_c01', association: 'bk', action: 'submitTeamEntry',
+    payload: { eventId: bkEvent.eventId, teamId: bkOtherTeamId, roster: [] },
+  });
+  assert.equal(bkCrossDenied.ok, false, '学院部长不得越权替外院报名常设协会杯赛');
+  // 仅授权 ['meet'] 的账号不得进入常设协会或 cup_only 石榴籽杯
+  await req(repo, {
+    action: 'grantMeetCollegeLead',
+    payload: { collegeId: 'c01', userId: 'c01_u4', leadRole: 'assistant', scopes: ['meet'] },
+  });
+  const meetOnlyBk = await req(repo, {
+    openId: 'oid_c01_u4', association: 'bk', action: 'getTeamEvent', payload: { eventId: bkEvent.eventId },
+  });
+  assert.equal(meetOnlyBk.entryPanel.mode, 'member', '仅 meet scope 不得借权管理常设协会院队');
+  const meetOnlySubmit = await req(repo, {
+    openId: 'oid_c01_u4', association: 'bk', action: 'submitTeamEntry',
     payload: { eventId: bkEvent.eventId, teamId: bkTeamId, roster: [] },
   });
-  assert.equal(bkSubmitDenied.ok, false);
+  assert.equal(meetOnlySubmit.ok, false);
 
   // 5. lead_c01 打开全院选人面板（无需入会），支持关键词搜学号/姓名，排除停用账号
   const rosterPanel = await req(repo, {

@@ -44,17 +44,18 @@ async function loadDirectoryDocs(ctx, options = {}) {
 function legacyRoleOf(ctx) {
   if (isPlatformAdminCtx(ctx)) return ROLE.ADMIN;
   const permission = permissionOf(ctx && ctx.schoolRole, ctx && ctx.membership);
-  if (permission === PERMISSION.SCHOOL_ADMIN || permission === PERMISSION.ASSOCIATION_LEADER) return ROLE.ADMIN;
-  if (permission === PERMISSION.COLLEGE_LEADER || isActiveCupCollegeLead(ctx)) return ROLE.STAFF;
+  if (permission === PERMISSION.SCHOOL_ADMIN
+    || permission === PERMISSION.ASSOCIATION_LEADER
+    || permission === PERMISSION.ASSOCIATION_ASSISTANT) return ROLE.ADMIN;
+  if (isActiveCupCollegeLead(ctx)) return ROLE.STAFF;
   return ROLE.MEMBER;
 }
 
 // 管理范围来自授权；schoolMember.collegeId 只表示学籍所属学院。
 function managementCollegeId(ctx) {
   if (legacyRoleOf(ctx) === ROLE.STAFF) {
-    return (ctx.membership && ctx.membership.collegeId)
-      || (isActiveCupCollegeLead(ctx) && ctx.cupCollegeLead.collegeId)
-      || '';
+    const lead = ctx.collegeLead || ctx.cupCollegeLead;
+    return (isActiveCupCollegeLead(ctx) && lead && lead.collegeId) || '';
   }
   return (ctx.schoolMember && ctx.schoolMember.collegeId) || '';
 }

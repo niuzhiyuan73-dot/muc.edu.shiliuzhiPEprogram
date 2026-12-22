@@ -142,9 +142,9 @@ describe('小程序端不得使用 Node 专有 API', () => {
     assert.deepEqual(calls.sort(), [
       '../../shared/associations/custom.js',
       '../../shared/associations/registry.js',
-      '../../shared/utils/meet-scope.js',
       '../../shared/utils/school.js',
       './context-cache.js',
+      './meet-permission.js',
     ]);
   });
 });

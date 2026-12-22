@@ -13,7 +13,7 @@ Page({
     colleges: [], collegeIndex: -1, collegeName: '', studentId: '',
     loading: true, submitting: false, error: '', notice: '',
     user: null, account: null, statusText: '', canApply: false, canReview: false, applications: [],
-    members: [], grants: [], readOnly: false, applicationsHasMore: false, grantEditor: null, managedCollegeName: '',
+    members: [], grants: [], readOnly: false, applicationsHasMore: false, managedCollegeName: '',
     /** 管理员评级调整弹层，保留上次提交用于重试。 */
     ratingEditor: null, ratingPools: RATING_POOL_OPTIONS,
     // 名册分页（2026-10-26 第四轮审查 P-2）：一页 50 人，总数单独下发。
@@ -22,6 +22,11 @@ Page({
     canTransfer: false,
     /** 我在本校是否已有待审的转校申请 */
     transferPending: false,
+    /** 校级管理员 / 协会负责人双向确认交接 */
+    canTransferSchoolAdmin: false,
+    canTransferAssociationLeader: false,
+    incomingRoleTransfers: [],
+    outgoingRoleTransfers: [],
   },
   onLoad() {
     this.unloaded = false;
@@ -43,7 +48,9 @@ Page({
     const api = service.forSchoolIdentity({ schoolId, association: this.data.association });
     this.update({ loading: true, memberLoadingMore: false, memberCursor: '', memberHasMore: false, error: '', applications: [], canReview: false, canApply: false,
       members: [], grants: [], readOnly: false, canTransfer: false, transferPending: false,
-      user: null, account: null, statusText: '', applicationsHasMore: false, grantEditor: null, ratingEditor: null });
+      canTransferSchoolAdmin: false, canTransferAssociationLeader: false,
+      incomingRoleTransfers: [], outgoingRoleTransfers: [],
+      user: null, account: null, statusText: '', applicationsHasMore: false, ratingEditor: null });
     try {
       const [directory, session] = await Promise.all([api.getSchoolDirectory(), api.getSchoolIdentitySession()]);
       if (!directory.ok || !session.ok) throw new Error(directory.message || session.message || '读取学校信息失败');
@@ -97,6 +104,10 @@ Page({
         canApply: Boolean(session.user && !homeMismatch && (!account || ['pending', 'rejected'].includes(account.status))),
         canTransfer,
         transferPending,
+        canTransferSchoolAdmin: Boolean(session.canTransferSchoolAdmin),
+        canTransferAssociationLeader: Boolean(session.canTransferAssociationLeader),
+        incomingRoleTransfers: session.incomingRoleTransfers || [],
+        outgoingRoleTransfers: session.outgoingRoleTransfers || [],
         notice: homeMismatch
           ? (transferPending
             ? '转校申请已提交，等待本校管理员审核；原学校无需处理。'
@@ -233,8 +244,6 @@ Page({
     if (!member) return;
     const options = [];
     for (const grant of this.data.grants) {
-      // 学院负责人必须落到本校有效学院；会员未登记学院时这一档无从指定
-      if (grant.permission === 'collegeLeader' && !this.data.colleges.length) continue;
       const holding = member.permission === grant.permission;
       options.push({ permission: grant.permission, make: !holding,
         label: holding ? `取消${grant.label}` : `设为${grant.label}` });
@@ -253,33 +262,17 @@ Page({
     });
   },
 
-  /** 提交一次授权/取消：改哪一档由 permission 决定，学院负责人需带学院。 */
+  /** 提交一次授权/取消：改哪一档由 permission 决定（协会协管不分学院）。 */
   chooseGrant(userId, permission, make) {
-    if (permission !== 'collegeLeader' || !make) return this.submitGrant(userId, permission, make);
-    const member = this.data.members.find(row => row.userId === userId);
-    if (!member || !this.data.colleges.length) return;
-    const index = this.data.colleges.findIndex(row => row.collegeId === (member.managedCollegeId || member.collegeId));
-    this.update({ grantEditor: { userId, name: member.nickName, collegeIndex: Math.max(0, index) } });
+    return this.submitGrant(userId, permission, make);
   },
-  onGrantCollegeChange(event) {
-    const index = Number(event.detail.value);
-    if (!this.data.submitting && this.data.grantEditor && this.data.colleges[index]) this.update({ 'grantEditor.collegeIndex': index });
-  },
-  onCancelGrant() { if (!this.data.submitting) this.update({ grantEditor: null }); },
-  onConfirmGrant() {
-    const editor = this.data.grantEditor;
-    const college = editor && this.data.colleges[editor.collegeIndex];
-    if (college) return this.submitGrant(editor.userId, 'collegeLeader', true, college.collegeId);
-  },
-  async submitGrant(userId, permission, make, targetCollegeId) {
+  async submitGrant(userId, permission, make) {
     const member = this.data.members.find(row => row.userId === userId);
     if (!member || this.data.submitting || this._granting) return undefined;
     this._granting = true;
     try {
-      const collegeId = permission === 'collegeLeader' ? targetCollegeId || member.managedCollegeId || member.collegeId : '';
       const label = (this.data.grants.find(row => row.permission === permission) || {}).label || permission;
-      const college = this.data.colleges.find(row => row.collegeId === collegeId);
-      const scope = `${this.data.schoolName} · ${this.data.associationName || this.data.association}${college ? ' · ' + college.name : ''}`;
+      const scope = `${this.data.schoolName} · ${this.data.associationName || this.data.association}`;
       if (typeof wx !== 'undefined' && wx.showModal) {
         const version = this.loadVersion;
         const confirmed = await new Promise(resolve => wx.showModal({ title: `${make ? '授予' : '取消'}${label}`,
@@ -287,7 +280,7 @@ Page({
           success: result => resolve(Boolean(result.confirm)), fail: () => resolve(false) }));
         if (!confirmed || this.unloaded || version !== this.loadVersion) return;
       }
-      return await this.write(api => api.grantSchoolPermission({ userId, permission, make, collegeId }));
+      return await this.write(api => api.grantSchoolPermission({ userId, permission, make, collegeId: '' }));
     } finally {
       this._granting = false;
     }
@@ -345,6 +338,69 @@ Page({
     } finally {
       if (!this.unloaded) this.update({ submitting: false });
     }
+  },
+
+  /* ---- 校级管理员 / 协会负责人双向确认交接（不级联撤销下级） ---- */
+
+  confirmRoleModal(title, content) {
+    if (typeof wx === 'undefined' || typeof wx.showModal !== 'function') return Promise.resolve(true);
+    return new Promise(resolve => wx.showModal({
+      title, content, confirmText: '确认', cancelText: '取消',
+      success: res => resolve(Boolean(res && res.confirm)),
+      fail: () => resolve(false),
+    }));
+  },
+
+  async onRequestRoleTransfer(event) {
+    if (this.data.loading || this.data.submitting) return undefined;
+    const toUserId = event.currentTarget.dataset.userId;
+    const member = this.data.members.find(row => row.userId === toUserId);
+    if (!member) return undefined;
+    const options = [];
+    if (this.data.canTransferSchoolAdmin) options.push({ permission: 'schoolAdmin', label: '交接校级管理员' });
+    if (this.data.canTransferAssociationLeader) options.push({ permission: 'associationLeader', label: '交接协会负责人' });
+    if (!options.length) return undefined;
+    const pick = options.length === 1 || typeof wx === 'undefined' || typeof wx.showActionSheet !== 'function'
+      ? options[0]
+      : await new Promise(resolve => wx.showActionSheet({
+        itemList: options.map(o => o.label),
+        success: res => resolve(options[res.tapIndex] || null),
+        fail: () => resolve(null),
+      }));
+    if (!pick) return undefined;
+    const warning = pick.permission === 'schoolAdmin'
+      ? '交接经对方确认生效后，你将卸任本校校级管理员；此前你任命的其他人员不受影响'
+      : '交接经对方确认生效后，你将卸任本协会负责人，且由你任命的协会协管将自动撤销权限';
+    const confirmed = await this.confirmRoleModal(
+      `确认${pick.label}`,
+      `拟将当前角色交接给「${member.nickName || toUserId}」。\n${warning}`,
+    );
+    if (!confirmed || this.unloaded) return undefined;
+    return this.write(api => api.requestSchoolRoleTransfer({ permission: pick.permission, toUserId, confirmed: true }));
+  },
+
+  async onAcceptRoleTransfer(event) {
+    const { permission } = event.currentTarget.dataset;
+    const tr = (this.data.incomingRoleTransfers || []).find(item => item.permission === permission);
+    if (!tr || this.data.submitting) return undefined;
+    const confirmed = await this.confirmRoleModal(
+      `确认接任${tr.permissionLabel}`,
+      `${tr.fromName || tr.fromUserId} 邀请你接任${tr.permissionLabel}。\n${tr.warning}`,
+    );
+    if (!confirmed || this.unloaded) return undefined;
+    return this.write(api => api.respondSchoolRoleTransfer({ permission, decision: 'accept', confirmed: true }));
+  },
+
+  onRejectRoleTransfer(event) {
+    const { permission } = event.currentTarget.dataset;
+    if (!permission || this.data.submitting) return undefined;
+    return this.write(api => api.respondSchoolRoleTransfer({ permission, decision: 'reject' }));
+  },
+
+  onCancelRoleTransfer(event) {
+    const { permission, toUserId } = event.currentTarget.dataset;
+    if (!permission || !toUserId || this.data.submitting) return undefined;
+    return this.write(api => api.cancelSchoolRoleTransfer({ permission, toUserId }));
   },
 
   onRetry() { if (!this.data.submitting) return this.reload(); },

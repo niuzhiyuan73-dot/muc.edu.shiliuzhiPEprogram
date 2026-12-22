@@ -167,7 +167,7 @@ test('unified grant entry lets a school admin assign an association role', async
   const p = page();
   await p.onLoad();
   await switchActor(p, 'demo_muc_admin'); // 民大校管理员
-  assert.deepEqual(p.data.grants.map(g => g.permission), ['associationLeader', 'collegeLeader']);
+  assert.deepEqual(p.data.grants.map(g => g.permission), ['associationLeader', 'associationAssistant']);
   assert.ok(p.data.members.some(m => m.userId === 'demo_muc_member'));
   await p.onGrant({ currentTarget: { dataset: { userId: 'demo_muc_member' } } });
   const member = p.data.members.find(m => m.userId === 'demo_muc_member');
@@ -179,7 +179,7 @@ test('platform admin sees all three grants and cross-school browsing stays read-
   const p = page();
   await p.onLoad();
   await switchActor(p, 'demo_platform_admin'); // 平台管理员
-  assert.deepEqual(p.data.grants.map(g => g.permission), ['schoolAdmin', 'associationLeader', 'collegeLeader']);
+  assert.deepEqual(p.data.grants.map(g => g.permission), ['schoolAdmin', 'associationLeader', 'associationAssistant']);
   assert.equal(p.data.readOnly, false);
   await switchActor(p, 'demo_muc_admin'); // 民大校管理员
   await p.onSchoolChange(select(1)); // 切到北航

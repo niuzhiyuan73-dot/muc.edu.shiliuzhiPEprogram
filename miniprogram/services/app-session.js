@@ -63,10 +63,12 @@ function roleOf(session) {
   const map = {
     schoolAdmin: ROLE.ADMIN,
     associationLeader: ROLE.ADMIN,
-    collegeLeader: ROLE.STAFF,
+    associationAssistant: ROLE.ADMIN,
   };
   const role = map[session.permission];
-  return role === undefined ? ROLE.MEMBER : role;
+  if (role !== undefined) return role;
+  if (session.canManageCollege && !session.canManageAssociation) return ROLE.STAFF;
+  return ROLE.MEMBER;
 }
 
 /**
