@@ -378,13 +378,28 @@ Page({
   onRegModeChange(event) {
     const index = Number(event.detail.value);
     const opt = REG_MODE_OPTIONS[index];
-    if (opt) this.update({ regModeIndex: index, registrationMode: opt.value });
+    if (!opt) return;
+    const patch = { regModeIndex: index, registrationMode: opt.value };
+    if (opt.value === 'college_lead' && this.data.unitMode === 'custom') {
+      const noneIndex = UNIT_MODE_OPTIONS.findIndex(item => item.value === 'none');
+      if (noneIndex >= 0) {
+        patch.unitModeIndex = noneIndex;
+        patch.unitMode = 'none';
+      }
+      patch.notice = '统一选拔模式不支持自定义分队，已自动切换为无分队';
+    }
+    this.update(patch);
   },
 
   onUnitModeChange(event) {
     const index = Number(event.detail.value);
     const opt = UNIT_MODE_OPTIONS[index];
-    if (opt) this.update({ unitModeIndex: index, unitMode: opt.value });
+    if (!opt) return;
+    if (opt.value === 'custom' && this.data.registrationMode === 'college_lead') {
+      this.update({ error: '统一选拔模式不支持自定义班级/分队，请先切换为学生自助报名' });
+      return;
+    }
+    this.update({ unitModeIndex: index, unitMode: opt.value });
   },
 
   onVisibilityChange(event) {

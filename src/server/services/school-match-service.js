@@ -213,9 +213,18 @@ const isRejectedSchedule = doc => isScheduled(doc) && doc.status === MATCH_STATU
 const matchTimeAtRecording = (doc, now) => doc.eventId && Date.parse(doc.matchTime) > new Date(now).getTime()
   ? iso(now) : doc.matchTime;
 
+const isMatchCollegeHost = (ctx, doc) => Boolean(
+  doc && doc.hostScope === EVENT_HOST_SCOPE.COLLEGE && doc.hostCollegeId && isActiveCollegeHost(ctx, doc.hostCollegeId),
+);
+
+function matchRecordOptions(ctx, doc, dir) {
+  const options = recordOptions(ctx, dir);
+  return isMatchCollegeHost(ctx, doc) ? { ...options, role: ROLE.ADMIN } : options;
+}
+
 /** 比赛记录 DTO：数据 + 权限旗标，展示交给页面。 */
 function matchSummary(doc, ctx, dir) {
-  const options = recordOptions(ctx, dir);
+  const options = matchRecordOptions(ctx, doc, dir);
   const self = ctx.actorId;
   const pending = doc.status === MATCH_STATUS.PENDING;
   const supportsScores = !personalScoreBlocker(ctx);
@@ -691,7 +700,7 @@ async function submitScheduledMatch(payload, ctx, dir) {
     if (modeBlock) return refused(modeBlock);
     const finishedReason = await scheduledEventBlocker(tx, doc);
     if (finishedReason) return refused(finishedReason);
-    if (!canRecordScore(doc, fresh.actorId, recordOptions(fresh, dir))) {
+    if (!canRecordScore(doc, fresh.actorId, matchRecordOptions(fresh, doc, dir))) {
       return refused('只有参赛者、本学院负责人或管理员可以录入这场比赛的成绩');
     }
 
@@ -843,10 +852,6 @@ async function rejectSchoolMatch(payload = {}, ctx) {
  * 【spec.precondition】留给个别动作的事务内复查，返回非空字符串即拒绝；
  * 放在权限判定之后，先答复「你有没有资格」再谈「做不做得动」。
  */
-const isMatchCollegeHost = (ctx, doc) => Boolean(
-  doc && doc.hostScope === EVENT_HOST_SCOPE.COLLEGE && doc.hostCollegeId && isActiveCollegeHost(ctx, doc.hostCollegeId),
-);
-
 async function transition(payload, ctx, spec) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (typeof payload.matchId !== 'string' || !payload.matchId) return ok(refused('缺少比赛编号'));
@@ -1039,7 +1044,7 @@ const fingerprintOf = record => JSON.stringify([
 
 module.exports = {
   MATCH_LIST_LIMIT, legacyRoleOf, isMatchDoc, matchSummary, personalScoreBlocker, scoringModeBlocker,
-  buildDirectory, recordOptions, scheduledEventBlocker, matchTimeAtRecording,
+  buildDirectory, recordOptions, isMatchCollegeHost, matchRecordOptions, scheduledEventBlocker, matchTimeAtRecording,
   listSchoolMatches, getSchoolMatch, getSchoolMatchEntryContext, submitSchoolMatch,
   // 撤销（revokeSchoolMatch）已随 Elo 逐场结算改造取消：确认即最终结算
   confirmSchoolMatch, rejectSchoolMatch,

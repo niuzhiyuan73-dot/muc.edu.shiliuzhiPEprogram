@@ -21,6 +21,10 @@
 
   <view wx:if="{{creating}}" class="card create-card">
     <view class="card-title">申请建队</view>
+    <view wx:if="{{myCollegeId}}" class="toolbar">
+      <view class="chip {{newType === 'free' ? 'chip-on' : ''}}" data-type="free" bindtap="onPickTeamType">自由组队</view>
+      <view class="chip {{newType === 'college_unit' ? 'chip-on' : ''}}" data-type="college_unit" bindtap="onPickTeamType">院内分队</view>
+    </view>
     <input class="create-input" placeholder="球队名称（2–20 字）" value="{{newName}}" bindinput="onInputName" maxlength="20" />
     <view class="create-actions">
       <view class="btn btn-ghost" bindtap="onCloseCreate">取消</view>
@@ -56,7 +60,7 @@
         <view wx:if="{{item.isCollegeTeam}}" class="team-meta">学院队 · {{item.memberCount}} 人{{item.college ? ' · ' + item.college : ''}}</view>
         <view wx:else class="team-meta">队长 {{item.captainName}} · {{item.memberCount}} 人{{item.college ? ' · ' + item.college : ''}}</view>
       </view>
-      <view wx:if="{{canManage && item.status === 'pending'}}">
+      <view wx:if="{{(canManage || item.canManage) && item.status === 'pending'}}">
         <button size="mini" data-teamid="{{item.teamId}}" data-approve="{{true}}" catchtap="onReviewTeam" disabled="{{reviewing}}">通过</button>
         <button size="mini" data-teamid="{{item.teamId}}" data-approve="{{false}}" catchtap="onReviewTeam" disabled="{{reviewing}}">拒绝</button>
       </view>

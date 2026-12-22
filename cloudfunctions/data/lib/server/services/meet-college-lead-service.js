@@ -224,7 +224,7 @@ async function grantMeetCollegeLead(payload = {}, ctx) {
     && doc.schoolId === ctx.schoolId
     && doc.collegeId === college.value
     && doc.status === MEET_TRANSFER_STATUS.PENDING
-    && doc.fromUserId === user.value);
+    && (doc.fromUserId === user.value || doc.toUserId === user.value));
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
@@ -275,11 +275,18 @@ async function grantMeetCollegeLead(payload = {}, ctx) {
       }
     }
     const transfersToCancel = [];
+    const incomingFromLeads = new Map();
     for (const tr of prePendingTransfers) {
       const freshTr = await tx.sportsMeetCollegeLeads.getById(tr._id);
       if (freshTr && freshTr.kind === 'transfer' && freshTr.status === MEET_TRANSFER_STATUS.PENDING
-        && freshTr.fromUserId === user.value) {
+        && (freshTr.fromUserId === user.value || freshTr.toUserId === user.value)) {
         transfersToCancel.push({ key: tr._id, doc: freshTr });
+        if (freshTr.toUserId === user.value && freshTr.fromUserId) {
+          const fkNew = meetCollegeLeadKey(fresh.schoolId, college.value, freshTr.fromUserId);
+          if (!incomingFromLeads.has(fkNew)) {
+            incomingFromLeads.set(fkNew, await tx.sportsMeetCollegeLeads.getById(fkNew));
+          }
+        }
       }
     }
 
@@ -312,10 +319,13 @@ async function grantMeetCollegeLead(payload = {}, ctx) {
     if (!isAdmin && existingRole === COLLEGE_LEAD_ROLE.DIRECTOR) {
       return refused('学院体育部长只能由校级管理员调整');
     }
-    if (!isAdmin && existingActive && existingRole === COLLEGE_LEAD_ROLE.ASSISTANT
-      && existingActive.appointedBy && existingActive.appointedBy !== fresh.actorId
-      && collegeDirs.has(existingActive.appointedBy)) {
-      return refused('该协管由其他部长任命，不能修改');
+    if (!isAdmin && existingActive && existingRole === COLLEGE_LEAD_ROLE.ASSISTANT) {
+      if (!existingActive.appointedBy) {
+        return refused('该协管由校级管理员任命，只能由校级管理员调整');
+      }
+      if (existingActive.appointedBy !== fresh.actorId && collegeDirs.has(existingActive.appointedBy)) {
+        return refused('该协管由其他部长任命，不能修改');
+      }
     }
 
     const existingScopes = existingActive
@@ -394,12 +404,30 @@ async function grantMeetCollegeLead(payload = {}, ctx) {
         });
         revokedAssistantCount += 1;
       }
+    }
+    const promotingOrDemotingDirector = Boolean(
+      isAdmin && (leadRole === COLLEGE_LEAD_ROLE.DIRECTOR || demotingDirector),
+    );
+    if (promotingOrDemotingDirector) {
       for (const { key, doc: tr } of transfersToCancel) {
+        const shouldCancel = (demotingDirector && tr.fromUserId === user.value) || tr.toUserId === user.value;
+        if (!shouldCancel) continue;
         await tx.sportsMeetCollegeLeads.set(key, {
           ...tr,
           status: MEET_TRANSFER_STATUS.CANCELED,
+          respondedAt: now,
           updatedAt: now,
         });
+        if (tr.toUserId === user.value && tr.fromUserId) {
+          const fkNew = meetCollegeLeadKey(fresh.schoolId, college.value, tr.fromUserId);
+          const fromNewDoc = incomingFromLeads.get(fkNew);
+          if (isLeadDoc(fromNewDoc) && fromNewDoc.outgoingTransferTo === user.value) {
+            await tx.sportsMeetCollegeLeads.set(fkNew, { ...fromNewDoc, outgoingTransferTo: '', updatedAt: now });
+          } else if (isLegacyMatch(currentLegacy, fresh.schoolId, college.value, tr.fromUserId)
+            && currentLegacy.outgoingTransferTo === user.value) {
+            await tx.sportsMeetCollegeLeads.set(legacyKey, { ...currentLegacy, outgoingTransferTo: '', updatedAt: now });
+          }
+        }
       }
     }
     await tx.sportsMeetCollegeLeads.set(fenceKey, {
@@ -527,8 +555,10 @@ async function revokeMeetCollegeLead(payload = {}, ctx) {
       if (targetRole !== COLLEGE_LEAD_ROLE.ASSISTANT) {
         return refused('学院体育部长只能由校级管理员撤销');
       }
-      if (targetDoc.appointedBy && targetDoc.appointedBy !== fresh.actorId
-        && collegeDirs.has(targetDoc.appointedBy)) {
+      if (!targetDoc.appointedBy) {
+        return refused('该协管由校级管理员任命，只能由校级管理员撤销');
+      }
+      if (targetDoc.appointedBy !== fresh.actorId && collegeDirs.has(targetDoc.appointedBy)) {
         return refused('只能撤销自己任命的协管');
       }
     }
@@ -628,19 +658,28 @@ async function requestMeetCollegeDirectorTransfer(payload = {}, ctx) {
     const currentLegacy = await tx.sportsMeetCollegeLeads.getById(legacyKey);
     const targetNew = await tx.sportsMeetCollegeLeads.getById(targetNewKey);
     const existingTransfer = await tx.sportsMeetCollegeLeads.getById(transferKey);
+    const actorLegacyMatches = isLegacyMatch(currentLegacy, fresh.schoolId, collegeId, fromUserId);
+    const actorKey = (isLeadDoc(actorNew) && isActiveCollegeLead(actorNew)) ? actorNewKey : (actorLegacyMatches ? legacyKey : '');
+    const actorDoc = actorKey === actorNewKey ? actorNew : (actorKey === legacyKey ? currentLegacy : null);
+    const otherOut = actorDoc && actorDoc.outgoingTransferTo && actorDoc.outgoingTransferTo !== toUserId
+      ? await tx.sportsMeetCollegeLeads.getById(meetCollegeTransferKey(fresh.schoolId, collegeId, actorDoc.outgoingTransferTo))
+      : null;
+    const existingFromNew = existingTransfer && existingTransfer.kind === 'transfer'
+      && existingTransfer.status === MEET_TRANSFER_STATUS.PENDING
+      && existingTransfer.fromUserId && existingTransfer.fromUserId !== fromUserId
+      ? await tx.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(fresh.schoolId, collegeId, existingTransfer.fromUserId))
+      : null;
 
     if (Number((fenceDoc && fenceDoc.revision) || 0) !== preFenceRev) {
       return refused('该学院授权名单已变化，请刷新后重试');
     }
 
-    const actorLegacyMatches = isLegacyMatch(currentLegacy, fresh.schoolId, collegeId, fromUserId);
-    const actorKey = (isLeadDoc(actorNew) && isActiveCollegeLead(actorNew)) ? actorNewKey : (actorLegacyMatches ? legacyKey : '');
-    const actorDoc = actorKey === actorNewKey ? actorNew : (actorKey === legacyKey ? currentLegacy : null);
     if (!isActiveCollegeDirector(fresh, actorDoc, collegeId)) {
       return refused('只有本院在任学院体育部长可以发起交接');
     }
 
-    if (actorDoc.outgoingTransferTo && actorDoc.outgoingTransferTo !== toUserId) {
+    if (otherOut && otherOut.kind === 'transfer' && otherOut.status === MEET_TRANSFER_STATUS.PENDING
+      && otherOut.fromUserId === fromUserId) {
       return refused('你已有待确认的交接申请，请先撤回后再向其他人发起');
     }
 
@@ -663,13 +702,19 @@ async function requestMeetCollegeDirectorTransfer(payload = {}, ctx) {
       return refused('对方已经是本院学院体育部长，不能重复交接');
     }
 
-    // 拦重复/抢单传给同一个人
+    // 拦重复/抢单传给同一个人（原发起人已卸任则允许覆盖陈旧交接单）
     if (existingTransfer && existingTransfer.kind === 'transfer'
       && existingTransfer.status === MEET_TRANSFER_STATUS.PENDING) {
       if (existingTransfer.fromUserId === fromUserId) {
         return ok({ transfer: transferSummaryOf(existingTransfer), created: false, message: '' });
       }
-      return refused('该成员已有待确认的部长交接申请，不能重复传位给同一个人');
+      const existingFromLegacy = isLegacyMatch(currentLegacy, fresh.schoolId, collegeId, existingTransfer.fromUserId)
+        ? currentLegacy : null;
+      const existingFromDoc = (isLeadDoc(existingFromNew) && isActiveCollegeLead(existingFromNew))
+        ? existingFromNew : existingFromLegacy;
+      if (isCollegeDirector(existingFromDoc)) {
+        return refused('该成员已有待确认的部长交接申请，不能重复传位给同一个人');
+      }
     }
 
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);

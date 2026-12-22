@@ -1,5 +1,6 @@
 /** 足球排期：预留 20 分钟补时/点球缓冲；用协会配置版本串行化排期，封住新增场次窗口。 */
-const { canReadAssociationSpace, canManageAssociationSpace } = require('./association-space-permission');
+const { canReadAssociationSpace, canManageAssociationSpace, canManageHostedEvent } = require('./association-space-permission');
+const { isActiveCollegeHost } = require('./school-permission');
 const { buildSchoolContext } = require('./school-context');
 const { schoolAssociationKey, schoolMemberKey } = require('../../shared/utils/school');
 const { matchMinutes } = require('../../shared/utils/football-report');
@@ -43,7 +44,7 @@ function conflicts(matches, events) {
   return '';
 }
 async function change(payload, ctx, roundMode) {
-  if (!ctx.actorId || !canReadAssociationSpace(ctx) || !canManageAssociationSpace(ctx)) return ok(fail('只有有效的协会管理者可以排赛程'));
+  if (!ctx.actorId || !canReadAssociationSpace(ctx) || (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx))) return ok(fail('只有有效的协会管理者或主办学院体育部长/协管可以排赛程'));
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(payload.requestId || '')) return ok(fail('缺少请求编号，请刷新后重试'));
   const repo = ctx.repo.forScope(ctx);
   const configId = schoolAssociationKey(ctx);
@@ -55,6 +56,7 @@ async function change(payload, ctx, roundMode) {
   if (targets.length > 30) return ok(fail('本轮超过单次处理容量，请按阶段分别排期'));
   const event = await repo.teamEvents.getById(targets[0].eventId);
   if (!scoped(event, ctx) || teamSportStrategyFor(ctx.association, event)?.sportFormat !== 'football11') return ok(fail('赛事规则不匹配'));
+  if (!canManageHostedEvent(ctx, event)) return ok(fail('只有有效的协会管理者或主办学院体育部长/协管可以排赛程'));
   const writes = [];
   const changedRoles = new Set();
   const shift = Number(payload.shiftMinutes);
@@ -105,7 +107,7 @@ async function change(payload, ctx, roundMode) {
   return ok(await ctx.repo.transaction(async root => {
     const context = await buildSchoolContext({ repo: root, actorId: ctx.actorId, scope: ctx, now: ctx.now });
     const fresh = { ...context, now: new Date(context.now).toISOString() };
-    if (!canReadAssociationSpace(fresh) || !canManageAssociationSpace(fresh)) return fail('当前已无排期权限');
+    if (!canReadAssociationSpace(fresh)) return fail('当前已无排期权限');
     const tx = root.forScope(fresh);
     const currentConfig = await tx.schoolAssociations.getById(configId);
     const retry = (currentConfig?.sportScheduleRequests || []).find(r => r.key === requestKey);
@@ -113,6 +115,7 @@ async function change(payload, ctx, roundMode) {
     if (!currentConfig || (currentConfig.sportScheduleRevision || 0) !== (config?.sportScheduleRevision || 0)) return fail('赛程刚被改过，请刷新后重试');
     const currentEvent = await tx.teamEvents.getById(event._id);
     if (!currentEvent || currentEvent.revision !== event.revision || ['finished', 'canceled'].includes(currentEvent.status)) return fail('赛事刚被改过或已结束，请刷新');
+    if (!canManageHostedEvent(fresh, currentEvent)) return fail('当前已无排期权限');
     for (const doc of writes) {
       const current = await tx.teamMatches.getById(doc._id);
       if (!current || current.revision !== doc.revision - 1 || (!roundMode && current.revision !== payload.expectRevision)) return fail('比赛刚被改过，请刷新后重试');

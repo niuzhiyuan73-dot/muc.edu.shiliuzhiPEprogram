@@ -215,9 +215,17 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
     const scoped = ctx.repo.forScope(scope);
     try {
       if (assoc.sportType === 'team') {
-        const page = await scoped.teamEvents.homeSummary({ limit: eventFetchLimit });
-        const events = (page.events || [])
-          .filter(event => canViewHomeHostedEvent(ctx, event))
+        let page = await scoped.teamEvents.homeSummary({ limit: eventFetchLimit });
+        let rawEvents = page.events || [];
+        let visibleEvents = rawEvents.filter(event => canViewHomeHostedEvent(ctx, event));
+        let hiddenCount = rawEvents.length - visibleEvents.length;
+        if (hiddenCount > 0 && visibleEvents.length < eventFetchLimit && rawEvents.length >= eventFetchLimit && eventFetchLimit < 20) {
+          page = await scoped.teamEvents.homeSummary({ limit: 20 });
+          rawEvents = page.events || [];
+          visibleEvents = rawEvents.filter(event => canViewHomeHostedEvent(ctx, event));
+          hiddenCount = rawEvents.length - visibleEvents.length;
+        }
+        const events = visibleEvents
           .map(event => ({
             eventId: event._id,
             eventKind: 'team',
@@ -240,7 +248,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
         return {
           ok: true,
           events,
-          eventTotal: Number(page.totalAll || 0),
+          eventTotal: Math.max(0, Number(page.totalAll || 0) - hiddenCount),
           matchTotal: Number(page.matchTotal || 0),
         };
       }
@@ -312,7 +320,26 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
           : Promise.resolve({ rows: [] }),
       ]);
       // 学院赛日程这里只取 rows 做「排名型学院赛」筛选，total / totalAll 都无人消费。
-      const docs = (eventPage.rows || []).filter(isIndividualEventDoc).filter(doc => canViewHomeHostedEvent(ctx, doc));
+      let rawEventRows = eventPage.rows || [];
+      let docs = rawEventRows.filter(isIndividualEventDoc).filter(doc => canViewHomeHostedEvent(ctx, doc));
+      let hiddenCount = rawEventRows.filter(isIndividualEventDoc).length - docs.length;
+      if (hiddenCount > 0 && docs.length < eventFetchLimit && rawEventRows.length >= eventFetchLimit && eventFetchLimit < 20) {
+        const wider = await scoped.events.listPage({
+          statuses: [EVENT_STATUS.SIGNUP, EVENT_STATUS.ONGOING],
+          order: [
+            { field: 'pinned', direction: 'desc' },
+            { field: 'status', direction: 'asc' },
+            { field: 'startTime', direction: 'asc' },
+            { field: '_id', direction: 'asc' },
+          ],
+          limit: 20,
+          offset: 0,
+          skipTotal: true,
+        });
+        rawEventRows = wider.rows || [];
+        docs = rawEventRows.filter(isIndividualEventDoc).filter(doc => canViewHomeHostedEvent(ctx, doc));
+        hiddenCount = rawEventRows.filter(isIndividualEventDoc).length - docs.length;
+      }
       const events = docs.map(doc => ({
         eventId: doc._id,
         eventKind: 'individual',
@@ -347,7 +374,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
       return {
         ok: true,
         events,
-        eventTotal: Number(eventPage.totalAll || 0),
+        eventTotal: Math.max(0, Number(eventPage.totalAll || 0) - hiddenCount),
         matchTotal: Number(matchPage.total || 0),
       };
     } catch (err) {

@@ -532,3 +532,133 @@ test('P0-5 回归：college_only 个人赛与团队赛关联只读接口拒绝�
   const otherRecord = await call(repo, teamEventHandlers, 'getTeamRecord', { teamId: t1.teamId }, { actor: 'c02_p1', ...BK });
   assert.equal(otherRecord.seasons.some(s => s.eventId === tev.eventId), false);
 });
+
+test('P1-3, P1-4 & P1-7 回归：仅 college_host 个人赛录分权限、listTeamEvents 分页不死循环、listTeams 可见待审分队', async () => {
+  const repo = fixture();
+  const PKB = { association: 'pkb' };
+  const BK = { association: 'bk' };
+
+  // 仅持 college_host（无 cup）的院级主办方在自己举办的个人赛中应有 canRecord / canConfirm / canForfeit 且可录分
+  await repo.sportsMeetCollegeLeads.set(meetCollegeLeadKey('muc', 'c01', 'host_only_c01'), {
+    schoolId: 'muc', collegeId: 'c01', userId: 'host_only_c01',
+    leadRole: COLLEGE_LEAD_ROLE.DIRECTOR, scopes: [COLLEGE_LEAD_SCOPE.COLLEGE_HOST], status: 'active',
+  });
+  const seed = createSchoolDemoSeed();
+  await repo.users.set('host_only_c01', {
+    _id: 'host_only_c01', openId: 'oid_host_only_c01', nickName: 'host_only_c01', realName: 'host_only_c01',
+    gender: 'M', platformStatus: 'active', platformRole: 'member', primarySchoolId: 'muc',
+  });
+  await repo.schoolMembers.set(schoolMemberKey('host_only_c01', 'muc'), {
+    _id: schoolMemberKey('host_only_c01', 'muc'), userId: 'host_only_c01', schoolId: 'muc',
+    collegeId: 'c01', studentId: 'S_host_only', status: 'active',
+  });
+  await repo.memberships.set(schoolMembershipKey('host_only_c01', { schoolId: 'muc', association: 'pkb' }), {
+    _id: schoolMembershipKey('host_only_c01', { schoolId: 'muc', association: 'pkb' }),
+    userId: 'host_only_c01', schoolId: 'muc', association: 'pkb', collegeId: 'c01', role: 'member', status: 'active',
+  });
+  assert.ok(seed);
+
+  const ev = await call(repo, eventHandlers, 'publishSchoolEvent', validPersonalEvent({
+    title: '计科仅办赛单打', requestId: 'p1_host_only_ev',
+  }), { actor: 'host_only_c01', ...PKB });
+  assert.equal(ev.ok, true, ev.message);
+  await call(repo, eventHandlers, 'signUpSchoolEvent', { eventId: ev.event.eventId }, { actor: 'c01_p1', ...PKB });
+  await call(repo, eventHandlers, 'signUpSchoolEvent', { eventId: ev.event.eventId }, { actor: 'c01_p2', ...PKB });
+  await call(repo, eventHandlers, 'drawSchoolEvent', { eventId: ev.event.eventId }, { actor: 'host_only_c01', ...PKB });
+  const started = await call(repo, eventHandlers, 'startSchoolEvent', { eventId: ev.event.eventId }, { actor: 'host_only_c01', ...PKB });
+  assert.equal(started.ok, true, started.message);
+  const listRes = await call(repo, matchHandlers, 'listSchoolMatches', { eventId: ev.event.eventId }, { actor: 'host_only_c01', ...PKB });
+  assert.equal(listRes.matches[0].canRecord, true);
+  assert.equal(listRes.matches[0].canSubmitScore, true);
+  const scored = await call(repo, matchHandlers, 'submitSchoolMatch', {
+    matchId: listRes.matches[0].matchId, scoreA: [11, 11], scoreB: [6, 7],
+  }, { actor: 'host_only_c01', ...PKB });
+  assert.equal(scored.ok, true, scored.message);
+
+  // listTeamEvents：前两场为 c01 college_only，第 3 场为公开赛事；c02 学生 limit=1 不死循环且能直接拿到公开赛事
+  const pubEv = await call(repo, teamEventHandlers, 'createTeamEvent', {
+    name: '全校公开赛', format: 'single_elim', presetKey: 'campus-2x20', requestId: 'p1_pub_bk',
+  }, { actor: 'demo_muc_admin', ...BK });
+  assert.equal(pubEv.ok, true, pubEv.message);
+  for (const tag of ['h1', 'h2']) {
+    const hid = await call(repo, teamEventHandlers, 'createTeamEvent', {
+      name: `计科私密_${tag}`, format: 'single_elim', presetKey: 'campus-2x20',
+      hostScope: EVENT_HOST_SCOPE.COLLEGE, hostCollegeId: 'c01', visibility: EVENT_VISIBILITY.COLLEGE_ONLY,
+      requestId: `p1_hid_${tag}`,
+    }, { actor: 'dir_c01', ...BK, now: new Date(NOW.getTime() + 60000 * (tag === 'h1' ? 1 : 2)) });
+    assert.equal(hid.ok, true, hid.message);
+  }
+  const page1 = await call(repo, teamEventHandlers, 'listTeamEvents', { offset: 0, limit: 1 }, { actor: 'c02_p1', ...BK });
+  assert.equal(page1.ok, true, page1.message);
+  assert.ok(page1.events.some(e => e.eventId === pubEv.eventId), '应穿透隐藏的 college_only 赛事直接翻到公开赛事');
+  assert.equal(page1.nextOffset === 0 && page1.hasMore, false, '不得在 offset=0 死循环');
+
+  // listTeams：c01 主办方应能看到本院待审核 college_unit 球队且 canManage=true
+  const pendingUnit = await call(repo, teamHandlers, 'createTeamApplication', {
+    name: '计科待审分队', type: TEAM_TYPE.COLLEGE_UNIT, collegeId: 'c01', requestId: 'p1_pend_u',
+  }, { actor: 'c01_p1', ...BK });
+  assert.equal(pendingUnit.ok, true, pendingUnit.message);
+  const hostList = await call(repo, teamHandlers, 'listTeams', {}, { actor: 'dir_c01', ...BK });
+  const row = hostList.teams.find(t => t.teamId === pendingUnit.teamId);
+  assert.ok(row, '主办方应在 listTeams 中看到本院待审分队');
+  assert.equal(row.canManage, true);
+});
+
+test('P1-3 回归：院级足球赛（fb）主办方排期、录赛报与审核发布权限放行，跨院拦截', async () => {
+  const footballMatch = require('../src/server/services/football-match-service.js');
+  const footballSchedule = require('../src/server/services/football-schedule-service.js');
+  const repo = fixture();
+  const FB = { association: 'fb' };
+  const scoped = repo.forScope({ schoolId: 'muc', association: 'fb' });
+  await scoped.schoolAssociations.set('muc:fb', {
+    _id: 'muc:fb', schoolId: 'muc', association: 'fb', status: 'active', sportScheduleRevision: 0, sportScheduleRequests: [],
+  });
+  await scoped.memberships.set(schoolMembershipKey('dir_c01', { schoolId: 'muc', association: 'fb' }), {
+    _id: schoolMembershipKey('dir_c01', { schoolId: 'muc', association: 'fb' }),
+    userId: 'dir_c01', schoolId: 'muc', association: 'fb', collegeId: 'c01', role: 'member', status: 'active',
+  });
+  await scoped.memberships.set(schoolMembershipKey('dir_c02', { schoolId: 'muc', association: 'fb' }), {
+    _id: schoolMembershipKey('dir_c02', { schoolId: 'muc', association: 'fb' }),
+    userId: 'dir_c02', schoolId: 'muc', association: 'fb', collegeId: 'c02', role: 'member', status: 'active',
+  });
+  const evId = 'ev_fb_c01';
+  await scoped.teamEvents.set(evId, {
+    _id: evId, schoolId: 'muc', association: 'fb', name: '计科院级足球赛',
+    sportFormat: 'football11', format: 'single_elim', status: 'scheduled', revision: 1,
+    hostScope: EVENT_HOST_SCOPE.COLLEGE, hostCollegeId: 'c01', visibility: EVENT_VISIBILITY.COLLEGE_ONLY,
+    rules: { matchMinutes: 90, extraTimeMinutes: 30, shootout: true, matchRosterMax: 18, maxSubs: 5 },
+  });
+  await scoped.teams.set('fb_t1', { _id: 'fb_t1', schoolId: 'muc', association: 'fb', name: '计科1队', type: TEAM_TYPE.COLLEGE_UNIT, collegeId: 'c01', status: 'active', captainId: 'c01_p1' });
+  await scoped.teams.set('fb_t2', { _id: 'fb_t2', schoolId: 'muc', association: 'fb', name: '计科2队', type: TEAM_TYPE.COLLEGE_UNIT, collegeId: 'c01', status: 'active', captainId: 'c01_p2' });
+  await scoped.teamEventEntries.set(`ten:${evId}:fb_t1`, { _id: `ten:${evId}:fb_t1`, schoolId: 'muc', association: 'fb', eventId: evId, teamId: 'fb_t1', status: 'locked', roster: [] });
+  await scoped.teamEventEntries.set(`ten:${evId}:fb_t2`, { _id: `ten:${evId}:fb_t2`, schoolId: 'muc', association: 'fb', eventId: evId, teamId: 'fb_t2', status: 'locked', roster: [] });
+  const mId = 'fb_m1';
+  await scoped.teamMatches.set(mId, {
+    _id: mId, schoolId: 'muc', association: 'fb', eventId: evId, round: 1, stage: 'main',
+    sportFormat: 'football11', teamA: 'fb_t1', teamB: 'fb_t2', status: 'scheduled', revision: 1,
+  });
+
+  // 跨院主办方排期被拒
+  const crossSched = await call(repo, footballSchedule, 'updateTeamMatchSchedule', {
+    matchId: mId, location: '足球场1号', expectRevision: 1, requestId: 'fb_s_bad',
+  }, { actor: 'dir_c02', ...FB });
+  assert.equal(crossSched.ok, false);
+
+  // 本院主办方排期成功
+  const okSched = await call(repo, footballSchedule, 'updateTeamMatchSchedule', {
+    matchId: mId, location: '足球场1号', expectRevision: 1, requestId: 'fb_s_ok',
+  }, { actor: 'dir_c01', ...FB });
+  assert.equal(okSched.ok, true, okSched.message);
+
+  // 本院主办方可查看未发布名单，跨院被拒
+  const crossLineup = await call(repo, footballMatch, 'getTeamMatchLineup', { matchId: mId }, { actor: 'dir_c02', ...FB });
+  assert.equal(crossLineup.ok, false);
+  const okLineup = await call(repo, footballMatch, 'getTeamMatchLineup', { matchId: mId }, { actor: 'dir_c01', ...FB });
+  assert.equal(okLineup.ok, true, okLineup.message);
+
+  // 跨院审核发布被拒
+  const crossPub = await call(repo, footballMatch, 'publishTeamMatch', {
+    matchId: mId, approve: true, expectRevision: 2, requestId: 'fb_p_bad',
+  }, { actor: 'dir_c02', ...FB });
+  assert.equal(crossPub.ok, false);
+});

@@ -818,3 +818,34 @@ test('协会负责人注销或转校：级联撤销其任命的协会协管', as
   assert.equal(moved.ok, true, moved.message);
   assert.equal((await repo.memberships.get(schoolMembershipKey('new4', { schoolId: 'muc', association: 'pkb' }))).status, 'revoked');
 });
+
+test('P1-1 & P1-2 回归：协会负责人不能动校管直任协管；校管撤权后旧交接单不能夺权', async () => {
+  const { schoolRoleTransferKey } = require('../src/shared/utils/school');
+  const repo = fixture();
+  await repo.users.set('platformAdmin', { _id: 'platformAdmin', openId: 'openid_platform_admin',
+    platformStatus: 'active', platformRole: 'admin' });
+  await repo.users.set('new3', { _id: 'new3', openId: 'new3', platformStatus: 'active', platformRole: 'member' });
+  await join(repo, 'new1', 'muc', 'MUC001');
+  await join(repo, 'new2', 'muc', 'MUC002');
+  await join(repo, 'new3', 'muc', 'MUC003');
+
+  // 协会负责人不能撤销或改写校管直任的协会协管
+  await request(repo, 'grantSchoolPermission', { userId: 'new1', permission: 'associationLeader', make: true }, 'mock_openid_muc_admin', 'muc');
+  await request(repo, 'grantSchoolPermission', { userId: 'new2', permission: 'associationAssistant', make: true }, 'mock_openid_muc_admin', 'muc');
+  const hijack = (await request(repo, 'grantSchoolPermission', { userId: 'new2', permission: 'associationAssistant', make: true }, 'new1', 'muc')).data;
+  assert.equal(hijack.ok, false);
+  const revokeByLeader = (await request(repo, 'grantSchoolPermission', { userId: 'new2', permission: 'associationAssistant', make: false }, 'new1', 'muc')).data;
+  assert.equal(revokeByLeader.ok, false);
+
+  // 校管 new1 发起交接给 new3 后被平台管理员撤权，交接单自动取消；即使 new1 复任，new3 也无法凭旧单夺权
+  const gAdmin = (await request(repo, 'grantSchoolPermission', { userId: 'new1', permission: 'schoolAdmin', make: true }, 'openid_platform_admin', 'muc')).data;
+  assert.equal(gAdmin.ok, true, gAdmin.message);
+  const reqTr = (await request(repo, 'requestSchoolRoleTransfer', { permission: 'schoolAdmin', toUserId: 'new3', confirmed: true }, 'new1', 'muc')).data;
+  assert.equal(reqTr.ok, true, reqTr.message);
+  await request(repo, 'grantSchoolPermission', { userId: 'new1', permission: 'schoolAdmin', make: false }, 'openid_platform_admin', 'muc');
+  const trDoc = await repo.schoolRoles.getById(schoolRoleTransferKey('muc', 'new3'));
+  assert.equal(trDoc.status, 'canceled');
+  await request(repo, 'grantSchoolPermission', { userId: 'new1', permission: 'schoolAdmin', make: true }, 'openid_platform_admin', 'muc');
+  const zombieAccept = (await request(repo, 'respondSchoolRoleTransfer', { permission: 'schoolAdmin', decision: 'accept', confirmed: true }, 'new3', 'muc')).data;
+  assert.equal(zombieAccept.ok, false);
+});

@@ -294,9 +294,11 @@ async function listTeamEvents(payload = {}, ctx) {
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
 
   const manage = canManageAssociationSpace(ctx);
-  const canCreateCollege = Boolean(isActiveCollegeHost(ctx))
+  const canCreateCollege = (manage || Boolean(isActiveCollegeHost(ctx)))
     && !(ctx.associationConfig && ctx.associationConfig.kind === ASSOCIATION_KIND.CUP_ONLY);
-  const canHostCollegeId = (isActiveCollegeHost(ctx) && ctx.collegeLead && ctx.collegeLead.collegeId) || '';
+  const canHostCollegeId = !manage && isActiveCollegeHost(ctx)
+    ? (((ctx.collegeLead || ctx.cupCollegeLead) && (ctx.collegeLead || ctx.cupCollegeLead).collegeId) || '')
+    : '';
   const hostScopeFilter = payload.hostScope === EVENT_HOST_SCOPE.COLLEGE
     ? EVENT_HOST_SCOPE.COLLEGE
     : (payload.hostScope === EVENT_HOST_SCOPE.SCHOOL ? EVENT_HOST_SCOPE.SCHOOL : '');
@@ -351,10 +353,46 @@ async function listTeamEvents(payload = {}, ctx) {
   let entries;
   let total;
   let pagedRows;
+  let hasMore = false;
+  let nextOffset = null;
   if (!keyword && !yearFilter && !hostScopeFilter && !hostCollegeFilter) {
-    const eventPage = await repo.teamEvents.listPage({ includeDraft: manage, cupMode, offset, limit });
-    pagedRows = eventPage.rows.filter(event => canViewHostedEvent(ctx, event));
-    total = eventPage.total;
+    const MAX_SCAN_ROUNDS = 5;
+    let rawOffset = offset;
+    let rawTotal = 0;
+    let skippedHidden = 0;
+    let lastPageLen = 0;
+    let lastChunkLimit = limit;
+    pagedRows = [];
+    for (let round = 0; round < MAX_SCAN_ROUNDS; round += 1) {
+      const remaining = Math.max(1, limit - pagedRows.length);
+      const chunkLimit = round === 0 ? limit : Math.min(100, Math.max(remaining, 20));
+      const eventPage = await repo.teamEvents.listPage({
+        includeDraft: manage || canCreateCollege,
+        cupMode,
+        offset: rawOffset,
+        limit: chunkLimit,
+      });
+      lastPageLen = eventPage.rows.length;
+      lastChunkLimit = chunkLimit;
+      rawTotal = Number(eventPage.total || 0);
+      let consumed = 0;
+      for (const event of eventPage.rows) {
+        consumed += 1;
+        const visible = (event.status !== TEAM_EVENT_STATUS.DRAFT || canManageHostedEvent(ctx, event))
+          && canViewHostedEvent(ctx, event);
+        if (!visible) {
+          skippedHidden += 1;
+          continue;
+        }
+        pagedRows.push(event);
+        if (pagedRows.length >= limit) break;
+      }
+      rawOffset += consumed;
+      if (pagedRows.length >= limit || lastPageLen < chunkLimit || rawOffset >= rawTotal) break;
+    }
+    total = Math.max(pagedRows.length, rawTotal - skippedHidden);
+    hasMore = rawOffset < rawTotal || (pagedRows.length >= limit && lastPageLen >= lastChunkLimit);
+    nextOffset = hasMore ? rawOffset : null;
     entries = pagedRows.length
       ? await repo.teamEventEntries.listByEvents(pagedRows.map(event => event._id))
       : [];
@@ -388,6 +426,8 @@ async function listTeamEvents(payload = {}, ctx) {
       .sort((a, b) => compareCode(b.createdAt, a.createdAt));
     total = filtered.length;
     pagedRows = filtered.slice(offset, offset + limit);
+    hasMore = offset + pagedRows.length < total;
+    nextOffset = hasMore ? offset + pagedRows.length : null;
     entries = pagedRows.length
       ? await repo.teamEventEntries.listByEvents(pagedRows.map(event => event._id))
       : [];
@@ -411,9 +451,8 @@ async function listTeamEvents(payload = {}, ctx) {
       myEntryStatusLabel: mine ? (TEAM_ENTRY_STATUS_LABEL[mine.status] || '') : '',
     };
   });
-  const hasMore = offset + page.length < total;
   return ok({ ok: true, total, offset, limit, hasMore,
-    nextOffset: hasMore ? offset + page.length : null,
+    nextOffset,
     events: page, canManage: manage, canCreateCollege, canHostCollegeId, message: '' });
 }
 
@@ -4280,9 +4319,12 @@ async function getTeamLiveScores(payload = {}, ctx) {
   const eventIds = [...new Set([...matches.values()].map(match => match.eventId).filter(Boolean))];
   const events = new Map((await repo.teamEvents.listByIds(eventIds)).map(event => [event._id, event]));
 
-  // 队长的判定要读球队，但只有「既不是管理员、也不是本场记录员」的场次才用得上。
-  const manage = canManageAssociationSpace(ctx);
-  const needCaptain = [...matches.values()].filter(match => !manage && match.recorderId !== ctx.actorId);
+  // 队长的判定要读球队，但只有「既不是赛事管理者、也不是本场记录员」的场次才用得上。
+  const eventManageOf = (match) => {
+    const event = match && events.get(match.eventId);
+    return Boolean(inScope(event, ctx) && canManageHostedEvent(ctx, event));
+  };
+  const needCaptain = [...matches.values()].filter(match => !eventManageOf(match) && match.recorderId !== ctx.actorId);
   const teamIds = [...new Set(needCaptain
     .flatMap(match => [match.teamA, match.teamB])
     .filter(id => typeof id === 'string' && id))];
@@ -4301,7 +4343,7 @@ async function getTeamLiveScores(payload = {}, ctx) {
     const matchStrategy = teamSportStrategyFor(ctx.associationConfig || ctx.association, event);
     if (!matchStrategy || !matchStrategy.supportsLiveScore
       || (match.sportFormat !== undefined && match.sportFormat !== matchStrategy.sportFormat)) continue;
-    const editor = manage || Boolean(match.recorderId && match.recorderId === ctx.actorId) || captainOfMe(match);
+    const editor = eventManageOf(match) || Boolean(match.recorderId && match.recorderId === ctx.actorId) || captainOfMe(match);
     const view = matchView(match, null, { canRecord: editor, canSeePending: editor });
     scores.push({ matchId: id, live: view.live, scoreText: view.scoreText,
       scoreA: view.scoreA, scoreB: view.scoreB, overtime: view.overtime, forfeit: view.forfeit, winner: view.winner,

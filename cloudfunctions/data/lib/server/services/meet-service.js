@@ -205,6 +205,7 @@ function parseCustomUnits(rawUnits) {
   if (rawUnits.length > MEET_UNIT_MAX) return { ok: false, message: `参赛单位最多 ${MEET_UNIT_MAX} 个` };
   const units = [];
   const names = new Set();
+  const seenIds = new Set();
   for (const item of rawUnits) {
     const rawName = typeof item === 'string' ? item : (item && item.name);
     const parsed = textOf(rawName, MEET_UNIT_NAME_MAX, '参赛单位名称');
@@ -212,8 +213,21 @@ function parseCustomUnits(rawUnits) {
     if (names.has(parsed.value)) return { ok: false, message: `参赛单位「${parsed.value}」重复` };
     names.add(parsed.value);
     const unitId = item && typeof item === 'object' && typeof item.unitId === 'string' ? item.unitId.trim() : '';
-    if (unitId && !/^[a-zA-Z0-9_-]{1,40}$/.test(unitId)) {
-      return { ok: false, message: '参赛单位编号格式无效' };
+    if (unitId) {
+      if (!/^[a-zA-Z0-9_-]{1,40}$/.test(unitId)) {
+        return { ok: false, message: '参赛单位编号格式无效' };
+      }
+      const m = /^u(\d+)$/.exec(unitId);
+      if (m) {
+        const num = Number(m[1]);
+        if (!Number.isSafeInteger(num) || num <= 0 || num > 1e9) {
+          return { ok: false, message: '参赛单位编号格式无效' };
+        }
+      }
+      if (seenIds.has(unitId)) {
+        return { ok: false, message: `参赛单位编号「${unitId}」重复` };
+      }
+      seenIds.add(unitId);
     }
     units.push({ unitId, name: parsed.value });
   }
@@ -317,6 +331,9 @@ async function createSportsMeet(payload = {}, ctx) {
   if (![MEET_UNIT_MODE.COLLEGE, MEET_UNIT_MODE.CUSTOM, MEET_UNIT_MODE.NONE].includes(unitMode)
     || (isCollege && unitMode === MEET_UNIT_MODE.COLLEGE)) {
     return refused('院级运动会参赛单位模式只能是自定义班级/分队或无单位');
+  }
+  if (isCollege && registrationMode === MEET_REGISTRATION_MODE.COLLEGE_LEAD && unitMode === MEET_UNIT_MODE.CUSTOM) {
+    return refused('统一选拔模式不支持自定义班级/分队，请改用学生自助报名或选择「无分队」');
   }
   const visibility = isCollege
     ? String(payload.visibility || MEET_VISIBILITY.SCHOOL).trim()
@@ -656,85 +673,152 @@ async function saveMeetUnits(payload = {}, ctx) {
   if (!parsed.ok) return refused(parsed.message);
   if (parsed.units.length < 1) return refused('请至少保留一个参赛单位');
 
-  const existingRows = await ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId }).sportsMeetColleges.list();
-  const existingIds = existingRows.map((row) => row && row.collegeId).filter(Boolean);
+  const scope = { schoolId: ctx.schoolId, meetId: ctx.meetId };
+  const [preMeet, existingRows] = await Promise.all([
+    ctx.meet ? Promise.resolve(ctx.meet) : ctx.repo.sportsMeets.getById(ctx.meetId),
+    ctx.repo.forMeet(scope).sportsMeetColleges.list(),
+  ]);
+  if (!isAlive(preMeet) || preMeet.schoolId !== ctx.schoolId) return refused('运动会不存在或已删除');
+  if (!isCollegeMeet(preMeet)) return refused('仅院级运动会支持自定义参赛单位');
+  if (meetUnitModeOf(preMeet) !== MEET_UNIT_MODE.CUSTOM) return refused('当前运动会未启用自定义单位模式');
+  if (preMeet.status !== MEET_STATUS.DRAFT && preMeet.status !== MEET_STATUS.REGISTRATION) {
+    return refused('当前阶段不能再修改参赛单位');
+  }
 
-  return ctx.repo.transaction(async (tx) => {
-    const fresh = await freshMeetContext(tx, ctx);
-    if (!canManageMeet(fresh)) return refused('只有运动会管理者可以配置参赛单位');
-    const meet = fresh.meet;
-    if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
-    if (!isCollegeMeet(meet)) return refused('仅院级运动会支持自定义参赛单位');
-    if (meetUnitModeOf(meet) !== MEET_UNIT_MODE.CUSTOM) return refused('当前运动会未启用自定义单位模式');
-    if (meet.status !== MEET_STATUS.DRAFT && meet.status !== MEET_STATUS.REGISTRATION) {
-      return refused('当前阶段不能再修改参赛单位');
+  const existingById = new Map();
+  let maxNum = 0;
+  for (const row of existingRows || []) {
+    if (!row || !row.collegeId || row.schoolId !== ctx.schoolId || row.meetId !== ctx.meetId) continue;
+    existingById.set(row.collegeId, row);
+    const m = /^u(\d+)$/.exec(row.collegeId);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isSafeInteger(n) && n > maxNum) maxNum = n;
     }
+  }
 
-    // 所有读前置：先读取现有全部单位记录
-    const allIds = [...new Set([...existingIds, ...parsed.units.map((u) => u.unitId).filter(Boolean)])];
-    const currentById = new Map();
-    let maxNum = 0;
-    for (const id of allIds) {
-      const m = /^u(\d+)$/.exec(id);
-      if (m) maxNum = Math.max(maxNum, Number(m[1]));
-      const doc = await tx.sportsMeetColleges.getById(meetCollegeKey(fresh.meetId, id));
-      if (doc && doc.schoolId === fresh.schoolId && doc.meetId === fresh.meetId) {
-        currentById.set(id, doc);
-      }
+  for (const item of parsed.units) {
+    if (!item.unitId) continue;
+    const prev = existingById.get(item.unitId);
+    if (!prev) return refused('存在无效的参赛单位编号，请刷新后重试');
+    if (preMeet.status === MEET_STATUS.REGISTRATION && prev.active === false) {
+      return refused('报名期间不能恢复草稿期已删除的参赛单位');
     }
+  }
 
-    const keepIds = new Set();
-    const resolvedUnits = parsed.units.map((item, index) => {
-      let unitId = item.unitId;
-      if (!unitId) {
-        maxNum += 1;
-        unitId = `u${maxNum}`;
-      }
-      keepIds.add(unitId);
-      return { unitId, name: item.name, order: index };
-    });
-
-    if (meet.status === MEET_STATUS.REGISTRATION) {
-      for (const [id, doc] of currentById.entries()) {
-        if (doc.active !== false && !keepIds.has(id)) {
-          return refused('报名期间不能删除已有的参赛单位，仅支持新增或改名');
-        }
-      }
+  const keepIds = new Set();
+  const resolvedUnits = parsed.units.map((item, index) => {
+    let unitId = item.unitId;
+    if (!unitId) {
+      maxNum += 1;
+      unitId = `u${maxNum}`;
     }
-
-    const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
-    for (const u of resolvedUnits) {
-      const prev = currentById.get(u.unitId);
-      await tx.sportsMeetColleges.set(meetCollegeKey(fresh.meetId, u.unitId), {
-        ...(prev || {}),
-        schoolId: fresh.schoolId,
-        meetId: fresh.meetId,
-        collegeId: u.unitId,
-        name: u.name,
-        kind: 'custom_unit',
-        order: u.order,
-        active: true,
-        at: (prev && prev.at) || now,
-        updatedAt: now,
-      });
-    }
-    if (meet.status === MEET_STATUS.DRAFT) {
-      for (const [id, doc] of currentById.entries()) {
-        if (doc.active !== false && !keepIds.has(id)) {
-          await tx.sportsMeetColleges.set(meetCollegeKey(fresh.meetId, id), {
-            ...doc, active: false, updatedAt: now,
-          });
-        }
-      }
-    }
-    await tx.sportsMeets.set(fresh.meetId, {
-      ...meet,
-      unitCount: resolvedUnits.length,
-      updatedAt: now,
-      version: (meet.version || 1) + 1,
-    });
-    return ok({ units: resolvedUnits, unitCount: resolvedUnits.length });
+    keepIds.add(unitId);
+    return { unitId, name: item.name, order: index };
   });
+
+  if (preMeet.status === MEET_STATUS.REGISTRATION) {
+    for (const [id, doc] of existingById.entries()) {
+      if (doc.active !== false && !keepIds.has(id)) {
+        return refused('报名期间不能删除已有的参赛单位，仅支持新增或改名');
+      }
+    }
+  }
+
+  const toUpsert = resolvedUnits.filter((u) => {
+    const prev = existingById.get(u.unitId);
+    return !prev || prev.active === false || prev.name !== u.name || Number(prev.order) !== u.order;
+  });
+  const toDeactivate = preMeet.status === MEET_STATUS.DRAFT
+    ? [...existingById.entries()]
+      .filter(([id, doc]) => doc.active !== false && !keepIds.has(id))
+      .map(([id]) => id)
+    : [];
+
+  const ops = [
+    ...toUpsert.map((u) => ({ kind: 'upsert', unit: u, hasExisting: existingById.has(u.unitId) })),
+    ...toDeactivate.map((id) => ({ kind: 'deactivate', unitId: id, hasExisting: true })),
+  ];
+
+  const BATCH_SIZE = 25;
+  const batches = [];
+  for (let i = 0; i < ops.length; i += BATCH_SIZE) {
+    batches.push(ops.slice(i, i + BATCH_SIZE));
+  }
+  if (batches.length === 0) {
+    return ok({ units: resolvedUnits, unitCount: resolvedUnits.length });
+  }
+
+  let currentVersion = Number(preMeet.version || 1);
+  for (let b = 0; b < batches.length; b += 1) {
+    const batch = batches[b];
+    const isLast = b === batches.length - 1;
+    const expectedVersion = currentVersion;
+    const res = await ctx.repo.transaction(async (tx) => {
+      const fresh = await freshMeetContext(tx, ctx);
+      if (!canManageMeet(fresh)) return refused('只有运动会管理者可以配置参赛单位');
+      const meet = fresh.meet;
+      if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
+      if (!isCollegeMeet(meet)) return refused('仅院级运动会支持自定义参赛单位');
+      if (meetUnitModeOf(meet) !== MEET_UNIT_MODE.CUSTOM) return refused('当前运动会未启用自定义单位模式');
+      if (meet.status !== MEET_STATUS.DRAFT && meet.status !== MEET_STATUS.REGISTRATION) {
+        return refused('当前阶段不能再修改参赛单位');
+      }
+      if (Number(meet.version || 1) !== expectedVersion) {
+        return refused('运动会配置已变化，请刷新后重试');
+      }
+
+      // 所有读前置：仅读取本批次涉及的既有文档
+      const prevById = new Map();
+      for (const op of batch) {
+        const id = op.kind === 'upsert' ? op.unit.unitId : op.unitId;
+        if (!op.hasExisting) continue;
+        const doc = await tx.sportsMeetColleges.getById(meetCollegeKey(fresh.meetId, id));
+        if (doc && doc.schoolId === fresh.schoolId && doc.meetId === fresh.meetId) {
+          prevById.set(id, doc);
+        }
+      }
+
+      const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
+      for (const op of batch) {
+        if (op.kind === 'upsert') {
+          const u = op.unit;
+          const prev = prevById.get(u.unitId);
+          await tx.sportsMeetColleges.set(meetCollegeKey(fresh.meetId, u.unitId), {
+            ...(prev || {}),
+            schoolId: fresh.schoolId,
+            meetId: fresh.meetId,
+            collegeId: u.unitId,
+            name: u.name,
+            kind: 'custom_unit',
+            order: u.order,
+            active: true,
+            at: (prev && prev.at) || now,
+            updatedAt: now,
+          });
+        } else {
+          const doc = prevById.get(op.unitId);
+          if (doc && doc.active !== false) {
+            await tx.sportsMeetColleges.set(meetCollegeKey(fresh.meetId, op.unitId), {
+              ...doc, active: false, updatedAt: now,
+            });
+          }
+        }
+      }
+
+      const nextVersion = expectedVersion + 1;
+      await tx.sportsMeets.set(fresh.meetId, {
+        ...meet,
+        unitCount: isLast ? resolvedUnits.length : Number(meet.unitCount || 0),
+        updatedAt: now,
+        version: nextVersion,
+      });
+      return ok({ nextVersion });
+    });
+    if (!res.ok) return res;
+    currentVersion = res.data.nextVersion;
+  }
+  return ok({ units: resolvedUnits, unitCount: resolvedUnits.length });
 }
 
 /** 改草稿基本资料；只有草稿可改（发布后改需规则版本，本批不做）。 */
@@ -781,6 +865,9 @@ async function updateMeetDraft(payload = {}, ctx) {
         const v = String(payload.visibility).trim();
         if (!Object.values(MEET_VISIBILITY).includes(v)) return refused('可见范围无效');
         nextVisibility = v;
+      }
+      if (nextRegMode === MEET_REGISTRATION_MODE.COLLEGE_LEAD && nextUnitMode === MEET_UNIT_MODE.CUSTOM) {
+        return refused('统一选拔模式不支持自定义班级/分队，请改用学生自助报名或选择「无分队」');
       }
       if (nextUnitMode === MEET_UNIT_MODE.NONE) {
         const hostKey = meetCollegeKey(fresh.meetId, doc.hostCollegeId);

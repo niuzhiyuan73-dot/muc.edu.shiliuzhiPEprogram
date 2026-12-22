@@ -114,12 +114,19 @@ async function revokeMeetAuthorizations(repo, { schoolId, userId, actorId, now }
       }
     }
     const transfersToCancel = [];
+    const fromLeadsToClear = new Map();
     for (const tr of pendingTransfers) {
       const fresh = await tx.sportsMeetCollegeLeads.getById(tr._id);
       if (fresh && fresh.kind === 'transfer' && fresh.schoolId === schoolId
         && fresh.status === MEET_TRANSFER_STATUS.PENDING
         && (fresh.fromUserId === userId || fresh.toUserId === userId)) {
         transfersToCancel.push({ key: tr._id, doc: fresh });
+        if (fresh.toUserId === userId && fresh.fromUserId && fresh.fromUserId !== userId) {
+          const fkNew = meetCollegeLeadKey(schoolId, fresh.collegeId, fresh.fromUserId);
+          const fkLegacy = meetCollegeLeadKey(schoolId, fresh.collegeId);
+          if (!fromLeadsToClear.has(fkNew)) fromLeadsToClear.set(fkNew, await tx.sportsMeetCollegeLeads.getById(fkNew));
+          if (!fromLeadsToClear.has(fkLegacy)) fromLeadsToClear.set(fkLegacy, await tx.sportsMeetCollegeLeads.getById(fkLegacy));
+        }
       }
     }
     const meetsToRevoke = [];
@@ -142,6 +149,20 @@ async function revokeMeetAuthorizations(repo, { schoolId, userId, actorId, now }
       await tx.sportsMeetCollegeLeads.set(key, { ...doc,
         status: MEET_TRANSFER_STATUS.CANCELED,
         respondedAt: nowIso, updatedAt: nowIso });
+      if (doc.toUserId === userId && doc.fromUserId && doc.fromUserId !== userId) {
+        const fkNew = meetCollegeLeadKey(schoolId, doc.collegeId, doc.fromUserId);
+        const fkLegacy = meetCollegeLeadKey(schoolId, doc.collegeId);
+        const newDoc = fromLeadsToClear.get(fkNew);
+        const legDoc = fromLeadsToClear.get(fkLegacy);
+        if (isCollegeLeadDoc(newDoc) && newDoc.outgoingTransferTo === userId) {
+          await tx.sportsMeetCollegeLeads.set(fkNew, { ...newDoc, outgoingTransferTo: '', updatedAt: nowIso });
+          fromLeadsToClear.set(fkNew, { ...newDoc, outgoingTransferTo: '' });
+        }
+        if (isCollegeLeadDoc(legDoc) && legDoc.userId === doc.fromUserId && legDoc.outgoingTransferTo === userId) {
+          await tx.sportsMeetCollegeLeads.set(fkLegacy, { ...legDoc, outgoingTransferTo: '', updatedAt: nowIso });
+          fromLeadsToClear.set(fkLegacy, { ...legDoc, outgoingTransferTo: '' });
+        }
+      }
     }
     for (const { key, doc } of meetsToRevoke) {
       await tx.sportsMeets.set(key, { ...doc,
@@ -225,6 +246,42 @@ async function revokeDependentAssociationAssistants(repo, {
     }
   });
   return { assistants, transfers };
+}
+
+/** 取消指向离校/注销用户的待确认协会负责人交接单，并清空发起人 outgoingTransferTo。 */
+async function cancelIncomingAssociationTransfers(repo, { schoolId, associations, userId, now }) {
+  const uniqueAssocs = [...new Set((Array.isArray(associations) ? associations : [])
+    .filter(a => typeof a === 'string' && a))];
+  if (!schoolId || !userId || uniqueAssocs.length === 0) return 0;
+  const nowIso = new Date(now || Date.now()).toISOString();
+  let canceled = 0;
+  for (const association of uniqueAssocs) {
+    const transferKey = associationLeaderTransferKey({ schoolId, association }, userId);
+    const existing = await repo.memberships.get(transferKey);
+    if (!existing || existing.kind !== 'transfer' || existing.schoolId !== schoolId
+      || existing.status !== ROLE_TRANSFER_STATUS.PENDING || existing.toUserId !== userId) {
+      continue;
+    }
+    await repo.transaction(async (tx) => {
+      const freshTr = await tx.memberships.get(transferKey);
+      if (!freshTr || freshTr.kind !== 'transfer' || freshTr.status !== ROLE_TRANSFER_STATUS.PENDING
+        || freshTr.toUserId !== userId) {
+        return;
+      }
+      const fromKey = freshTr.fromUserId
+        ? schoolMembershipKey(freshTr.fromUserId, { schoolId, association }) : '';
+      const fromDoc = fromKey ? await tx.memberships.get(fromKey) : null;
+      await tx.memberships.set(transferKey, {
+        ...freshTr, status: ROLE_TRANSFER_STATUS.CANCELED,
+        respondedAt: nowIso, updatedAt: nowIso,
+      });
+      if (fromDoc && fromDoc.outgoingTransferTo === userId) {
+        await tx.memberships.set(fromKey, { ...fromDoc, outgoingTransferTo: '', updatedAt: nowIso });
+      }
+      canceled += 1;
+    });
+  }
+  return canceled;
 }
 
 // 学籍键跨转校往返复用。仅继承赛季物化列，审批、身份与转校字段由新申请生成。
@@ -662,9 +719,30 @@ function createSchoolHandlers({ claimKey }) {
         }
         const fromRoleKey = schoolRoleKey(user._id, fromSchoolId);
         const fromRole = await tx.schoolRoles.getById(fromRoleKey);
+        const inSrtrKey = schoolRoleTransferKey(fromSchoolId, user._id);
+        const inSrtr = await tx.schoolRoles.getById(inSrtrKey);
+        const inSrtrFromKey = inSrtr && inSrtr.kind === 'transfer' && inSrtr.status === ROLE_TRANSFER_STATUS.PENDING && inSrtr.fromUserId
+          ? schoolRoleKey(inSrtr.fromUserId, fromSchoolId) : '';
+        const inSrtrFromRole = inSrtrFromKey ? await tx.schoolRoles.getById(inSrtrFromKey) : null;
+        const outSrtrKey = fromRole && fromRole.outgoingTransferTo
+          ? schoolRoleTransferKey(fromSchoolId, fromRole.outgoingTransferTo) : '';
+        const outSrtr = outSrtrKey ? await tx.schoolRoles.getById(outSrtrKey) : null;
         if (fromRole && fromRole.status === 'active') {
           await tx.schoolRoles.set(fromRoleKey, { ...fromRole, status: 'disabled',
             outgoingTransferTo: '', updatedBy: fresh.actorId, updatedAt: fresh.now });
+        }
+        if (outSrtr && outSrtr.kind === 'transfer' && outSrtr.status === ROLE_TRANSFER_STATUS.PENDING
+          && outSrtr.fromUserId === user._id) {
+          await tx.schoolRoles.set(outSrtrKey, { ...outSrtr, status: ROLE_TRANSFER_STATUS.CANCELED,
+            respondedAt: fresh.now, updatedAt: fresh.now });
+        }
+        if (inSrtr && inSrtr.kind === 'transfer' && inSrtr.status === ROLE_TRANSFER_STATUS.PENDING
+          && inSrtr.toUserId === user._id) {
+          await tx.schoolRoles.set(inSrtrKey, { ...inSrtr, status: ROLE_TRANSFER_STATUS.CANCELED,
+            respondedAt: fresh.now, updatedAt: fresh.now });
+          if (inSrtrFromRole && inSrtrFromRole.outgoingTransferTo === user._id) {
+            await tx.schoolRoles.set(inSrtrFromKey, { ...inSrtrFromRole, outgoingTransferTo: '', updatedAt: fresh.now });
+          }
         }
         const revokedAssociations = oldRoles.map(row => row.association);
         await revokeMemberships(tx, oldRoles, fresh.actorId, fresh.now);
@@ -757,6 +835,16 @@ function createSchoolHandlers({ claimKey }) {
         } catch (err) {
           console.error('[reviewSchoolTransfer] 旧校协会协管级联撤销失败', err && err.message);
         }
+      }
+      try {
+        await cancelIncomingAssociationTransfers(ctx.repo, {
+          schoolId: result.moved.fromSchoolId,
+          associations: (configs || []).map(cfg => cfg.id),
+          userId: payload.userId,
+          now: ctx.now,
+        });
+      } catch (err) {
+        console.error('[reviewSchoolTransfer] 旧校待确认协会交接单清理失败', err && err.message);
       }
       try {
         result.teams = await detachUserFromTeams(ctx.repo, {
@@ -1184,12 +1272,41 @@ function createSchoolHandlers({ claimKey }) {
 
       if (payload.permission === PERMISSION.SCHOOL_ADMIN) {
         const key = schoolRoleKey(user._id, fresh.schoolId);
+        const currentRole = await tx.schoolRoles.getById(key);
+        const incomingTrKey = schoolRoleTransferKey(fresh.schoolId, user._id);
+        const incomingTr = await tx.schoolRoles.getById(incomingTrKey);
+        const incomingFromKey = incomingTr && incomingTr.kind === 'transfer'
+          && incomingTr.status === ROLE_TRANSFER_STATUS.PENDING && incomingTr.fromUserId
+          ? schoolRoleKey(incomingTr.fromUserId, fresh.schoolId) : '';
+        const incomingFromRole = incomingFromKey ? await tx.schoolRoles.getById(incomingFromKey) : null;
+        const outgoingTrKey = !make && currentRole && currentRole.outgoingTransferTo
+          ? schoolRoleTransferKey(fresh.schoolId, currentRole.outgoingTransferTo) : '';
+        const outgoingTr = outgoingTrKey ? await tx.schoolRoles.getById(outgoingTrKey) : null;
         await tx.schoolRoles.set(key, {
           _id: key, userId: user._id, schoolId: fresh.schoolId,
           role: SCHOOL_ROLE.ADMIN, status: make ? 'active' : 'disabled',
           outgoingTransferTo: '',
           updatedBy: fresh.actorId, updatedAt: fresh.now,
         });
+        if (outgoingTr && outgoingTr.kind === 'transfer' && outgoingTr.status === ROLE_TRANSFER_STATUS.PENDING
+          && outgoingTr.fromUserId === user._id) {
+          await tx.schoolRoles.set(outgoingTrKey, {
+            ...outgoingTr, status: ROLE_TRANSFER_STATUS.CANCELED,
+            respondedAt: fresh.now, updatedAt: fresh.now,
+          });
+        }
+        if (incomingTr && incomingTr.kind === 'transfer' && incomingTr.status === ROLE_TRANSFER_STATUS.PENDING
+          && incomingTr.toUserId === user._id) {
+          await tx.schoolRoles.set(incomingTrKey, {
+            ...incomingTr, status: ROLE_TRANSFER_STATUS.CANCELED,
+            respondedAt: fresh.now, updatedAt: fresh.now,
+          });
+          if (incomingFromRole && incomingFromRole.outgoingTransferTo === user._id) {
+            await tx.schoolRoles.set(incomingFromKey, {
+              ...incomingFromRole, outgoingTransferTo: '', updatedAt: fresh.now,
+            });
+          }
+        }
       } else if (payload.permission === PERMISSION.ASSOCIATION_LEADER) {
         const key = schoolMembershipKey(user._id, fresh);
         const existing = await tx.memberships.get(key);
@@ -1199,6 +1316,10 @@ function createSchoolHandlers({ claimKey }) {
         // 同一集合的所有点读必须先于该集合首次写入
         const depsToRevoke = [];
         const transfersToCancel = [];
+        let incomingTrKey = '';
+        let incomingTr = null;
+        let incomingFromKey = '';
+        let incomingFromDoc = null;
         if (!make) {
           for (const depKey of dependentAssistantKeys) {
             if (depKey === key) continue;
@@ -1216,6 +1337,14 @@ function createSchoolHandlers({ claimKey }) {
               && (trDoc.fromUserId === user._id || trDoc.toUserId === user._id)) {
               transfersToCancel.push({ key: trKey, doc: trDoc });
             }
+          }
+        } else {
+          incomingTrKey = associationLeaderTransferKey(fresh, user._id);
+          incomingTr = await tx.memberships.get(incomingTrKey);
+          if (incomingTr && incomingTr.kind === 'transfer' && incomingTr.status === ROLE_TRANSFER_STATUS.PENDING
+            && incomingTr.fromUserId) {
+            incomingFromKey = schoolMembershipKey(incomingTr.fromUserId, fresh);
+            incomingFromDoc = await tx.memberships.get(incomingFromKey);
           }
         }
         const base = existing && existing.kind !== 'transfer' && existing.role === 'leader' ? existing : {};
@@ -1238,17 +1367,32 @@ function createSchoolHandlers({ claimKey }) {
             respondedAt: fresh.now, updatedAt: fresh.now,
           });
         }
+        if (incomingTr && incomingTr.kind === 'transfer' && incomingTr.status === ROLE_TRANSFER_STATUS.PENDING) {
+          await tx.memberships.set(incomingTrKey, {
+            ...incomingTr, status: ROLE_TRANSFER_STATUS.CANCELED,
+            respondedAt: fresh.now, updatedAt: fresh.now,
+          });
+          if (incomingFromDoc && incomingFromDoc.outgoingTransferTo === user._id) {
+            await tx.memberships.set(incomingFromKey, {
+              ...incomingFromDoc, outgoingTransferTo: '', updatedAt: fresh.now,
+            });
+          }
+        }
       } else {
         // 协会协管：不分学院；协会负责人只能任免自己任命的协管，校管/平台管理员可任免任意协管
         const key = schoolMembershipKey(user._id, fresh);
         const current = await tx.memberships.get(key);
         if (isActiveLeaderMembership(current)) return refused('对方已是协会负责人，无需再设为协会协管');
         const isHigherAdmin = isPlatformAdminCtx(fresh) || isActiveSchoolAdminRole(fresh.schoolRole);
-        if (!isHigherAdmin && isActiveAssistantMembership(current)
-          && current.appointedBy && current.appointedBy !== fresh.actorId) {
-          const appointerDoc = await tx.memberships.get(schoolMembershipKey(current.appointedBy, fresh));
-          if (isActiveLeaderMembership(appointerDoc)) {
-            return refused(make ? '该成员已由其他协会负责人任命为协管' : '只能撤销自己任命的协会协管');
+        if (!isHigherAdmin && isActiveAssistantMembership(current)) {
+          if (!current.appointedBy) {
+            return refused(make ? '该成员由校级管理员任命为协管，不能修改' : '该协管由校级管理员任命，只能由校级管理员撤销');
+          }
+          if (current.appointedBy !== fresh.actorId) {
+            const appointerDoc = await tx.memberships.get(schoolMembershipKey(current.appointedBy, fresh));
+            if (isActiveLeaderMembership(appointerDoc)) {
+              return refused(make ? '该成员已由其他协会负责人任命为协管' : '只能撤销自己任命的协会协管');
+            }
           }
         }
         await tx.memberships.set(key, {
@@ -1374,10 +1518,12 @@ function createSchoolHandlers({ claimKey }) {
       || Number(current.meetRoleRevision || 0) !== Number(snapshot.meetRoleRevision || 0);
     let teamCleanup = { detached: 0, captainMoved: 0, archived: 0 };
     let ratingIds = [];
+    let assocIds = [];
     if (targetSchoolId) {
       try {
         const profile = await loadProfileScope(ctx.repo, targetSchoolId, ctx.actorId);
         ratingIds = profile.ratingIds;
+        assocIds = (profile.configs || []).map(cfg => cfg.id);
         const [current, role] = await Promise.all([
           ctx.repo.users.getById(ctx.actorId),
           ctx.repo.schoolRoles.getById(schoolRoleKey(ctx.actorId, targetSchoolId)),
@@ -1502,10 +1648,35 @@ function createSchoolHandlers({ claimKey }) {
         }
       }
 
+      const inSrtrKey = targetSchoolId ? schoolRoleTransferKey(targetSchoolId, ctx.actorId) : '';
+      const inSrtr = inSrtrKey ? await tx.schoolRoles.getById(inSrtrKey) : null;
+      const inSrtrFromKey = inSrtr && inSrtr.kind === 'transfer' && inSrtr.status === ROLE_TRANSFER_STATUS.PENDING && inSrtr.fromUserId
+        ? schoolRoleKey(inSrtr.fromUserId, targetSchoolId) : '';
+      const inSrtrFromRole = inSrtrFromKey ? await tx.schoolRoles.getById(inSrtrFromKey) : null;
+      const outSrtrKey = targetSchoolId && roleDoc && roleDoc.outgoingTransferTo
+        ? schoolRoleTransferKey(targetSchoolId, roleDoc.outgoingTransferTo) : '';
+      const outSrtr = outSrtrKey ? await tx.schoolRoles.getById(outSrtrKey) : null;
       if (roleDoc && roleDoc.status === 'active') {
         await tx.schoolRoles.set(roleKey, {
-          ...roleDoc, status: 'disabled', updatedBy: ctx.actorId, updatedAt: nowIso,
+          ...roleDoc, status: 'disabled', outgoingTransferTo: '', updatedBy: ctx.actorId, updatedAt: nowIso,
         });
+      }
+      if (outSrtr && outSrtr.kind === 'transfer' && outSrtr.status === ROLE_TRANSFER_STATUS.PENDING
+        && outSrtr.fromUserId === ctx.actorId) {
+        await tx.schoolRoles.set(outSrtrKey, {
+          ...outSrtr, status: ROLE_TRANSFER_STATUS.CANCELED, respondedAt: nowIso, updatedAt: nowIso,
+        });
+      }
+      if (inSrtr && inSrtr.kind === 'transfer' && inSrtr.status === ROLE_TRANSFER_STATUS.PENDING
+        && inSrtr.toUserId === ctx.actorId) {
+        await tx.schoolRoles.set(inSrtrKey, {
+          ...inSrtr, status: ROLE_TRANSFER_STATUS.CANCELED, respondedAt: nowIso, updatedAt: nowIso,
+        });
+        if (inSrtrFromRole && inSrtrFromRole.outgoingTransferTo === ctx.actorId) {
+          await tx.schoolRoles.set(inSrtrFromKey, {
+            ...inSrtrFromRole, outgoingTransferTo: '', updatedAt: nowIso,
+          });
+        }
       }
 
       await revokeMemberships(tx, memberships, ctx.actorId, nowIso);
@@ -1570,6 +1741,16 @@ function createSchoolHandlers({ claimKey }) {
           console.error('[deactivateMySchoolAccount] 协会协管级联撤销失败', err && err.message);
         }
       }
+      try {
+        await cancelIncomingAssociationTransfers(ctx.repo, {
+          schoolId: targetSchoolId,
+          associations: assocIds,
+          userId: ctx.actorId,
+          now: ctx.now,
+        });
+      } catch (err) {
+        console.error('[deactivateMySchoolAccount] 待确认协会交接单清理失败', err && err.message);
+      }
     }
     if (result.deactivated && ratingIds.length > PROFILE_TX_LIMIT) {
       try {
@@ -1621,6 +1802,11 @@ function createSchoolHandlers({ claimKey }) {
       const otherOut = fromDoc && fromDoc.outgoingTransferTo && fromDoc.outgoingTransferTo !== toUserId
         ? await getDoc(trKeyOf(fromDoc.outgoingTransferTo))
         : null;
+      const existingFromDoc = existingTransfer && existingTransfer.kind === 'transfer'
+        && existingTransfer.status === ROLE_TRANSFER_STATUS.PENDING
+        && existingTransfer.fromUserId && existingTransfer.fromUserId !== fresh.actorId
+        ? await getDoc(keyOf(existingTransfer.fromUserId))
+        : null;
 
       if (!isActiveRole(fromDoc)) return refused(`你当前不是在任${PERMISSION_LABEL[permission]}`);
       if (otherOut && otherOut.kind === 'transfer' && otherOut.status === ROLE_TRANSFER_STATUS.PENDING
@@ -1642,7 +1828,9 @@ function createSchoolHandlers({ claimKey }) {
         if (existingTransfer.fromUserId === fresh.actorId) {
           return { ok: true, transfer: transferSummaryOf(existingTransfer), created: false, warning, message: '' };
         }
-        return refused('该成员已有待确认的交接申请，不能重复传位给同一个人');
+        if (isActiveRole(existingFromDoc)) {
+          return refused('该成员已有待确认的交接申请，不能重复传位给同一个人');
+        }
       }
 
       const now = fresh.now;

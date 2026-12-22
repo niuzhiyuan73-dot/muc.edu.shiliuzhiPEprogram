@@ -265,7 +265,7 @@ Page(withFormExperience({
     }
     const isCollegeHost = wantsCollegeHost || (!canManage && canPublishCollege);
     const allowed = canManage || (isCollegeHost && canPublishCollege);
-    const blockReason = (!isCollegeHost && session && session.personalEventBlockReason) || this.describeBlock(allowed, session);
+    const blockReason = (session && session.personalEventBlockReason) || this.describeBlock(allowed, session);
     this.setData({
       blockReason,
       themeClass: currentThemeClass(),

@@ -142,7 +142,7 @@ Page({
         canManage: result.canManage === true,
         canCreateCollege: result.canCreateCollege === true,
         canHostCollegeId: result.canHostCollegeId || this.data.canHostCollegeId || '',
-        isCollegeHost: this.data.isCollegeHost || (result.canManage !== true && result.canCreateCollege === true),
+        isCollegeHost: !this.data.cupMode && (this.data.isCollegeHost || (result.canManage !== true && result.canCreateCollege === true)),
       };
       if ((this.reuseEventId || this.reuseLatest) && events.length > 0) {
         let wantedId = this.reuseEventId;

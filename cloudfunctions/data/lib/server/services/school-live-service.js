@@ -25,7 +25,7 @@ const {
   LIVE_STATUS, SIDE, RALLY_KEEP, createLive, applyRally,
   undoRally: undoLiveRally, hasRally, isFinalized, liveScoreOf, toOfficialScores, foldedCount,
 } = require('../../shared/services/live-score.js');
-const { personalScoreBlocker, scoringModeBlocker, recordOptions, isMatchDoc, matchSummary, scheduledEventBlocker, matchTimeAtRecording } = require('./school-match-service.js');
+const { personalScoreBlocker, scoringModeBlocker, matchRecordOptions, isMatchDoc, matchSummary, scheduledEventBlocker, matchTimeAtRecording } = require('./school-match-service.js');
 
 const ok = data => ({ ok: true, data });
 const refused = (message, extra = {}) => ({ ok: false, message, ...extra });
@@ -52,7 +52,7 @@ const RALLY_ID_PATTERN = new RegExp(`^[A-Za-z0-9%._:-]{1,${RALLY_ID_MAX}}$`);
 
 /** 计分权与录分权一字不差：能录这一场的人才能开台 / 判球 / 撤销 / 定稿。 */
 function mayRecord(doc, ctx, dir) {
-  return canRecordScore(doc, ctx.actorId, recordOptions(ctx, dir));
+  return canRecordScore(doc, ctx.actorId, matchRecordOptions(ctx, doc, dir));
 }
 
 /** 事务外 0-IO 快拒：只查登录、编号、读权限与项目计分规则，不读库。 */

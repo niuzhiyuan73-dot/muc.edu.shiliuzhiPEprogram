@@ -1,6 +1,7 @@
 const { loadTeamProfileData, indexMatches } = require('./team-profile-data');
 /** 足球赛后录分与成绩。复用团队 action，按运动分派；所有写入在事务内重判权限。 */
-const { canReadAssociationSpace, canManageAssociationSpace, canViewHostedEvent } = require('./association-space-permission');
+const { canReadAssociationSpace, canManageAssociationSpace, canManageHostedEvent, canViewHostedEvent } = require('./association-space-permission');
+const { isActiveCollegeHost } = require('./school-permission');
 const { buildSchoolContext } = require('./school-context');
 const { schoolKey } = require('../../shared/utils/school');
 const { teamSportStrategyFor } = require('../../shared/utils/team-sport-rules');
@@ -22,7 +23,7 @@ const isFootball = ctx => teamSportStrategyFor(ctx.association)?.sportFormat ===
 const validEvent = (ctx, event, match) => scoped(event, ctx)
   && teamSportStrategyFor(ctx.association, event)?.sportFormat === 'football11'
   && (!match || match.sportFormat === undefined || match.sportFormat === 'football11');
-const canEdit = (ctx, match) => canManageAssociationSpace(ctx) || match.recorderId === ctx.actorId;
+const canEdit = (ctx, match, event = null) => (event ? canManageHostedEvent(ctx, event) : canManageAssociationSpace(ctx)) || match.recorderId === ctx.actorId;
 const placementText = n => ({ 1: '冠军', 2: '亚军', 3: '季军' }[n] || (n ? `第 ${n} 名` : ''));
 const recordText = r => `${r.wins} 胜 ${r.draws} 平 ${r.losses} 负 · 点球 ${r.shootoutWins} 胜 ${r.shootoutLosses} 负`;
 const publicMatches = matches => matches.filter(m => m.status === 'published' && m.sportPublished);
@@ -85,7 +86,8 @@ async function getTeamMatchStats(payload, ctx) {
   if (!target.ok) return ok(target);
   const { match, event, entries, teams } = target;
   if (!canViewHostedEvent(ctx, event)) return ok(refused('该赛事仅限主办学院查看'));
-  const editor = canEdit(ctx, match);
+  const manage = canManageHostedEvent(ctx, event);
+  const editor = canEdit(ctx, match, event);
   if (!editor && !match.sportPublished) return ok(refused('这场还没发布，报告暂不可查看'));
   const report = editor ? match.sportDraft || match.sportPublished : match.sportPublished;
   // 未编辑时 report 与 published 是同一份文档：只克隆一次，避免整份报告重复序列化。
@@ -100,10 +102,10 @@ async function getTeamMatchStats(payload, ctx) {
     rosters: { A: entries[0]?.roster || [], B: entries[1]?.roster || [] },
     lineups: editor ? match.sportLineups || {} : {},
     canEdit: editor && event.status !== 'canceled' && match.status !== 'canceled',
-    canReview: canManageAssociationSpace(ctx) && Boolean(match.sportDraft),
+    canReview: manage && Boolean(match.sportDraft),
     pending: editor && Boolean(match.sportDraft), needReview: Boolean(match.sportPublished),
     correctionReason: editor ? match.sportDraftReason || '' : '',
-    audit: canManageAssociationSpace(ctx) ? match.sportAudit || [] : [], message: '' });
+    audit: manage ? match.sportAudit || [] : [], message: '' });
 }
 
 /** 幂等回执随场次保存（最近 32 次），先查回执再比版本；任何拒绝都不写入。 */
@@ -189,7 +191,7 @@ function audit(match, fresh, action, reason) {
 
 async function recordTeamMatch(payload, ctx) {
   return mutate(payload, ctx, 'record', async ({ fresh, match, event, rosters }) => {
-    if (!canEdit(fresh, match)) return refused('只有指派的录入人或协会管理者可以录分');
+    if (!canEdit(fresh, match, event)) return refused('只有指派的录入人、主办学院体育部长/协管或协会管理者可以录分');
     if (!['scheduled', 'running', 'finished'].includes(event.status)) return refused('赛事当前不可录分');
     if (!match.sportPublished && match.matchTime && Date.parse(match.matchTime) > Date.parse(fresh.now)) {
       return refused('比赛时间未到，请核对赛程后再录分');
@@ -208,11 +210,11 @@ async function recordTeamMatch(payload, ctx) {
 }
 
 async function publishTeamMatch(payload, ctx) {
-  // 审核发布仅管理员：0-IO 快拒，避免越权请求白读比赛/报名/球队再被拒。
+  // 审核发布仅管理员或主办学院体育部长/协管：0-IO 快拒，避免越权请求白读比赛/报名/球队再被拒。
   if (!canRead(ctx)) return ok(refused('账号或本校在册会员身份已失效'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以审核发布'));
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有协会负责人及以上或主办学院体育部长/协管可以审核发布'));
   return mutate(payload, ctx, 'publish', async ({ fresh, match, event, rosters, downstream }) => {
-    if (!canManageAssociationSpace(fresh)) return refused('只有协会负责人及以上可以审核发布');
+    if (!canManageHostedEvent(fresh, event)) return refused('只有协会负责人及以上或主办学院体育部长/协管可以审核发布');
     if (!match.sportDraft) return refused('没有待审核的足球报告');
     if (payload.approve !== true) return { ok: true, patch: { sportDraft: null, sportDraftReason: '',
       status: match.sportPublished ? 'published' : 'scheduled', sportAudit: audit(match, fresh, 'reject', payload.reason) } };
@@ -257,7 +259,7 @@ async function getTeamMatchLineup(payload, ctx) {
   const target = await readTarget(payload, ctx);
   if (!target.ok) return ok(target);
   const { match, event, teams, entries } = target;
-  const manage = canManageAssociationSpace(ctx); const editor = canEdit(ctx, match);
+  const manage = canManageHostedEvent(ctx, event); const editor = canEdit(ctx, match, event);
   if (!manage && !teams.some(t => t?.captainId === ctx.actorId) && !editor) return ok(refused('只有参赛队队长、录入人或协会负责人可以查看未发布名单'));
   const report = editor ? match.sportDraft || match.sportPublished : match.sportPublished;
   // rules 兜底：本服务其它 8 处都写成 `event.rules && event.rules.x`，只有这里直接解引用。
@@ -280,7 +282,7 @@ async function saveTeamMatchLineup(payload, ctx) {
     return ok(refused('缺少出场方 A/B'));
   }
   return mutate(payload, ctx, 'lineup', async ({ fresh, match, event, teams, rosters }) => {
-    if (!canManageAssociationSpace(fresh) && teams[side]?.captainId !== fresh.actorId) return refused('只能定自己队的单场名单');
+    if (!canManageHostedEvent(fresh, event) && teams[side]?.captainId !== fresh.actorId) return refused('只能定自己队的单场名单');
     if (match.sportDraft || match.sportPublished) return refused('已有赛后报告，名单须随报告更正并审核');
     const { normalizeSide } = require('../../shared/utils/football-report');
     const normalized = normalizeSide(payload.lineup, rosters[side], event.rules, false);

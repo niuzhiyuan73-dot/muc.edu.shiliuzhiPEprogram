@@ -8,6 +8,15 @@
   <view wx:if="{{notice}}" class="notice {{noticeError ? 'notice-error' : ''}}">{{notice}}</view>
 
   <!-- 建赛表单：赛制与规则一旦建库就不再变，所以放在创建时选 -->
+  <view wx:if="{{creating && isFootball && isCollegeHost && !isCollegeCup}}" class="card">
+    <view class="field-note">院级足球赛：仅限主办学院成员参加，赛程与比分规则与普通赛事相同。</view>
+    <view class="field">
+      <view class="field-label">可见范围</view>
+      <picker mode="selector" range="{{visibilityModes}}" value="{{visibilityIndex}}" bindchange="onPickVisibility">
+        <view class="picker">{{visibilityModes[visibilityIndex]}}</view>
+      </picker>
+    </view>
+  </view>
   <football-event-form wx:if="{{creating && isFootball}}" submitting="{{submitting}}"
     server-error="{{noticeError ? notice : ''}}" bindsubmit="onFootballSubmit" bindcancel="onCloseCreate" />
   <view wx:if="{{creating && eventFormMode === 'unsupported'}}" class="card">
@@ -63,7 +72,7 @@
   <view wx:elif="{{error}}" class="hint">{{error}}</view>
   <view wx:elif="{{events.length === 0}}" class="hint">
     <view>还没有赛事</view>
-    <view wx:if="{{canManage || canCreateCollege}}" class="hint-sub">点右下角「建赛」开始第一届</view>
+    <view wx:if="{{canManage || (!isCollegeCup && canCreateCollege)}}" class="hint-sub">点右下角「建赛」开始第一届</view>
   </view>
 
   <view wx:else class="event-list">
@@ -90,5 +99,5 @@
     </view>
   </view>
 
-  <view wx:if="{{(canManage || canCreateCollege) && !creating}}" class="fab" bindtap="onOpenCreate">＋ 建赛</view>
+  <view wx:if="{{(canManage || (!isCollegeCup && canCreateCollege)) && !creating}}" class="fab" bindtap="onOpenCreate">＋ 建赛</view>
 </view>

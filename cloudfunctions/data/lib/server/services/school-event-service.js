@@ -387,27 +387,51 @@ async function listSchoolEvents(payload = {}, ctx) {
   // 关键词要匹配 title/name/location 三个字段（云数据库没有可用于包含匹配的索引），
   // 年份要按东八区换算成区间——这两条仍回退内存，数据量是「本协会赛事数」。
   if (!keyword && !year && !hostScopeFilter && !hostCollegeFilter) {
-    const page = await scoped.events.listPage({
-      statuses: wanted,
-      order: [
-        { field: 'pinned', direction: 'desc' },
-        { field: 'status', direction: 'asc' },
-        { field: 'startTime', direction: ascending ? 'asc' : 'desc' },
-        { field: '_id', direction: 'asc' },
-      ],
-      limit,
-      offset,
-    });
-    const docs = page.rows.filter(isEventDoc).filter(doc => canViewHostedEvent(ctx, doc));
+    const MAX_SCAN_ROUNDS = 5;
+    let rawOffset = offset;
+    let skippedHidden = 0;
+    let lastPage = null;
+    let rawTotal = 0;
+    let rawTotalAll = 0;
+    const collected = [];
+    for (let round = 0; round < MAX_SCAN_ROUNDS; round += 1) {
+      const remaining = Math.max(1, limit - collected.length);
+      const chunkLimit = round === 0 ? limit : Math.min(EVENT_LIST_MAX, Math.max(remaining, 20));
+      const page = await scoped.events.listPage({
+        statuses: wanted,
+        order: [
+          { field: 'pinned', direction: 'desc' },
+          { field: 'status', direction: 'asc' },
+          { field: 'startTime', direction: ascending ? 'asc' : 'desc' },
+          { field: '_id', direction: 'asc' },
+        ],
+        limit: chunkLimit,
+        offset: rawOffset,
+      });
+      lastPage = page;
+      rawTotal = Number(page.total || 0);
+      rawTotalAll = Number(page.totalAll || 0);
+      let consumed = 0;
+      for (const row of page.rows) {
+        consumed += 1;
+        if (!isEventDoc(row) || !canViewHostedEvent(ctx, row)) {
+          skippedHidden += 1;
+          continue;
+        }
+        collected.push(row);
+        if (collected.length >= limit) break;
+      }
+      rawOffset += consumed;
+      if (collected.length >= limit || !page.hasMore || page.rows.length === 0) break;
+    }
+    const hasMore = Boolean(lastPage && (rawOffset < rawTotal || (collected.length >= limit && lastPage.hasMore)));
     return ok({
       ok: true, canManage, canPublish, canPublishCollege, canHostCollegeId,
-      hasMore: page.hasMore,
-      nextOffset: offset + page.rows.length,
-      // total 是「过滤后」的条数（分页基准）；totalAll 是过滤前的总量，
-      // 首页概况的「N 场赛事」用它——不能被「只看报名中」的筛选带偏。
-      total: page.total,
-      totalAll: page.totalAll,
-      events: await decorate(docs),
+      hasMore,
+      nextOffset: rawOffset,
+      total: Math.max(collected.length, rawTotal - skippedHidden),
+      totalAll: Math.max(collected.length, rawTotalAll - skippedHidden),
+      events: await decorate(collected),
       message: '',
     });
   }

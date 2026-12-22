@@ -542,3 +542,44 @@ test('校管撤销/降级部长级联注销其任命的协管，且读时双保�
   assert.equal(demoted.data.revokedAssistantCount, 1);
   assert.equal((await readLead(repo, 'c01', 'u_asst')).status, MEET_COLLEGE_LEAD_STATUS.REVOKED);
 });
+
+test('P1-1 & P1-2 回归：部长不能修改/撤销校管直任协管；接任人注销或被提拔后无死锁与僵尸交接单', async () => {
+  const repo = makeRepo();
+  const admin = await ctxOf(repo, 'u_admin');
+  await grantMeetCollegeLead({ collegeId: 'c01', userId: 'u_lead', leadRole: 'director', scopes: ['meet', 'cup'] }, admin);
+  await grantMeetCollegeLead({ collegeId: 'c01', userId: 'u_asst', leadRole: 'assistant', scopes: ['meet', 'cup'] }, admin);
+
+  // P1-1: appointedBy === '' 的校管直任协管不能被本院部长改权或撤销
+  const modifyAdminAsst = await grantMeetCollegeLead(
+    { collegeId: 'c01', userId: 'u_asst', leadRole: 'assistant', scopes: ['meet'] },
+    await ctxOf(repo, 'u_lead'),
+  );
+  assert.equal(modifyAdminAsst.ok, false);
+  assert.match(modifyAdminAsst.message, /校级管理员/);
+  const revokeAdminAsst = await revokeMeetCollegeLead(
+    { collegeId: 'c01', userId: 'u_asst' },
+    await ctxOf(repo, 'u_lead'),
+  );
+  assert.equal(revokeAdminAsst.ok, false);
+  assert.match(revokeAdminAsst.message, /校级管理员/);
+
+  // P1-2a: 部长传位给 u_stu，若交接单在外部被取消（如对方转校/注销），原部长可立即改传他人不死锁
+  const tr1 = await requestMeetCollegeDirectorTransfer(
+    { collegeId: 'c01', toUserId: 'u_stu', confirmed: true },
+    await ctxOf(repo, 'u_lead'),
+  );
+  assert.equal(tr1.ok, true, tr1.data?.message || tr1.message);
+  const trKey1 = meetCollegeTransferKey(SCHOOL, 'c01', 'u_stu');
+  const trDoc1 = await repo.sportsMeetCollegeLeads.getById(trKey1);
+  await repo.sportsMeetCollegeLeads.set(trKey1, { ...trDoc1, status: MEET_TRANSFER_STATUS.CANCELED });
+  const tr2 = await requestMeetCollegeDirectorTransfer(
+    { collegeId: 'c01', toUserId: 'u_asst', confirmed: true },
+    await ctxOf(repo, 'u_lead'),
+  );
+  assert.equal(tr2.ok, true, tr2.data?.message || tr2.message);
+
+  // P1-2b: 目标人 u_asst 在待确认传位期间被校管直接提拔为部长，旧传位单自动作废
+  await grantMeetCollegeLead({ collegeId: 'c01', userId: 'u_asst', leadRole: 'director', scopes: ['meet'] }, admin);
+  const trAfterPromote = await repo.sportsMeetCollegeLeads.getById(meetCollegeTransferKey(SCHOOL, 'c01', 'u_asst'));
+  assert.equal(trAfterPromote.status, MEET_TRANSFER_STATUS.CANCELED);
+});

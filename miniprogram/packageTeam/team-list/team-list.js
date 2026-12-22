@@ -43,6 +43,9 @@ Page({
     /** 建队表单 */
     creating: false,
     newName: '',
+    newType: 'free',
+    myCollegeId: '',
+    myCollegeName: '',
     submitting: false,
     notice: '',
     noticeError: false,
@@ -87,6 +90,8 @@ Page({
       }
       this.setData({
         loading: false, teams: result.teams || [], canManage: result.canManage === true,
+        myCollegeId: result.myCollegeId || this.data.myCollegeId || '',
+        myCollegeName: result.myCollegeName || this.data.myCollegeName || '',
         hasMore: result.hasMore === true, nextOffset: result.nextOffset || 0, total: result.total || 0,
       });
       return undefined;
@@ -154,7 +159,15 @@ Page({
   },
 
   onOpenCreate() {
-    this.setData({ creating: true, newName: '', notice: '', noticeError: false });
+    this.setData({ creating: true, newName: '', newType: 'free', notice: '', noticeError: false });
+  },
+
+  onPickTeamType(event) {
+    const type = event.currentTarget.dataset.type;
+    if (type === 'college_unit' && !this.data.myCollegeId) return;
+    if (type === 'free' || type === 'college_unit') {
+      this.setData({ newType: type });
+    }
   },
 
   onCloseCreate() {
@@ -174,15 +187,23 @@ Page({
     if (this.data.submitting) return undefined;
     this.setData({ submitting: true, notice: '', noticeError: false });
     try {
+      const isCollegeUnit = this.data.newType === 'college_unit' && Boolean(this.data.myCollegeId);
       const result = await space.forScope(this.scope).createTeamApplication({
         name: this.data.newName,
+        ...(isCollegeUnit ? { type: 'college_unit', collegeId: this.data.myCollegeId } : {}),
         requestId: nextRequestId(),
       });
       if (!result.ok) {
         this.setData({ submitting: false, notice: result.message || '建队失败', noticeError: true });
         return undefined;
       }
-      this.setData({ submitting: false, creating: false, notice: '已提交建队申请，等协会负责人审核', noticeError: false });
+      const activated = result.status === 'active';
+      this.setData({
+        submitting: false,
+        creating: false,
+        notice: activated ? '院内分队已创建并生效' : (isCollegeUnit ? '已提交院内分队申请，等本学院负责人审核' : '已提交建队申请，等协会负责人审核'),
+        noticeError: false,
+      });
       await this.refresh();
       return undefined;
     } catch (err) {
@@ -194,7 +215,8 @@ Page({
 
   async onReviewTeam(event) {
     const { teamid, approve } = event.currentTarget.dataset;
-    if (!teamid || !this.data.canManage || this.data.reviewing) return;
+    const row = (this.data.teams || []).find(item => item.teamId === teamid);
+    if (!teamid || (!this.data.canManage && !(row && row.canManage)) || this.data.reviewing) return;
     this.setData({ reviewing: true, notice: '', noticeError: false });
     try {
       const result = await space.forScope(this.scope).reviewTeamApplication({ teamId: teamid, approve });

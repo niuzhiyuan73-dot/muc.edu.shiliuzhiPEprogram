@@ -404,3 +404,67 @@ test('P0-1 & P0-5 回归：college_only 院级运动会的关联读接口拒绝�
     assert.equal(res.ok, false, `${action} 应拒绝外院访问 college_only 院级运动会`);
   }
 });
+
+test('P1-5 & P1-6 回归：saveMeetUnits 校验与预算、禁 college_lead+custom、多人自报禁强拉、无 college_host 禁撤自报', async () => {
+  const repo = fixture();
+  // college_lead + custom 组合被拒
+  const badCombo = await call(repo, 'createSportsMeet', baseMeet({
+    registrationMode: MEET_REGISTRATION_MODE.COLLEGE_LEAD,
+    unitMode: MEET_UNIT_MODE.CUSTOM,
+  }), { actor: 'dir_c01' });
+  assert.equal(badCombo.ok, false);
+
+  // saveMeetUnits 重复 unitId、超大数字后缀均被拒
+  const created = await call(repo, 'createSportsMeet', baseMeet(), { actor: 'dir_c01' });
+  assert.equal(created.ok, true, created.message);
+  const meetId = created.meet.meetId;
+  const dupId = await call(repo, 'saveMeetUnits', {
+    units: [{ unitId: 'u1', name: '甲班' }, { unitId: 'u1', name: '乙班' }],
+  }, { actor: 'dir_c01', meetId });
+  assert.equal(dupId.ok, false);
+  const hugeId = await call(repo, 'saveMeetUnits', {
+    units: [{ unitId: 'u999999999999999999999', name: '甲班' }],
+  }, { actor: 'dir_c01', meetId });
+  assert.equal(hugeId.ok, false);
+
+  // 40 个单位分批保存不超 100 操作预算
+  const batch40 = Array.from({ length: 40 }, (_, i) => ({ name: `第${i + 1}班` }));
+  const saved40 = await call(repo, 'saveMeetUnits', { units: batch40 }, { actor: 'dir_c01', meetId });
+  assert.equal(saved40.ok, true, saved40.message);
+  assert.equal(saved40.unitCount, 40);
+
+  // 院级直报 + unitMode: none：普通学生强拉队友报多人项被拒；仅持 meet 的领队不能撤回学生自报
+  const m2 = await call(repo, 'createSportsMeet', baseMeet({
+    registrationMode: MEET_REGISTRATION_MODE.SELF_DIRECT,
+    unitMode: MEET_UNIT_MODE.NONE,
+    visibility: MEET_VISIBILITY.SCHOOL,
+  }), { actor: 'dir_c01', now: new Date(NOW.getTime() + 5000) });
+  const meetId2 = m2.meet.meetId;
+  const singleEv = await call(repo, 'configureMeetEvent', {
+    templateId: 'sprint-100m', group: 'male', perCollegeLimit: 5, rounds: 'final',
+  }, { actor: 'dir_c01', meetId: meetId2 });
+  const relayEv = await call(repo, 'configureMeetEvent', {
+    templateId: 'relay-4x100', group: 'male', perCollegeLimit: 2, rounds: 'final',
+  }, { actor: 'dir_c01', meetId: meetId2 });
+  await call(repo, 'publishMeetRegistration', { openAt: OPEN_AT, closeAt: CLOSE_AT }, { actor: 'dir_c01', meetId: meetId2 });
+
+  const forceTeam = await call(repo, 'submitMeetSelfEntry', {
+    eventKey: relayEv.event.eventKey,
+    teammateIds: ['stu_c01_m2', 'nohost_c01', 'judge_1'],
+  }, { actor: 'stu_c01_m1', meetId: meetId2 });
+  assert.equal(forceTeam.ok, false);
+
+  const selfOk = await call(repo, 'submitMeetSelfEntry', {
+    eventKey: singleEv.event.eventKey,
+  }, { actor: 'stu_c01_m1', meetId: meetId2 });
+  assert.equal(selfOk.ok, true, selfOk.message);
+  // 临时给 nohost_c01 仅 meet 范围（无 college_host），应无法撤回学生自报
+  await repo.sportsMeetCollegeLeads.set(meetCollegeLeadKey('muc', 'c01', 'nohost_c01'), {
+    schoolId: 'muc', collegeId: 'c01', userId: 'nohost_c01',
+    leadRole: COLLEGE_LEAD_ROLE.DIRECTOR, scopes: [COLLEGE_LEAD_SCOPE.MEET], status: 'active',
+  });
+  const unauthorizedWithdraw = await call(repo, 'withdrawMeetCollegeEntry', {
+    entryKey: selfOk.entry._id,
+  }, { actor: 'nohost_c01', meetId: meetId2 });
+  assert.equal(unauthorizedWithdraw.ok, false);
+});

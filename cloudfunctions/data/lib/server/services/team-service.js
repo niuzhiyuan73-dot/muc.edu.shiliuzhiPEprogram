@@ -275,6 +275,11 @@ async function listTeams(payload = {}, ctx) {
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
 
   const manage = canManageAssociationSpace(ctx);
+  const hostCollegeId = isActiveCollegeHost(ctx)
+    ? (((ctx.collegeLead || ctx.cupCollegeLead) && (ctx.collegeLead || ctx.cupCollegeLead).collegeId) || '')
+    : '';
+  const canManageTeamHere = (team) => manage
+    || (team && team.type === TEAM_TYPE.COLLEGE_UNIT && Boolean(hostCollegeId) && team.collegeId === hostCollegeId);
   const repo = ctx.repo.forScope(ctx);
   const [teams, members] = await Promise.all([repo.teams.list(), repo.teamMembers.list()]);
   // 目录只装这一页要用到的人：队长姓名 + 操作者本人（第十八轮起按需取，见 school-actor）。
@@ -294,15 +299,15 @@ async function listTeams(payload = {}, ctx) {
     // 院队不进展台：二十来个学院就是二十来行，会把「自由组队」整块淹掉。
     // 院队从石榴籽杯页与我的球队进（见 getCollegeTeam）。
     .filter(team => !isCollegeTeam(team))
-    .filter(team => team.status !== TEAM_STATUS.ARCHIVED || manage)
-    // 申请人可追踪自己的建队申请；他人的未审核球队仅管理者可见。
-    .filter(team => team.status === TEAM_STATUS.ACTIVE || manage || team.captainId === ctx.actorId)
+    .filter(team => team.status !== TEAM_STATUS.ARCHIVED || canManageTeamHere(team))
+    // 申请人可追踪自己的建队申请；他人的未审核球队仅管理者（或院内分队本院主办方）可见。
+    .filter(team => team.status === TEAM_STATUS.ACTIVE || canManageTeamHere(team) || team.captainId === ctx.actorId)
     .filter(team => !keyword || String(team.name || '').toLowerCase().includes(keyword))
     .map(team => {
       const rowsOfTeam = byTeam.get(team._id) || [];
       const membership = rowsOfTeam.find(row => row.userId === ctx.actorId);
       const memberCount = rowsOfTeam.filter(row => row.status === TEAM_MEMBER_STATUS.ACTIVE).length;
-      return teamView(team, { dir, actorId: ctx.actorId, manage, membership, memberCount });
+      return teamView(team, { dir, actorId: ctx.actorId, manage: canManageTeamHere(team), membership, memberCount });
     })
     .filter(view => !mineOnly || view.isMine || view.isCaptain)
     .sort((a, b) => String(a.name).localeCompare(String(b.name), 'zh-Hans-CN'));
@@ -352,6 +357,9 @@ async function listTeams(payload = {}, ctx) {
     total,
     hasMore: offset + realCount < total,
     nextOffset: offset + realCount,
+    myCollegeId: (ctx.schoolMember && ctx.schoolMember.collegeId) || '',
+    myCollegeName: dir.actorCollege || '',
+    canManageCollegeUnit: Boolean(hostCollegeId),
     message: '',
   });
 }

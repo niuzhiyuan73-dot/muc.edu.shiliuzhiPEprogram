@@ -829,6 +829,11 @@ async function withdrawMeetCollegeEntry(payload = {}, ctx) {
     if (resolved.collegeId !== entry.collegeId) return refused('只能撤回本学院的名单');
 
     const meet = fresh.meet;
+    if (isCollegeMeet(meet) && (entry.selfRegistered || meetRegistrationModeOf(meet) !== MEET_REGISTRATION_MODE.COLLEGE_LEAD)) {
+      if (!canManageMeet(fresh)) {
+        return refused('只有主办学院办赛管理员或校级管理员可以撤回自助报名名单');
+      }
+    }
     const window = registrationWindow(meet, fresh.now);
     if (!window.open) return refused('当前不在报名时间内');
 
@@ -1098,6 +1103,9 @@ async function submitMeetSelfEntry(payload = {}, ctx) {
     }
 
     const expected = event.doc.entryForm === 'single' ? 1 : Number(event.doc.members || 0);
+    if (event.doc.entryForm !== 'single' && userIds.some((id) => id !== fresh.actorId) && !canManageMeet(fresh)) {
+      return refused('多人/接力项目为避免未经同意占用队友名额，请由本院体育部长或办赛管理员统一提交名单');
+    }
     if (expected > 0 && userIds.length !== expected) {
       return refused(`该项目每组需 ${expected} 人，当前选了 ${userIds.length} 人`);
     }
