@@ -306,13 +306,22 @@ async function listTeamEvents(payload = {}, ctx) {
     const page = await repo.teamEvents.homeSummary({ limit: payload.limit });
     return ok({ ok: true, totalAll: page.totalAll, matchTotal: page.matchTotal,
       hasMore: page.hasMore, canManage: manage, message: '',
-      events: page.events.map(event => ({ eventId: event._id, eventKind: 'team',
-        title: event.name || '', status: event.status,
-        statusLabel: TEAM_EVENT_STATUS_LABEL[event.status] || '',
-        startTime: event.startTime || '', location: event.location || '',
-        isSignup: event.status === TEAM_EVENT_STATUS.REGISTRATION,
-        isOngoing: [TEAM_EVENT_STATUS.LOCKED, TEAM_EVENT_STATUS.SCHEDULED, TEAM_EVENT_STATUS.RUNNING].includes(event.status),
-      })),
+      events: page.events
+        .filter(event => canViewHostedEvent(ctx, event))
+        .map(event => {
+          const isCollegeHost = event.hostScope === EVENT_HOST_SCOPE.COLLEGE;
+          return {
+            eventId: event._id, eventKind: 'team',
+            title: event.name || '', status: event.status,
+            statusLabel: TEAM_EVENT_STATUS_LABEL[event.status] || '',
+            startTime: event.startTime || '', location: event.location || '',
+            isSignup: event.status === TEAM_EVENT_STATUS.REGISTRATION,
+            isOngoing: [TEAM_EVENT_STATUS.LOCKED, TEAM_EVENT_STATUS.SCHEDULED, TEAM_EVENT_STATUS.RUNNING].includes(event.status),
+            hostScope: isCollegeHost ? EVENT_HOST_SCOPE.COLLEGE : EVENT_HOST_SCOPE.SCHOOL,
+            hostCollegeId: isCollegeHost ? (event.hostCollegeId || '') : '',
+            hostCollegeName: isCollegeHost ? (event.hostCollegeName || '') : '',
+          };
+        }),
     });
   }
   // 【2026-10-26 第六轮 D】原来还在这里 buildDirectory：整个函数只用它的

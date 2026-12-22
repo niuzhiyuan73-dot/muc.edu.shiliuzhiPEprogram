@@ -154,11 +154,6 @@ function isActiveCollegeDirector(ctx, leadDoc, collegeId) {
     && leadDoc.userId === ctx.actorId;
 }
 
-/** 能不能管理该学院的协管名单：校级管理员及以上，或本院在任学院体育部长。 */
-function canManageCollegeAssistants(ctx, leadDoc, collegeId) {
-  return canManageMeet(ctx) || isActiveCollegeDirector(ctx, leadDoc, collegeId);
-}
-
 /** 能不能发起/管理该学院的院级运动会：校级管理员及以上，或持有 college_host 的本院部长/协管。 */
 function canHostCollegeMeet(ctx, leadDoc, collegeId) {
   if (meetReadable(ctx) && (isPlatformAdminCtx(ctx) || isSchoolAdminCtx(ctx))) return true;
@@ -241,7 +236,6 @@ module.exports = {
   isActiveCollegeLead,
   isActiveMeetLead,
   isActiveCollegeDirector,
-  canManageCollegeAssistants,
   canHostCollegeMeet,
   isChiefJudge,
   canLeadCollegeMeet,

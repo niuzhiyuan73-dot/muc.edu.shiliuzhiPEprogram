@@ -104,6 +104,12 @@ function decodeCursor(cursor, key, sources, now) {
   return { asOf: value.asOf, positions };
 }
 const target = (kind, row, extra = {}) => ({ kind, association: row.association || '', ...extra });
+function levelMetaOf(isCollege, collegeName = '') {
+  return {
+    hostScope: isCollege ? 'college' : 'school',
+    levelTag: isCollege ? (collegeName ? `院级 · ${collegeName}` : '院级') : '校级',
+  };
+}
 function baseItem(source, row, section, auth, ctx) {
   const event = row.hubEvent, match = row.hubMatch || row;
   const item = { key: `${source}:${row.__hubId}`, title: '', subtitle: '', time: row.__hubTime,
@@ -122,6 +128,11 @@ function baseItem(source, row, section, auth, ctx) {
     item.state = source === 'personalResult' ? '已确认' : row.__hubTime === '' ? '进行中' : '已排期';
     item.proof = source === 'personalResult' ? (row.outcome === 'forfeit' ? '已确认弃权判定' : '已确认比分') : '';
     item.target = target('personal_match', row, { id: row._id });
+    if (event || row.hostScope === 'college') {
+      Object.assign(item, levelMetaOf((event?.hostScope || row.hostScope) === 'college', event?.hostCollegeName || row.hostCollegeName || ''));
+    } else if (row.hubCollegeEvent) {
+      Object.assign(item, levelMetaOf(false));
+    }
     if (source === 'confirmScore') {
       if (needsScore(row) || !canConfirm(row, auth.userId, { role: auth.roles[row.association], isMock: ctx.isMock === true })) return null;
       item.state = '待确认比分'; item.target = target('confirm_score', row, { id: row._id, revision: row.revision });
@@ -137,6 +148,7 @@ function baseItem(source, row, section, auth, ctx) {
     if (published) item.roles = ['报告收录'];
     item.target = target(match.sportFormat === 'football11' ? 'football_match' : 'team_event', row,
       { id: match.sportFormat === 'football11' ? match._id : match.eventId, matchId: match._id });
+    Object.assign(item, levelMetaOf(event?.hostScope === 'college', event?.hostCollegeName || ''));
   } else if (['meetSchedule', 'meetJudge', 'judgeDraft', 'meetResult'].includes(source)) {
     const slot = row.hubSession;
     item.key = source === 'meetResult' ? `passport:meet:${meetResultRowKey(row.publicationKey, row.entryKey)}` : source === 'judgeDraft' ? `tasks:judge:${row._id}` : `schedule:meet:${slot._id}`;
@@ -155,12 +167,14 @@ function baseItem(source, row, section, auth, ctx) {
     item.rank = source === 'meetResult' && Number.isInteger(row.rank) && row.rank > 0 ? row.rank : null;
     item.honor = Boolean(item.rank && item.rank <= 3 && row.hubPublication.official !== false);
     item.target = { kind: source === 'meetJudge' || source === 'judgeDraft' ? 'meet_score' : 'meet_detail', meetId: row.meetId, ...(source === 'meetResult' ? { schoolId: row.schoolId } : {}), sessionKey: slot?._id || row.sessionKey || '', eventKey: row.eventKey };
+    Object.assign(item, levelMetaOf(row.hubMeet?.level === 'college', row.hubMeet?.hostCollegeName || ''));
   } else if (source === 'personalHonor') {
     const result = (row.results || []).find(record => record.userId === auth.userId);
     if (!result || !Number.isInteger(Number(result.placement)) || Number(result.placement) < 1) return null;
     item.title = row.title || '个人赛事'; item.rank = Number(result.placement); item.honor = item.rank <= 3;
     item.state = '赛事已结束'; item.proof = '已发布个人名次'; item.roles = ['参赛'];
     item.target = target('personal_event', row, { id: row._id });
+    Object.assign(item, levelMetaOf(row.hostScope === 'college', row.hostCollegeName || ''));
   } else if (['individualWaiting', 'collegeWaiting', 'teamWaiting', 'collegeExperience', 'teamExperience', 'collegeReturned', 'teamReturned'].includes(source)) {
     item.title = event?.title || event?.name || '赛事报名';
     const college = source.startsWith('college');
@@ -172,6 +186,7 @@ function baseItem(source, row, section, auth, ctx) {
     item.target = target(college ? source === 'collegeReturned' ? 'college_entry' : 'college_event' : source === 'individualWaiting' ? 'personal_event' : 'team_event', row,
       { id: eventId, collegeId: row.collegeId || '' });
     if (section === 'passport') item.subtitle = '报名名单记录，未据此推定实际出场';
+    Object.assign(item, college ? levelMetaOf(false) : levelMetaOf(event?.hostScope === 'college', event?.hostCollegeName || ''));
   } else if (source === 'membershipReview') {
     item.title = row.transferFrom ? '转校申请待审核' : '入会申请待审核'; item.roles = ['学校审核'];
     item.state = '待处理'; item.target = { kind: 'school_identity' };

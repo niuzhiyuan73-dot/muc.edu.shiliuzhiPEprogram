@@ -52,6 +52,11 @@ Page({
     return wx.navigateTo({ url: '/packageCollege/cup-home/cup-home' });
   },
 
+  /** 学院体育聚合入口：院级运动会与院级比赛统一浏览与发起 */
+  onChooseCollegeHub() {
+    return wx.navigateTo({ url: '/packageCollege/college-hub/college-hub' });
+  },
+
   /**
    * 返回 Promise 是有意为之：小程序不关心返回值，
    * 但测试需要一个句柄等首屏加载完（见 tests/page.test.js）。

@@ -193,11 +193,13 @@ function queryPlan(source, auth, query = {}) {
   ] }]);
   const fields = ['_id', 'schoolId', 'association', 'eventId', 'collegeEventId', 'tieId', 'collegeId', 'teamId', 'teamA', 'teamB',
     'title', 'matchTime', 'location', 'winner', 'scoreA', 'scoreB', 'status', 'outcome', 'referee', 'refereeId', 'recorderId', 'recorder',
+    'hostScope', 'hostCollegeId', 'hostCollegeName',
     'revision', 'sportFormat', 'meetId', 'eventKey', 'sessionKey', 'rank', 'entryKey', 'publicationKey', 'version', 'reason', 'transferFrom', 'results', '__hubTime', '__hubId',
-    ...['title', 'name', 'location', 'rounds'].map(field => `hubEvent.${field}`), 'hubCollegeEvent.title', 'hubCollegeEvent.location',
+    ...['title', 'name', 'location', 'rounds', 'hostScope', 'hostCollegeId', 'hostCollegeName'].map(field => `hubEvent.${field}`), 'hubCollegeEvent.title', 'hubCollegeEvent.location',
     ...['_id', 'eventId', 'teamA', 'teamB', 'matchTime', 'location', 'status', 'sportFormat', 'refereeId', 'recorderId'].map(field => `hubMatch.${field}`),
     ...['_id', 'venue', 'roundLabel', 'round', 'index', 'status'].map(field => `hubSession.${field}`),
-    'hubMeet.name', 'hubMeet.location', 'hubPublication.official', 'hubPublication.roundLabel', 'hubPublication.schoolName', 'hubEntry.reason', 'hubEntry.eventId'];
+    'hubMeet.name', 'hubMeet.location', 'hubMeet.level', 'hubMeet.hostCollegeId', 'hubMeet.hostCollegeName',
+    'hubPublication.official', 'hubPublication.roundLabel', 'hubPublication.schoolName', 'hubEntry.reason', 'hubEntry.eventId'];
   const projectSpec = Object.fromEntries(fields.map(field => [field, 1]));
   // 先裁剪字段再排序去重，避免把大嵌套文档（roster/published 等）拖进 $group 内存缓冲区。
   // 两段 sort 各有职责：前一段保证 $first 取到该 __hubId 的最新一行，后一段恢复

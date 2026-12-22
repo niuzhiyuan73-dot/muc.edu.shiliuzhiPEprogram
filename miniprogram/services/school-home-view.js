@@ -105,6 +105,10 @@ function eventRow(event, assoc) {
     association: assoc.id,
     associationName: assoc.shortName,
     associationGlyph: assoc.logoGlyph,
+    hostScope: event.hostScope === 'college' ? 'college' : 'school',
+    hostCollegeId: event.hostScope === 'college' ? (event.hostCollegeId || '') : '',
+    hostCollegeName: event.hostScope === 'college' ? (event.hostCollegeName || '') : '',
+    isCollegeHost: event.hostScope === 'college',
   };
 }
 

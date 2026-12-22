@@ -67,6 +67,8 @@ function careerMilestonesOf(items, limit = 8) {
       detail: Number(item.rank) > 0 ? `第 ${item.rank} 名` : item.proof || '',
       proof: item.proof || '',
       honor: Boolean(item.honor),
+      hostScope: item.hostScope || '',
+      levelTag: item.levelTag || '',
     };
   });
 }

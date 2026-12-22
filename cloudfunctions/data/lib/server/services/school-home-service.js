@@ -16,8 +16,10 @@ const { schoolEventSignupKey, scopeKey } = require('../../shared/utils/school.js
 const {
   ANNOUNCEMENT_STATUS, EVENT_STATUS, EVENT_STATUS_LABEL,
   COLLEGE_EVENT_STATUS, COLLEGE_EVENT_STATUS_LABEL, EVENT_FORMAT,
+  EVENT_HOST_SCOPE, EVENT_VISIBILITY,
   TEAM_EVENT_STATUS, TEAM_EVENT_STATUS_LABEL, SIGNUP_STATUS,
 } = require('../../shared/utils/constants.js');
+const { isPlatformAdminCtx, isLocalActiveMember, isActiveCollegeHost } = require('./school-permission.js');
 
 const ok = data => ({ ok: true, data });
 
@@ -73,6 +75,29 @@ function isIndividualEventDoc(doc) {
 
 function isCollegeEventDoc(doc) {
   return Boolean(doc && doc.title && typeof doc.status === 'number');
+}
+
+function canViewHomeHostedEvent(ctx, doc) {
+  if (!doc || doc.hostScope !== EVENT_HOST_SCOPE.COLLEGE || doc.visibility !== EVENT_VISIBILITY.COLLEGE_ONLY) {
+    return true;
+  }
+  if (isPlatformAdminCtx(ctx)) return true;
+  if (!isLocalActiveMember(ctx)) return false;
+  const isSchoolAdmin = Boolean(
+    ctx.schoolRole && ctx.schoolRole.kind !== 'transfer'
+    && ctx.schoolRole.status === 'active' && ctx.schoolRole.role === 'admin',
+  );
+  if (isSchoolAdmin || isActiveCollegeHost(ctx, doc.hostCollegeId)) return true;
+  return Boolean(ctx.schoolMember && ctx.schoolMember.collegeId === doc.hostCollegeId);
+}
+
+function hostMetaOf(doc) {
+  const isCollege = Boolean(doc && doc.hostScope === EVENT_HOST_SCOPE.COLLEGE);
+  return {
+    hostScope: isCollege ? EVENT_HOST_SCOPE.COLLEGE : EVENT_HOST_SCOPE.SCHOOL,
+    hostCollegeId: isCollege ? (doc.hostCollegeId || '') : '',
+    hostCollegeName: isCollege ? (doc.hostCollegeName || '') : '',
+  };
 }
 
 function emptyResponse() {
@@ -191,24 +216,27 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
     try {
       if (assoc.sportType === 'team') {
         const page = await scoped.teamEvents.homeSummary({ limit: eventFetchLimit });
-        const events = (page.events || []).map(event => ({
-          eventId: event._id,
-          eventKind: 'team',
-          association: assoc.id,
-          title: event.name || '',
-          status: event.status,
-          statusLabel: TEAM_EVENT_STATUS_LABEL[event.status] || '',
-          startTime: event.startTime || '',
-          location: event.location || '',
-          isSignup: event.status === TEAM_EVENT_STATUS.REGISTRATION,
-          isOngoing: [
-            TEAM_EVENT_STATUS.LOCKED,
-            TEAM_EVENT_STATUS.SCHEDULED,
-            TEAM_EVENT_STATUS.RUNNING,
-          ].includes(event.status),
-          quotaText: '',
-          mySignup: null,
-        }));
+        const events = (page.events || [])
+          .filter(event => canViewHomeHostedEvent(ctx, event))
+          .map(event => ({
+            eventId: event._id,
+            eventKind: 'team',
+            association: assoc.id,
+            title: event.name || '',
+            status: event.status,
+            statusLabel: TEAM_EVENT_STATUS_LABEL[event.status] || '',
+            startTime: event.startTime || '',
+            location: event.location || '',
+            isSignup: event.status === TEAM_EVENT_STATUS.REGISTRATION,
+            isOngoing: [
+              TEAM_EVENT_STATUS.LOCKED,
+              TEAM_EVENT_STATUS.SCHEDULED,
+              TEAM_EVENT_STATUS.RUNNING,
+            ].includes(event.status),
+            quotaText: '',
+            mySignup: null,
+            ...hostMetaOf(event),
+          }));
         return {
           ok: true,
           events,
@@ -284,7 +312,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
           : Promise.resolve({ rows: [] }),
       ]);
       // 学院赛日程这里只取 rows 做「排名型学院赛」筛选，total / totalAll 都无人消费。
-      const docs = (eventPage.rows || []).filter(isIndividualEventDoc);
+      const docs = (eventPage.rows || []).filter(isIndividualEventDoc).filter(doc => canViewHomeHostedEvent(ctx, doc));
       const events = docs.map(doc => ({
         eventId: doc._id,
         eventKind: 'individual',
@@ -297,6 +325,7 @@ async function getSchoolHomeSummary(payload = {}, ctx) {
         location: doc.location || '',
         quotaText: quotaTextOf(doc),
         mySignup: null,
+        ...hostMetaOf(doc),
       }));
       const rankingOnlyDocs = ((collegePage && collegePage.rows) || [])
         .filter(doc => isCollegeEventDoc(doc) && doc.format === EVENT_FORMAT.RANKING_ONLY);

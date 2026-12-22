@@ -18,7 +18,7 @@
           <view class="career-year">{{item.year}}</view>
           <view class="career-dot"></view>
           <view class="career-card">
-            <view class="career-project">{{item.projectName}}</view>
+            <view class="career-project">{{item.projectName}}<text wx:if="{{item.levelTag}}" class="tag {{item.hostScope === 'college' ? 'tag-warning' : 'tag-gray'}}">{{item.levelTag}}</text></view>
             <view class="career-card-title">{{item.title}}</view>
             <view wx:if="{{item.detail}}" class="career-detail">{{item.detail}}</view>
             <view wx:if="{{item.proof}}" class="career-proof">✓ {{item.proof}}</view>
@@ -36,7 +36,7 @@
     <view wx:if="{{updating}}" class="experience-update">正在核对最新状态…</view>
     <view wx:if="{{!items.length}}" class="empty-state"><view class="empty-state-text">{{hasMore ? '本批没有可展示项，可继续查询' : tab === 'passport' ? '暂未收录已验证的运动记录' : tab === 'tasks' ? '当前没有可处理的待办' : '当前没有已排期或待排期的安排'}}</view></view>
     <view wx:for="{{items}}" wx:key="key" class="sports-record {{item.honor ? 'has-honor' : ''}}" data-key="{{item.key}}" bindtap="onOpen">
-      <view class="sports-record-top"><text class="sports-project-name">{{item.projectName}}</text><text class="sports-state">{{item.state}}</text></view>
+      <view class="sports-record-top"><text class="sports-project-name">{{item.projectName}}</text><text wx:if="{{item.levelTag}}" class="tag {{item.hostScope === 'college' ? 'tag-warning' : 'tag-gray'}}">{{item.levelTag}}</text><text class="sports-state">{{item.state}}</text></view>
       <view class="sports-record-title">{{item.title}}</view>
       <view wx:if="{{item.opponents}}" class="sports-opponents">{{item.opponents}}</view>
       <view wx:if="{{item.scoreText}}" class="sports-score">{{item.scoreText}}</view>

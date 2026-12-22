@@ -37,6 +37,12 @@
           <view class="assoc-item-name">石榴籽杯</view>
           <view class="assoc-item-sport">学院赛</view>
         </view>
+
+        <view class="assoc-item assoc-item-college-hub" data-kind="college-hub" bindtap="onChooseCollegeHub">
+          <view class="assoc-item-icon"><text>🏫</text></view>
+          <view class="assoc-item-name">学院体育</view>
+          <view class="assoc-item-sport">院级活动</view>
+        </view>
       </view>
     </view>
 

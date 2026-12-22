@@ -1,0 +1,101 @@
+<view class="page-container college-hub {{themeClass}}" style="{{themeStyle}}">
+  <view class="hub-header">
+    <view class="hub-title">学院体育</view>
+    <view class="hub-subtitle">院级运动会与院级比赛统一入口{{myCollegeName ? ' · ' + myCollegeName : ''}}</view>
+  </view>
+
+  <view class="hub-scope-bar">
+    <button
+      wx:if="{{myCollegeId}}"
+      class="hub-scope-btn {{scopeMode === 'mine' ? 'is-active' : ''}}"
+      data-scope="mine"
+      bindtap="onSwitchScope"
+    >本院活动</button>
+    <button
+      class="hub-scope-btn {{scopeMode === 'all' ? 'is-active' : ''}}"
+      data-scope="all"
+      bindtap="onSwitchScope"
+    >全校院级</button>
+  </view>
+
+  <view wx:if="{{loading}}" class="loading">正在加载…</view>
+  <view wx:elif="{{error}}" class="empty-state">
+    <view class="empty-state-text">{{error}}</view>
+    <button class="btn btn-outline" bindtap="refresh">重新加载</button>
+  </view>
+
+  <block wx:else>
+    <!-- 院级运动会 -->
+    <view class="hub-section card">
+      <view class="hub-section-head">
+        <view class="hub-section-title">院级运动会</view>
+        <view wx:if="{{canCreateMeet}}" class="hub-action" bindtap="onCreateMeet">＋ 发起</view>
+      </view>
+      <view wx:if="{{!meets.length}}" class="hub-empty">暂无院级运动会</view>
+      <view
+        wx:for="{{meets}}"
+        wx:key="meetId"
+        class="hub-item"
+        data-meet-id="{{item.meetId}}"
+        bindtap="onOpenMeet"
+      >
+        <view class="hub-item-main">
+          <view class="hub-item-title">
+            <text>{{item.name}}</text>
+            <text class="tag tag-warning">院级{{item.hostCollegeName ? ' · ' + item.hostCollegeName : ''}}</text>
+          </view>
+          <view class="hub-item-meta">{{item.startDate || '日期待定'}}<text wx:if="{{item.location}}"> · {{item.location}}</text></view>
+        </view>
+        <text class="hub-arrow">›</text>
+      </view>
+    </view>
+
+    <!-- 院级比赛 -->
+    <view class="hub-section card">
+      <view class="hub-section-head">
+        <view class="hub-section-title">院级比赛</view>
+        <view wx:if="{{canCreateEvent}}" class="hub-action" bindtap="onCreateEvent">＋ 发起</view>
+      </view>
+
+      <scroll-view class="hub-projects" scroll-x enable-flex>
+        <view class="hub-projects-track">
+          <view
+            wx:for="{{projects}}"
+            wx:key="id"
+            class="hub-project {{item.id === projectId ? 'is-active' : ''}}"
+            data-id="{{item.id}}"
+            bindtap="onPickProject"
+          >
+            <text class="hub-project-glyph">{{item.glyph}}</text>
+            <text>{{item.name}}</text>
+          </view>
+        </view>
+      </scroll-view>
+
+      <view wx:if="{{eventsLoading}}" class="hub-empty">正在切换项目…</view>
+      <view wx:elif="{{!events.length}}" class="hub-empty">该项目暂无院级比赛</view>
+      <view
+        wx:for="{{events}}"
+        wx:key="id"
+        class="hub-item"
+        data-event-id="{{item.id}}"
+        data-team="{{item.isTeam ? 1 : 0}}"
+        bindtap="onOpenEvent"
+      >
+        <view class="hub-item-main">
+          <view class="hub-item-title">
+            <text>{{item.title}}</text>
+            <text class="tag tag-warning">院级{{item.hostCollegeName ? ' · ' + item.hostCollegeName : ''}}</text>
+            <text wx:if="{{item.rated === false}}" class="tag tag-gray">不计分</text>
+          </view>
+          <view class="hub-item-meta">
+            <text wx:if="{{item.statusLabel}}">{{item.statusLabel}}</text>
+            <text wx:if="{{item.location}}"> · {{item.location}}</text>
+            <text wx:if="{{item.entryText}}"> · {{item.entryText}}</text>
+          </view>
+        </view>
+        <text class="hub-arrow">›</text>
+      </view>
+    </view>
+  </block>
+</view>
