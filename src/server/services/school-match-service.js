@@ -36,6 +36,7 @@ const {
   canReadAssociationSpace, canManageAssociationSpace, canParticipateInAssociation,
   personalScoreBlocker, scoringModeBlocker,
 } = require('./association-space-permission.js');
+const { isActiveCollegeHost } = require('./school-permission.js');
 // 角色 / 名单的推导收在 school-actor，两套栈只有一份口径。
 const {
   legacyRoleOf, buildDirectory, recordOptions, recordDirOf, recordDirOfUsers, EMPTY_RECORD_DIR,
@@ -48,7 +49,7 @@ const { maskPublicNickName } = require('../../shared/utils/privacy-mask.js');
 const {
   MATCH_TYPE, MATCH_TYPE_LABEL,
   MATCH_STATUS, MATCH_STATUS_LABEL, MATCH_COMPETITION, MATCH_OUTCOME,
-  EVENT_STATUS, COLLEGE_EVENT_STATUS, ROLE,
+  EVENT_STATUS, COLLEGE_EVENT_STATUS, EVENT_HOST_SCOPE, ROLE,
 } = require('../../shared/utils/constants.js');
 const {
   canRecordScore, canConfirm, canConfirmIdentity, canAssignReferee, canForfeit, needsScore,
@@ -276,7 +277,7 @@ function matchSummary(doc, ctx, dir) {
     canConfirm: canScore && canConfirm(doc, self, { isMock: ctx.isMock === true, role: options.role }),
     // 撤销已随 Elo 逐场结算改造取消：比赛一经确认即为最终结算，无撤销入口
     canForfeit: supportsScores && canForfeit(doc, self, self, { role: options.role }),
-    canAssignReferee: canManageAssociationSpace(ctx) && canAssignReferee(doc),
+    canAssignReferee: (canManageAssociationSpace(ctx) || isMatchCollegeHost(ctx, doc)) && canAssignReferee(doc),
     // 结算快照（已结算的计分/不计分比赛才有）：前端「已计分/不计分原因」展示用
     settlement: doc.settlement || null,
     revision: Number(doc.revision || 1),
@@ -809,6 +810,10 @@ async function rejectSchoolMatch(payload = {}, ctx) {
  * 【spec.precondition】留给个别动作的事务内复查，返回非空字符串即拒绝；
  * 放在权限判定之后，先答复「你有没有资格」再谈「做不做得动」。
  */
+const isMatchCollegeHost = (ctx, doc) => Boolean(
+  doc && doc.hostScope === EVENT_HOST_SCOPE.COLLEGE && doc.hostCollegeId && isActiveCollegeHost(ctx, doc.hostCollegeId),
+);
+
 async function transition(payload, ctx, spec) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (typeof payload.matchId !== 'string' || !payload.matchId) return ok(refused('缺少比赛编号'));
@@ -826,6 +831,7 @@ async function transition(payload, ctx, spec) {
     if (!isMatchDoc(doc) || !belongsToSchoolScope(doc, fresh)) return refused('找不到这场比赛');
     // mock 放宽只影响演示：isMock 由 mock 端打在 ctx 上，这里原样带进事务
     const allowOptions = { isMock: ctx.isMock === true, ...recordOptions(fresh, dir) };
+    if (isMatchCollegeHost(fresh, doc)) allowOptions.role = ROLE.ADMIN;
     if (!spec.allow(doc, allowOptions)) return refused(spec.message);
     const scoreBlock = spec.settle && personalScoreBlocker(fresh);
     if (scoreBlock) return refused(scoreBlock);
@@ -902,7 +908,8 @@ async function forfeitSchoolMatch(payload = {}, ctx) {
     if (scoreBlock) return refused(scoreBlock);
     const doc = await tx.matches.getById(payload.matchId);
     if (!isMatchDoc(doc) || !belongsToSchoolScope(doc, fresh)) return refused('找不到这场比赛');
-    if (!canForfeit(doc, forfeitBy, fresh.actorId, { role: recordOptions(fresh, dir).role })) {
+    const forfeitRole = isMatchCollegeHost(fresh, doc) ? ROLE.ADMIN : recordOptions(fresh, dir).role;
+    if (!canForfeit(doc, forfeitBy, fresh.actorId, { role: forfeitRole })) {
       return refused('你无权记录这次弃权');
     }
     // 弃权同样会改变签表和等级分，必须在赛事进行中。
@@ -929,17 +936,17 @@ async function forfeitSchoolMatch(payload = {}, ctx) {
 async function assignSchoolMatchReferee(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (typeof payload.matchId !== 'string' || !payload.matchId) return ok(refused('缺少比赛编号'));
-  // 指派裁判仅管理员：0-IO 快拒，不再事务外点读比赛与学院关系。
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有管理员可以指派裁判'));
+  // 指派裁判仅协会管理员或主办院级赛事的 college_host 部长/协管：0-IO 快拒
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有管理员可以指派裁判'));
 
   const refereeId = String(payload.refereeId || '').trim();
   const dir = EMPTY_RECORD_DIR;
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
-    // 指派裁判是管理动作：事务内按最新身份重判（请求期间被撤权不予放行，F1/F2 同类）
-    if (!canManageAssociationSpace(fresh)) return refused('只有管理员可以指派裁判');
     const doc = await tx.matches.getById(payload.matchId);
     if (!isMatchDoc(doc) || !belongsToSchoolScope(doc, fresh)) return refused('找不到这场比赛');
+    // 指派裁判是管理动作：事务内按最新身份重判（请求期间被撤权不予放行，F1/F2 同类）
+    if (!canManageAssociationSpace(fresh) && !isMatchCollegeHost(fresh, doc)) return refused('只有管理员可以指派裁判');
     if (!canAssignReferee(doc)) return refused('这场比赛已生效或已作废，不能再改派裁判');
 
     if (refereeId) {

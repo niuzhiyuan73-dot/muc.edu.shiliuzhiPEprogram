@@ -295,7 +295,20 @@ const SETTLEMENT_STATUS = {
 const EXCLUSION_REASON = {
   FORFEIT: 'forfeit', // 弃权（D41：对阵照常推进，但不产生等级分）
   COLLEGE_DOUBLES: 'college_doubles', // 学院赛双打只汇总大场（D25）
+  UNRATED_EVENT: 'unrated_event', // 院级或显式不计分赛事（不计 Elo 等级分）
 };
+
+/** 赛事主办级别：校级协会赛事（默认） / 院级赛事（不计 Elo 与赛季积分）。 */
+const EVENT_HOST_SCOPE = Object.freeze({
+  SCHOOL: 'school',
+  COLLEGE: 'college',
+});
+
+/** 赛事可见范围：全校可见（默认） / 仅主办学院可见。 */
+const EVENT_VISIBILITY = Object.freeze({
+  SCHOOL: 'school',
+  COLLEGE_ONLY: 'college_only',
+});
 
 /** 结算算法版本：快照与评级表都带它，将来调参可解释「这批数据是哪套规则算的」。 */
 const ALGORITHM_VERSION = 'elo-v2';
@@ -1164,11 +1177,13 @@ const TEAM_STATUS_LABEL = {
 const TEAM_TYPE = {
   FREE: 'free', // 自由球队（缺省）
   COLLEGE: 'college', // 学院代表队：系统预置，队员由学院负责人挑选
+  COLLEGE_UNIT: 'college_unit', // 院内分队：院级团队赛使用，归属某个学院
 };
 
 const TEAM_TYPE_LABEL = {
   [TEAM_TYPE.FREE]: '球队',
   [TEAM_TYPE.COLLEGE]: '学院队',
+  [TEAM_TYPE.COLLEGE_UNIT]: '院内分队',
 };
 
 /** 队员状态。入队申请与被移出都留痕，不物理删除。 */
@@ -1466,6 +1481,8 @@ module.exports = {
   TEAM_STATUS_LABEL,
   TEAM_TYPE,
   TEAM_TYPE_LABEL,
+  EVENT_HOST_SCOPE,
+  EVENT_VISIBILITY,
   TEAM_MEMBER_STATUS,
   TEAM_MEMBER_STATUS_LABEL,
   TEAM_EVENT_STATUS,

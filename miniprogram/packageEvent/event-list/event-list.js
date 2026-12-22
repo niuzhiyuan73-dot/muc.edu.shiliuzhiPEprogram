@@ -316,6 +316,12 @@ Page({
 
   /** 管理员发布赛事。无发布权时按钮根本不会渲染出来 */
   onOpenPublish() {
+    const view = this.data.view || {};
+    if (!view.canPublish && view.canPublishCollege) {
+      const collegeId = encodeURIComponent(view.canHostCollegeId || '');
+      wx.navigateTo({ url: `/packageEvent/event-edit/event-edit?hostScope=college&hostCollegeId=${collegeId}` });
+      return;
+    }
     wx.navigateTo({ url: '/packageEvent/event-edit/event-edit' });
   },
 

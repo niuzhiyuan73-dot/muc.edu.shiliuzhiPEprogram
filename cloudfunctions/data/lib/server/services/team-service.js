@@ -29,8 +29,8 @@ const { canManageAssociationSpace, canParticipateInAssociation, canReadAssociati
 const { buildDirectory, buildCollegeDirectory } = require('./school-actor.js');
 const { buildSchoolContext } = require('./school-context.js');
 const { checkUgcContent } = require('./ugc-safety.js');
-const { canSchoolAction, isActiveCupCollegeLead } = require('./school-permission.js');
-const { teamKey, teamMemberKey, collegeTeamKey, schoolMemberKey, schoolMembershipKey, schoolKey } = require('../../shared/utils/school.js');
+const { canSchoolAction, isActiveCupCollegeLead, isActiveCollegeHost } = require('./school-permission.js');
+const { teamKey, teamMemberKey, collegeTeamKey, collegeKey, schoolMemberKey, schoolMembershipKey, schoolKey } = require('../../shared/utils/school.js');
 const {
   TEAM_STATUS, TEAM_STATUS_LABEL, TEAM_TYPE, TEAM_TYPE_LABEL,
   TEAM_MEMBER_STATUS, TEAM_MEMBER_STATUS_LABEL,
@@ -187,10 +187,15 @@ async function resolveCollegeTeam(teamId, ctx, readyDir) {
   return { ok: true, team, dir };
 }
 
-/** 队长或协会管理者；院队没有队长，管理权看学院角色 */
+const isCollegeUnitTeam = (team) => Boolean(team && team.type === TEAM_TYPE.COLLEGE_UNIT);
+
+/** 队长或协会管理者；院队没有队长，管理权看学院角色；院内分队允许本院 college_host 管理 */
 function canManageTeam(ctx, team, actorId) {
   if (!team) return false;
   if (isCollegeTeam(team)) return canManageCollegeTeam(ctx, team) || canManageAssociationSpace(ctx);
+  if (isCollegeUnitTeam(team)) {
+    return team.captainId === actorId || canManageAssociationSpace(ctx) || isActiveCollegeHost(ctx, team.collegeId);
+  }
   if (team.captainId === actorId) return true;
   return canManageAssociationSpace(ctx);
 }
@@ -199,6 +204,8 @@ function canManageTeam(ctx, team, actorId) {
 function teamView(team, { dir, actorId, manage, membership, memberCount }) {
   const active = isActiveMember(membership);
   const collegeTeam = isCollegeTeam(team);
+  const collegeUnitTeam = isCollegeUnitTeam(team);
+  const type = collegeTeam ? TEAM_TYPE.COLLEGE : (collegeUnitTeam ? TEAM_TYPE.COLLEGE_UNIT : TEAM_TYPE.FREE);
   return {
     teamId: team._id,
     name: team.name,
@@ -207,10 +214,11 @@ function teamView(team, { dir, actorId, manage, membership, memberCount }) {
     sport: team.sport || sportKeyOfCtx({ association: team.association, associationConfig: dir.associationConfig }) || 'basketball',
     college: team.college || '',
     collegeId: team.collegeId || '',
-    type: collegeTeam ? TEAM_TYPE.COLLEGE : TEAM_TYPE.FREE,
-    typeLabel: collegeTeam ? TEAM_TYPE_LABEL[TEAM_TYPE.COLLEGE] : TEAM_TYPE_LABEL[TEAM_TYPE.FREE],
+    type,
+    typeLabel: TEAM_TYPE_LABEL[type] || TEAM_TYPE_LABEL[TEAM_TYPE.FREE],
     /** 院队：系统预置，队员由学院负责人挑选，不能申请、不能转让、不能归档 */
     isCollegeTeam: collegeTeam,
+    isCollegeUnitTeam: collegeUnitTeam,
     status: team.status,
     statusLabel: TEAM_STATUS_LABEL[team.status] || team.status,
     captainId: team.captainId,
@@ -432,21 +440,50 @@ async function createTeamApplication(payload = {}, ctx) {
     return ok(refused('同协会已有同名球队，请换一个名字'));
   }
 
+  const teamType = payload.type === TEAM_TYPE.COLLEGE_UNIT ? TEAM_TYPE.COLLEGE_UNIT : TEAM_TYPE.FREE;
+  const isUnit = teamType === TEAM_TYPE.COLLEGE_UNIT;
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await buildSchoolContext({ repo: tx, actorId: ctx.actorId,
       scope: { schoolId: ctx.schoolId, association: ctx.association }, now: ctx.now });
     if (!canParticipateInAssociation(fresh)) return refused('只有本校在册会员可以操作');
 
+    let unitCollegeId = '';
+    let unitCollegeName = college;
+    let initialStatus = TEAM_STATUS.PENDING;
+    if (isUnit) {
+      const requested = String(payload.collegeId || '').trim();
+      const ownCollege = (fresh.schoolMember && fresh.schoolMember.collegeId) || '';
+      if (canManageAssociationSpace(fresh)) {
+        unitCollegeId = requested || ownCollege;
+      } else {
+        if (!ownCollege) return refused('请先完善学院归属');
+        if (requested && requested !== ownCollege) return refused('只能创建本学院的院内分队');
+        unitCollegeId = ownCollege;
+      }
+      if (!unitCollegeId) return refused('请选择所属学院');
+      const collegeDoc = await tx.colleges.getById(collegeKey(fresh.schoolId, unitCollegeId));
+      if (!collegeDoc || collegeDoc.schoolId !== fresh.schoolId || collegeDoc.status === 'inactive') {
+        return refused('所属学院不存在或已停用');
+      }
+      unitCollegeName = collegeDoc.name || unitCollegeId;
+      if (canManageAssociationSpace(fresh) || isActiveCollegeHost(fresh, unitCollegeId)) {
+        initialStatus = TEAM_STATUS.ACTIVE;
+      }
+    }
+
     // 事务内只写：先点读确认没有被并发请求抢先建出来（同编号重试的幂等）
     const again = await tx.teams.getById(teamId);
-    if (inScope(again, fresh)) return { ok: true, teamId, message: '' };
+    if (inScope(again, fresh)) return { ok: true, teamId, status: again.status, message: '' };
 
     const now = fresh.now;
     await tx.teams.set(teamId, {
       _id: teamId, schoolId: fresh.schoolId, association: fresh.association,
       sport: sportKeyOfCtx(fresh),
-      name: name.value, college,
-      captainId: fresh.actorId, status: TEAM_STATUS.PENDING,
+      type: teamType,
+      name: name.value,
+      college: unitCollegeName,
+      ...(isUnit ? { collegeId: unitCollegeId } : {}),
+      captainId: fresh.actorId, status: initialStatus,
       memberCount: 1, revision: 1, requestId: token,
       createdBy: fresh.actorId, createdAt: now, updatedAt: now,
     });
@@ -456,7 +493,7 @@ async function createTeamApplication(payload = {}, ctx) {
       teamId, userId: fresh.actorId, role: 'captain', status: TEAM_MEMBER_STATUS.ACTIVE,
       joinedAt: now, updatedAt: now,
     });
-    return { ok: true, teamId, message: '' };
+    return { ok: true, teamId, status: initialStatus, message: '' };
   });
   return ok(result);
 }
@@ -470,16 +507,16 @@ async function reviewTeamApplication(payload = {}, ctx) {
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
   if (typeof payload.teamId !== 'string' || !payload.teamId) return ok(refused('缺少球队编号'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以审核建队'));
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有协会负责人及以上可以审核建队'));
 
   const approve = payload.approve === true;
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await buildSchoolContext({ repo: tx, actorId: ctx.actorId,
       scope: { schoolId: ctx.schoolId, association: ctx.association }, now: ctx.now });
-    if (!canManageAssociationSpace(fresh)) return refused('当前已无审核建队权限');
-
     const team = await loadTeam(tx, fresh, payload.teamId);
     if (!team) return refused('球队不存在，或不在本协会');
+    const canReviewUnit = isCollegeUnitTeam(team) && isActiveCollegeHost(fresh, team.collegeId);
+    if (!canManageAssociationSpace(fresh) && !canReviewUnit) return refused('当前已无审核建队权限');
     if (team.status !== TEAM_STATUS.PENDING) return refused('这支球队不在待审核状态');
 
     const now = fresh.now;
@@ -512,6 +549,9 @@ async function applyToJoinTeam(payload = {}, ctx) {
     const team = await loadTeam(tx, fresh, payload.teamId);
     if (!team) return refused('球队不存在，或不在本协会');
     if (isCollegeTeam(team)) return refused('学院代表队由学院负责人挑选队员，不能自行申请');
+    if (isCollegeUnitTeam(team) && (!fresh.schoolMember || fresh.schoolMember.collegeId !== team.collegeId)) {
+      return refused('院内分队仅限本学院成员加入');
+    }
     if (team.status !== TEAM_STATUS.ACTIVE) return refused('这支球队当前不接受入队申请');
 
     const key = teamMemberKey(team._id, fresh.actorId);

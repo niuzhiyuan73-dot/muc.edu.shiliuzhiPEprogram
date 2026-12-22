@@ -46,6 +46,8 @@ const {
   DEFAULT_SEED_COUNT,
   DOUBLES_SEED_MODES,
   COURT_LIMITS,
+  EVENT_HOST_SCOPE,
+  EVENT_VISIBILITY,
   disciplineOptionsFor,
 } = require('../../shared/utils/constants.js');
 const {
@@ -226,9 +228,15 @@ Page(withFormExperience({
     groups: [],
     /** 已勾选的小组编号（发布时随单子提交） */
     selectedGroupIds: [],
+    /** 院级赛事主办归属 */
+    isCollegeHost: false,
+    hostScope: EVENT_HOST_SCOPE.SCHOOL,
+    hostCollegeId: '',
+    visibilityModes: ['校内公开可见', '仅主办学院可见'],
+    visibilityIndex: 0,
   },
 
-  async onLoad() {
+  async onLoad(options = {}) {
     this.setData({ isMock: isMockNow() });
     const scope = this.currentScope();
     this.scope = scope;
@@ -240,9 +248,31 @@ Page(withFormExperience({
       console.error('[event-edit] 读取学校身份失败', err);
     }
 
-    const allowed = Boolean(session && session.canManageAssociation);
-    const blockReason = (session && session.personalEventBlockReason) || this.describeBlock(allowed, session);
-    this.setData({ blockReason, themeClass: currentThemeClass() });
+    const canManage = Boolean(session && session.canManageAssociation);
+    const wantsCollegeHost = Boolean(options && options.hostScope === EVENT_HOST_SCOPE.COLLEGE);
+    let canPublishCollege = false;
+    let hostCollegeId = (options && options.hostCollegeId) ? String(options.hostCollegeId) : '';
+    if (!canManage || wantsCollegeHost) {
+      try {
+        const listRes = await space.forScope(scope).listSchoolEvents({ limit: 1 });
+        if (listRes && listRes.ok) {
+          canPublishCollege = Boolean(listRes.canPublishCollege);
+          if (!hostCollegeId && listRes.canHostCollegeId) hostCollegeId = listRes.canHostCollegeId;
+        }
+      } catch (err) {
+        console.error('[event-edit] 读取发布权限失败', err);
+      }
+    }
+    const isCollegeHost = wantsCollegeHost || (!canManage && canPublishCollege);
+    const allowed = canManage || (isCollegeHost && canPublishCollege);
+    const blockReason = (!isCollegeHost && session && session.personalEventBlockReason) || this.describeBlock(allowed, session);
+    this.setData({
+      blockReason,
+      themeClass: currentThemeClass(),
+      isCollegeHost,
+      hostScope: isCollegeHost ? EVENT_HOST_SCOPE.COLLEGE : EVENT_HOST_SCOPE.SCHOOL,
+      hostCollegeId: isCollegeHost ? hostCollegeId : '',
+    });
     if (blockReason) return;
 
     // 小组清单：发布页用来勾选报名资格。读不到（未启用 / 无权限）就保持空清单，
@@ -439,6 +469,13 @@ Page(withFormExperience({
     this.setData({ audienceIndex: index });
   },
 
+  /** 院级赛事可见性：校内公开 / 仅主办学院可见 */
+  onPickVisibility(event) {
+    const index = Number(event.detail.value);
+    if (index !== 0 && index !== 1) return;
+    this.setData({ visibilityIndex: index });
+  },
+
   /** 勾选 / 取消一个小组；并集命中任一即可报名 */
   onToggleGroup(event) {
     const groupId = event.currentTarget.dataset.groupId;
@@ -490,7 +527,14 @@ Page(withFormExperience({
       ? { audienceMode: 'groups', audienceGroupIds: this.data.selectedGroupIds }
       : { audienceMode: 'all', audienceGroupIds: [] };
 
-    const payload = { ...form, ...audience };
+    const hostMeta = this.data.isCollegeHost
+      ? {
+        hostScope: EVENT_HOST_SCOPE.COLLEGE,
+        hostCollegeId: this.data.hostCollegeId,
+        visibility: this.data.visibilityIndex === 1 ? EVENT_VISIBILITY.COLLEGE_ONLY : EVENT_VISIBILITY.SCHOOL,
+      }
+      : { hostScope: EVENT_HOST_SCOPE.SCHOOL };
+    const payload = { ...form, ...audience, ...hostMeta };
     const fingerprint = JSON.stringify(payload);
     const attempt = this.publishAttempt?.fingerprint === fingerprint
       ? this.publishAttempt : { fingerprint, requestId: nextRequestId() };

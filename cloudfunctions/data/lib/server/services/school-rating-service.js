@@ -35,7 +35,7 @@
 
 const {
   ALL_RATING_POOLS, SETTLEMENT_STATUS, EXCLUSION_REASON,
-  ALGORITHM_VERSION, MATCH_COMPETITION, MATCH_OUTCOME,
+  ALGORITHM_VERSION, MATCH_COMPETITION, MATCH_OUTCOME, EVENT_HOST_SCOPE,
 } = require('../../shared/utils/constants.js');
 const {
   initialRatingFor, calculateMatchRatings, DEFAULT_CONFIG,
@@ -192,13 +192,17 @@ function displayRating(user, pool) {
  * @param {Object} match
  * @returns {{rated:boolean, exclusionReason:string|null}}
  */
-function decideSettlement(match) {
+function decideSettlement(match, event = null) {
   if (!match) throw new Error('缺少比赛记录');
   if (match.outcome === MATCH_OUTCOME.FORFEIT) {
     return { rated: false, exclusionReason: EXCLUSION_REASON.FORFEIT };
   }
   if (match.competition === MATCH_COMPETITION.COLLEGE && isDoublesDiscipline(match.discipline)) {
     return { rated: false, exclusionReason: EXCLUSION_REASON.COLLEGE_DOUBLES };
+  }
+  if (match.rated === false || match.hostScope === EVENT_HOST_SCOPE.COLLEGE
+    || (event && (event.rated === false || event.hostScope === EVENT_HOST_SCOPE.COLLEGE))) {
+    return { rated: false, exclusionReason: EXCLUSION_REASON.UNRATED_EVENT };
   }
   return { rated: true, exclusionReason: null };
 }
@@ -485,7 +489,7 @@ async function settleMatchInTransaction(tx, ctx, match, options = {}) {
     };
   }
 
-  const decision = decideSettlement(match);
+  const decision = decideSettlement(match, options.event || null);
   if (!decision.rated) {
     return {
       rated: false,

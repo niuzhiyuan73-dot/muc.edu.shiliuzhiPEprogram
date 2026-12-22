@@ -433,11 +433,17 @@ function buildListRow(summary, ctx = {}) {
   });
   // 协会标识用于跨协会列表的文字 + 图形双重识别，不单靠主题色区分。
   const meta = isKnownAssociation(association) ? getAssociation(association) : null;
+  const isCollegeHost = summary && summary.hostScope === 'college';
   return {
     ...row,
     association: association || '',
     associationName: meta ? meta.shortName : '',
     associationGlyph: meta ? meta.logoGlyph : '',
+    hostScope: isCollegeHost ? 'college' : 'school',
+    hostCollegeId: isCollegeHost ? (summary.hostCollegeId || '') : '',
+    hostCollegeName: isCollegeHost ? (summary.hostCollegeName || '') : '',
+    isCollegeHost: Boolean(isCollegeHost),
+    rated: summary ? summary.rated !== false : true,
   };
 }
 
@@ -558,6 +564,8 @@ async function loadSchoolEventListView(options = {}) {
     nextOffset: Number(dto && dto.nextOffset) || (offset + events.length),
     hasMoreEvents: Boolean(dto && dto.hasMore),
     canPublish: canManage && dto.canPublish !== false,
+    canPublishCollege: Boolean(dto && dto.canPublishCollege),
+    canHostCollegeId: (dto && dto.canHostCollegeId) || '',
     canManage,
   };
 }

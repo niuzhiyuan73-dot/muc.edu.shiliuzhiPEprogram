@@ -442,7 +442,7 @@ test('赛事详情：学院赛有标签与说明，报名单位按学院表达',
 
 test('赛事列表：从杯赛页带 cupMode 进来时建赛面板标明学院赛', () => {
   const wxml = fs.readFileSync(path.join(__dirname, '../miniprogram/packageTeam/team-event-list/team-event-list.wxml'), 'utf8');
-  assert.ok(/isCollegeCup \? '发起学院赛' : '新建赛事'/.test(wxml), '建赛面板标题没按杯赛模式切换');
+  assert.ok(/isCollegeCup \? '发起学院赛' : .*'新建赛事'/.test(wxml), '建赛面板标题没按杯赛模式切换');
   assert.ok(/一院一队/.test(wxml), '学院赛建赛时没有交代报名规则');
 
   const page = loadPage('team-event-list/team-event-list.js');

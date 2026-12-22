@@ -45,14 +45,16 @@ const { checkUgcContent } = require('./ugc-safety.js');
 const { maskRealName, maskPublicNickName } = require('../../shared/utils/privacy-mask.js');
 const {
   canReadAssociationSpace, canManageAssociationSpace, canParticipateInAssociation,
+  isCollegeHostedEvent, canManageHostedEvent, canViewHostedEvent,
   personalEventBlocker,
 } = require('./association-space-permission.js');
+const { isActiveCollegeHost } = require('./school-permission.js');
 // 角色 / 名单的推导收在 school-actor，两套栈只有一份口径。
 const {
   buildDirectory, legacyActorOf, actorCollegeNameOf, actorDirectory, userDirectory, legacyRoleOf, EMPTY_RECORD_DIR,
 } = require('./school-actor.js');
 const {
-  schoolKey, belongsToSchoolScope, schoolEventKey, schoolEventSignupKey,
+  schoolKey, collegeKey, belongsToSchoolScope, schoolEventKey, schoolEventSignupKey,
   associationGroupMemberKey, schoolMemberKey,
 } = require('../../shared/utils/school.js');
 // 小组限制（受众范围）与训练共用同一套纯规则（B6）。
@@ -61,6 +63,7 @@ const { GROUP_MEMBER_STATUS } = require('./association-group-service.js');
 const {
   EVENT_STATUS, EVENT_STATUS_LABEL, SIGNUP_STATUS, SIGNUP_STATUS_LABEL,
   MATCH_TYPE, MATCH_TYPE_LABEL, EVENT_LEVEL_LABEL, EVENT_FORMAT_LABEL,
+  EVENT_HOST_SCOPE, EVENT_VISIBILITY,
   MATCH_STATUS, MATCH_COMPETITION, ROLE,
   DEFAULT_EVENT_FORMAT, GENDER_LABEL, singleGenderOf, disciplineLabelOf,
 } = require('../../shared/utils/constants.js');
@@ -107,6 +110,11 @@ const freshContext = (tx, ctx) => buildSchoolContext({
  * @param {Object} dir buildDirectory 的结果（角色判定的静态部分）
  * @returns {Promise<{ok:boolean, message:string, actor:Object|null}>}
  */
+const eventActorOf = (ctx, doc, dir) => {
+  const actor = legacyActorOf(ctx, dir);
+  return canManageHostedEvent(ctx, doc) ? { ...actor, role: ROLE.ADMIN } : actor;
+};
+
 async function freshActorGate(tx, ctx, dir) {
   const fresh = await freshContext(tx, ctx);
   if (!canReadAssociationSpace(fresh)) {
@@ -254,6 +262,13 @@ function eventSummary(doc, mySignup = null, signupCount = null) {
     isDoubles: doc.matchType === MATCH_TYPE.DOUBLES,
     level: doc.level,
     levelLabel: EVENT_LEVEL_LABEL[doc.level] || '',
+    hostScope: isCollegeHostedEvent(doc) ? EVENT_HOST_SCOPE.COLLEGE : EVENT_HOST_SCOPE.SCHOOL,
+    hostCollegeId: isCollegeHostedEvent(doc) ? doc.hostCollegeId : '',
+    hostCollegeName: isCollegeHostedEvent(doc) ? (doc.hostCollegeName || '') : '',
+    visibility: isCollegeHostedEvent(doc) && doc.visibility === EVENT_VISIBILITY.COLLEGE_ONLY
+      ? EVENT_VISIBILITY.COLLEGE_ONLY : EVENT_VISIBILITY.SCHOOL,
+    rated: doc.rated !== false && !isCollegeHostedEvent(doc),
+    pointsEnabled: doc.pointsEnabled !== false && !isCollegeHostedEvent(doc),
     format: formatOf(doc),
     formatLabel: EVENT_FORMAT_LABEL[formatOf(doc)] || '',
     bronzeMode: doc.bronzeMode || null,
@@ -312,6 +327,9 @@ const fingerprintOf = record => JSON.stringify([
   record.seedMode, record.seedCount, record.location, record.quota, record.courtCount,
   new Date(record.startTime).getTime(),
   record.audienceMode || 'all', JSON.stringify(record.audienceGroupIds || []),
+  record.hostScope || EVENT_HOST_SCOPE.SCHOOL,
+  record.hostCollegeId || '',
+  record.visibility || EVENT_VISIBILITY.SCHOOL,
 ]);
 
 /* ------------------------------------------------------------------ 读 */
@@ -322,6 +340,14 @@ async function listSchoolEvents(payload = {}, ctx) {
   }
   const canManage = canManageAssociationSpace(ctx);
   const canPublish = canManage && !personalEventBlocker(ctx);
+  const canPublishCollege = !personalEventBlocker(ctx) && (canManage || isActiveCollegeHost(ctx));
+  const canHostCollegeId = !canManage && isActiveCollegeHost(ctx)
+    ? (((ctx.collegeLead || ctx.cupCollegeLead) && (ctx.collegeLead || ctx.cupCollegeLead).collegeId) || '')
+    : '';
+  const hostScopeFilter = payload.hostScope === EVENT_HOST_SCOPE.COLLEGE
+    ? EVENT_HOST_SCOPE.COLLEGE
+    : (payload.hostScope === EVENT_HOST_SCOPE.SCHOOL ? EVENT_HOST_SCOPE.SCHOOL : '');
+  const hostCollegeFilter = String(payload.hostCollegeId || '').trim();
   // status 支持单个值或一组值：首页要同时取「报名中 + 进行中」两种状态。
   // 只接受数字，别把字符串拼进 includes 里——那会静默筛出空列表。
   const wanted = Array.isArray(payload.status)
@@ -360,7 +386,7 @@ async function listSchoolEvents(payload = {}, ctx) {
   // 无关键词、无年份时所有条件都能用索引表达，只取当前页（2026-10-29 第十二轮审计）。
   // 关键词要匹配 title/name/location 三个字段（云数据库没有可用于包含匹配的索引），
   // 年份要按东八区换算成区间——这两条仍回退内存，数据量是「本协会赛事数」。
-  if (!keyword && !year) {
+  if (!keyword && !year && !hostScopeFilter && !hostCollegeFilter) {
     const page = await scoped.events.listPage({
       statuses: wanted,
       order: [
@@ -372,9 +398,9 @@ async function listSchoolEvents(payload = {}, ctx) {
       limit,
       offset,
     });
-    const docs = page.rows.filter(isEventDoc);
+    const docs = page.rows.filter(isEventDoc).filter(doc => canViewHostedEvent(ctx, doc));
     return ok({
-      ok: true, canManage, canPublish,
+      ok: true, canManage, canPublish, canPublishCollege, canHostCollegeId,
       hasMore: page.hasMore,
       nextOffset: offset + page.rows.length,
       // total 是「过滤后」的条数（分页基准）；totalAll 是过滤前的总量，
@@ -386,8 +412,8 @@ async function listSchoolEvents(payload = {}, ctx) {
     });
   }
 
-  // ── 回退：关键词 / 年份在内存里筛 ───────────────────────────────────────
-  const allRows = (await scoped.events.list()).filter(isEventDoc);
+  // ── 回退：关键词 / 年份 / 院级筛选在内存里筛 ───────────────────────────
+  const allRows = (await scoped.events.list()).filter(isEventDoc).filter(row => canViewHostedEvent(ctx, row));
   const yearOf = (value) => {
     const time = Date.parse(value || '');
     if (!Number.isFinite(time)) return null;
@@ -396,6 +422,11 @@ async function listSchoolEvents(payload = {}, ctx) {
   };
   const rows = allRows.filter((row) => {
     if (wanted.length > 0 && !wanted.includes(row.status)) return false;
+    if (hostScopeFilter) {
+      const scopeOfRow = isCollegeHostedEvent(row) ? EVENT_HOST_SCOPE.COLLEGE : EVENT_HOST_SCOPE.SCHOOL;
+      if (scopeOfRow !== hostScopeFilter) return false;
+    }
+    if (hostCollegeFilter && row.hostCollegeId !== hostCollegeFilter) return false;
     if (year && yearOf(row.startTime) !== year) return false;
     if (keyword) {
       const haystack = [row.title, row.name, row.location].map(value => String(value || '').toLowerCase()).join('\n');
@@ -416,7 +447,7 @@ async function listSchoolEvents(payload = {}, ctx) {
   });
   const page = sorted.slice(offset, offset + limit);
   return ok({
-    ok: true, canManage, canPublish,
+    ok: true, canManage, canPublish, canPublishCollege, canHostCollegeId,
     hasMore: sorted.length > offset + page.length,
     nextOffset: offset + page.length,
     total: sorted.length,
@@ -449,10 +480,13 @@ async function getSchoolEvent(payload = {}, ctx) {
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少赛事编号'));
   const doc = await ctx.repo.events.getById(payload.eventId);
   if (!isEventDoc(doc) || !belongsToSchoolScope(doc, ctx)) return ok(refused('赛事不存在'));
+  if (!canViewHostedEvent(ctx, doc)) return ok(refused('本次院级赛事仅限主办学院成员查看'));
 
-  const canManage = canManageAssociationSpace(ctx);
+  const canManage = canManageHostedEvent(ctx, doc);
   const eventBlock = personalEventBlocker(ctx);
   const canParticipate = !eventBlock && canParticipateInAssociation(ctx);
+  const collegeOk = !isCollegeHostedEvent(doc)
+    || Boolean(ctx.schoolMember && ctx.schoolMember.collegeId === doc.hostCollegeId);
   // 台账一次读全，本人的报名直接从这份台账取，不再单独点读一次。
   const signups = await ctx.repo.forScope(ctx).eventSignups.listByEvent(doc._id);
   const mySignup = ctx.actorId
@@ -482,6 +516,7 @@ async function getSchoolEvent(payload = {}, ctx) {
   let signupNote = '';
   if (eventBlock) signupNote = eventBlock;
   else if (!canParticipate) signupNote = '只有本协会有效会员可以报名';
+  else if (!collegeOk) signupNote = '本次院级赛事仅限主办学院成员报名';
   else if (doc.status !== EVENT_STATUS.SIGNUP) signupNote = '报名已截止';
   else if (doc.draw) signupNote = '已抽签，报名名单已定';
   else if (Date.parse(doc.startTime) <= ctx.now.getTime()) signupNote = '已到计划开赛时间，报名已截止';
@@ -491,7 +526,7 @@ async function getSchoolEvent(payload = {}, ctx) {
   else if (full) signupNote = '名额已满';
 
   const beforeStart = Date.parse(doc.startTime) > ctx.now.getTime();
-  const canSignUp = canParticipate && doc.status === EVENT_STATUS.SIGNUP && !doc.draw && beforeStart &&
+  const canSignUp = canParticipate && collegeOk && doc.status === EVENT_STATUS.SIGNUP && !doc.draw && beforeStart &&
     genderOk && groupOk && !state.signed && !full;
   const canCancelSignup = doc.status === EVENT_STATUS.SIGNUP && !doc.draw && beforeStart &&
     Boolean(mySignup && mySignup.status === SIGNUP_STATUS.SIGNED);
@@ -505,7 +540,7 @@ async function getSchoolEvent(payload = {}, ctx) {
   // 赛事都会打开的读接口，换成一个点读。
   // 三个管理能力（开始/抽签/结束）都只认管理员角色，只有学院负责人档才需要学院名。
   const actorCollege = legacyRoleOf(ctx) === ROLE.STAFF ? await actorCollegeNameOf(ctx) : '';
-  const actor = legacyActorOf(ctx, { actorCollege, managedCollegeName: actorCollege });
+  const actor = eventActorOf(ctx, doc, { actorCollege, managedCollegeName: actorCollege });
 
   return ok({
     ok: true, canManage, canParticipate,
@@ -552,6 +587,7 @@ async function listSchoolEventSignups(payload = {}, ctx) {
   if (typeof payload.eventId !== 'string' || !payload.eventId) return ok(refused('缺少赛事编号'));
   const doc = await ctx.repo.events.getById(payload.eventId);
   if (!isEventDoc(doc) || !belongsToSchoolScope(doc, ctx)) return ok(refused('赛事不存在'));
+  if (!canViewHostedEvent(ctx, doc)) return ok(refused('本次院级赛事仅限主办学院成员查看'));
 
   // 【2026-10-23 H-4】原先靠 buildDirectory 拿「全校会员 + 学院改名表」，
   // 而这一页只显示本场赛事的报名者。改成：报名台账 → 按这批人批读账号
@@ -561,7 +597,7 @@ async function listSchoolEventSignups(payload = {}, ctx) {
     legacyRoleOf(ctx) === ROLE.STAFF ? actorCollegeNameOf(ctx) : Promise.resolve(''),
     loadColleges(ctx),
   ]);
-  const actor = legacyActorOf(ctx, { actorCollege, managedCollegeName: actorCollege });
+  const actor = eventActorOf(ctx, doc, { actorCollege, managedCollegeName: actorCollege });
   const rows = ledger
     .filter(row => row.status !== SIGNUP_STATUS.CANCELED)
     .sort((a, b) => (String(a.signTime || '') < String(b.signTime || '') ? -1 : 1));
@@ -627,16 +663,61 @@ async function publishSchoolEvent(payload = {}, ctx) {
   if (!audience.ok) return ok(refused(audience.message));
   built.record.audienceMode = audience.audienceMode;
   built.record.audienceGroupIds = audience.audienceGroupIds;
-  // 发布权仅管理员：0-IO 快拒，放在外部 UGC 检测与事务之前。
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以发布赛事'));
+  // 院级赛事（hostScope === 'college'）强制不计 Elo 等级分与赛季积分
+  const hostScope = payload.hostScope === EVENT_HOST_SCOPE.COLLEGE
+    ? EVENT_HOST_SCOPE.COLLEGE : EVENT_HOST_SCOPE.SCHOOL;
+  const isCollegeHost = hostScope === EVENT_HOST_SCOPE.COLLEGE;
+  const visibility = isCollegeHost && payload.visibility === EVENT_VISIBILITY.COLLEGE_ONLY
+    ? EVENT_VISIBILITY.COLLEGE_ONLY : EVENT_VISIBILITY.SCHOOL;
+  // 发布权快拒：校级仅协会负责人及以上；院级放行持有 college_host 的学院部长/协管
+  if (!isCollegeHost && !canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以发布赛事'));
+  if (isCollegeHost && !canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) {
+    return ok(refused('只有具备院级办赛权限的学院部长/协管或协会管理员可以发布院级赛事'));
+  }
+  built.record.hostScope = hostScope;
+  built.record.visibility = visibility;
+  built.record.rated = !isCollegeHost;
+  built.record.pointsEnabled = !isCollegeHost;
 
   const result = await ctx.repo.transaction(async tx => {
     const fresh = await freshContext(tx, ctx);
     const freshBlock = personalEventBlocker(fresh);
     if (freshBlock) return refused(freshBlock);
-    if (!canManageAssociationSpace(fresh)) return refused('只有协会负责人及以上可以发布赛事');
+    let hostCollegeId = '';
+    let hostCollegeName = '';
+    if (!isCollegeHost) {
+      if (!canManageAssociationSpace(fresh)) return refused('只有协会负责人及以上可以发布赛事');
+    } else {
+      const requested = String(payload.hostCollegeId || '').trim();
+      const ownCollege = (fresh.schoolMember && fresh.schoolMember.collegeId) || '';
+      if (canManageAssociationSpace(fresh)) {
+        hostCollegeId = requested || ownCollege;
+      } else {
+        if (!ownCollege) return refused('请先完善学院归属');
+        if (requested && requested !== ownCollege) return refused('只能发布本学院的院级赛事');
+        hostCollegeId = ownCollege;
+      }
+      if (!hostCollegeId) return refused('请选择主办学院');
+      if (!canManageAssociationSpace(fresh) && !isActiveCollegeHost(fresh, hostCollegeId)) {
+        return refused('只有具备院级办赛权限的学院部长/协管或协会管理员可以发布院级赛事');
+      }
+      const college = await tx.colleges.getById(collegeKey(fresh.schoolId, hostCollegeId));
+      if (!college || college.schoolId !== fresh.schoolId || college.status === 'inactive') {
+        return refused('主办学院不存在或已停用');
+      }
+      hostCollegeName = college.name || hostCollegeId;
+    }
+    const recordWithHost = {
+      ...built.record,
+      hostScope,
+      hostCollegeId,
+      hostCollegeName,
+      visibility,
+      rated: !isCollegeHost,
+      pointsEnabled: !isCollegeHost,
+    };
     const eventId = schoolEventKey(schoolKey('e', fresh.actorId, token), fresh);
-    const doc = eventDocFromRecord(built.record, eventId, fresh, fingerprintOf(built.record));
+    const doc = eventDocFromRecord(recordWithHost, eventId, fresh, fingerprintOf(recordWithHost));
     const existing = await tx.events.getById(eventId);
     if (isEventDoc(existing)) {
       return existing.fingerprint === doc.fingerprint
@@ -677,6 +758,9 @@ async function signUpSchoolEvent(payload = {}, ctx) {
     const doc = await tx.events.getById(payload.eventId);
     if (!isEventDoc(doc) || !belongsToSchoolScope(doc, fresh)) return refused('赛事不存在');
     if (doc.status !== EVENT_STATUS.SIGNUP) return refused('报名已经截止了');
+    if (isCollegeHostedEvent(doc) && (!fresh.schoolMember || fresh.schoolMember.collegeId !== doc.hostCollegeId)) {
+      return refused('本次院级赛事仅限主办学院成员报名');
+    }
     if (doc.draw) return refused('已抽签，报名名单已定');
     if (Date.parse(doc.startTime) <= fresh.now.getTime()) return refused('已到计划开赛时间，报名已截止');
 
@@ -781,7 +865,8 @@ async function cancelSchoolEventSignup(payload = {}, ctx) {
  * 由抽签 / 推进产出的比赛草稿组装可落库的比赛记录。
  * 草稿的 _id 已是确定性签位键（含范围化的 eventId），此处只补范围与初始状态。
  */
-function scopedMatchDoc(draft, ctx, action) {
+function scopedMatchDoc(draft, ctx, action, eventDoc = null) {
+  const unrated = Boolean(eventDoc && (eventDoc.rated === false || isCollegeHostedEvent(eventDoc)));
   return {
     ...draft,
     schoolId: ctx.schoolId,
@@ -792,6 +877,11 @@ function scopedMatchDoc(draft, ctx, action) {
     actor: ctx.actorId,
     actedAt: iso(ctx.now),
     revision: 1,
+    ...(unrated ? {
+      rated: false,
+      hostScope: eventDoc.hostScope || EVENT_HOST_SCOPE.COLLEGE,
+      hostCollegeId: eventDoc.hostCollegeId || '',
+    } : {}),
   };
 }
 
@@ -809,7 +899,7 @@ async function startSchoolEvent(payload = {}, ctx) {
   // 开始赛事仅管理员：先读赛事做 0-IO 角色/状态快拒，越权请求不必开事务。
   const snapshot = await ctx.repo.forScope(ctx).events.getById(payload.eventId);
   if (!isEventDoc(snapshot) || !belongsToSchoolScope(snapshot, ctx)) return ok(refused('赛事不存在'));
-  if (!canStartEvent(snapshot, legacyActorOf(ctx, EMPTY_RECORD_DIR))) {
+  if (!canStartEvent(snapshot, eventActorOf(ctx, snapshot, EMPTY_RECORD_DIR))) {
     return ok(refused(snapshot.status !== EVENT_STATUS.SIGNUP
       ? '这场赛事已经开始了' : '只有协会负责人及以上可以开始赛事'));
   }
@@ -818,9 +908,9 @@ async function startSchoolEvent(payload = {}, ctx) {
     if (!gate.ok) return refused(gate.message);
     const freshBlock = personalEventBlocker(gate.fresh);
     if (freshBlock) return refused(freshBlock);
-    const actor = gate.actor;
     const doc = await tx.events.getById(payload.eventId);
     if (!isEventDoc(doc) || !belongsToSchoolScope(doc, ctx)) return refused('赛事不存在');
+    const actor = eventActorOf(gate.fresh, doc, EMPTY_RECORD_DIR);
     if (!canStartEvent(doc, actor)) {
       return refused(doc.status !== EVENT_STATUS.SIGNUP
         ? '这场赛事已经开始了' : '只有协会负责人及以上可以开始赛事');
@@ -857,7 +947,7 @@ async function drawSchoolEvent(payload = {}, ctx) {
   const scoped = ctx.repo.forScope(ctx);
   const doc = await scoped.events.getById(payload.eventId);
   if (!isEventDoc(doc) || !belongsToSchoolScope(doc, ctx)) return ok(refused('赛事不存在'));
-  if (!canDrawEvent(doc, legacyActorOf(ctx, EMPTY_RECORD_DIR))) {
+  if (!canDrawEvent(doc, eventActorOf(ctx, doc, EMPTY_RECORD_DIR))) {
     return ok(refused(doc.status !== EVENT_STATUS.SIGNUP
       ? '只能在报名阶段抽签' : '只有协会负责人及以上可以抽签'));
   }
@@ -885,7 +975,7 @@ async function drawSchoolEvent(payload = {}, ctx) {
     drawnAt: ctx.now, drawnBy: ctx.actorId,
     drawCount: (doc.draw && doc.draw.drawCount ? doc.draw.drawCount : 0) + 1,
   });
-  const drafts = buildInitialMatches(doc, draw, defaultFormatOf(ctx.association)).map(draft => scopedMatchDoc(draft, ctx, 'draw'));
+  const drafts = buildInitialMatches(doc, draw, defaultFormatOf(ctx.association)).map(draft => scopedMatchDoc(draft, ctx, 'draw', doc));
   const draftIds = new Set(drafts.map(match => match._id));
   const snapshots = new Map(existing.map(match => [match._id, match]));
   // 重抽时人数变少（有人取消报名）会留下上一次签表的场次。它们都还没确认、
@@ -906,7 +996,7 @@ async function drawSchoolEvent(payload = {}, ctx) {
     if (freshBlock) return refused(freshBlock);
     const fresh = await tx.events.getById(payload.eventId);
     if (!isEventDoc(fresh) || !belongsToSchoolScope(fresh, ctx)) return refused('赛事不存在');
-    if (!canDrawEvent(fresh, gate.actor)) return refused('只能在报名阶段抽签');
+    if (!canDrawEvent(fresh, eventActorOf(gate.fresh, fresh, dir))) return refused('只能在报名阶段抽签');
     if (fresh.revision !== doc.revision) return refused('赛事或报名刚被改过，请刷新后重新抽签');
     for (const id of matchIds) {
       const current = await tx.matches.getById(id);
@@ -958,9 +1048,9 @@ async function checkInSchoolEvent(payload = {}, ctx) {
   const result = await ctx.repo.transaction(async tx => {
     const gate = await freshActorGate(tx, ctx, dir);
     if (!gate.ok) return refused(gate.message);
-    const actor = gate.actor;
     const doc = await tx.events.getById(payload.eventId);
     if (!isEventDoc(doc) || !belongsToSchoolScope(doc, ctx)) return refused('赛事不存在');
+    const actor = eventActorOf(gate.fresh, doc, dir);
     if (!canCheckIn(doc, actor, { target })) {
       return refused(doc.status !== EVENT_STATUS.ONGOING
         ? '只有进行中的赛事可以签到' : '你无权为这位会员签到');
@@ -996,7 +1086,7 @@ async function finishSchoolEvent(payload = {}, ctx) {
   const scoped = ctx.repo.forScope(ctx);
   const snapshot = await scoped.events.getById(payload.eventId);
   if (!isEventDoc(snapshot) || !belongsToSchoolScope(snapshot, ctx)) return ok(refused('赛事不存在'));
-  if (!canFinishEvent(snapshot, legacyActorOf(ctx, EMPTY_RECORD_DIR))) {
+  if (!canFinishEvent(snapshot, eventActorOf(ctx, snapshot, EMPTY_RECORD_DIR))) {
     return ok(refused(snapshot.status !== EVENT_STATUS.ONGOING
       ? '只有进行中的赛事可以录入名次' : '只有协会负责人及以上可以录入名次'));
   }
@@ -1010,9 +1100,9 @@ async function finishSchoolEvent(payload = {}, ctx) {
   const result = await ctx.repo.transaction(async tx => {
     const gate = await freshActorGate(tx, ctx, EMPTY_RECORD_DIR);
     if (!gate.ok) return refused(gate.message);
-    const actor = gate.actor;
     const doc = await tx.events.getById(payload.eventId);
     if (!isEventDoc(doc) || !belongsToSchoolScope(doc, ctx)) return refused('赛事不存在');
+    const actor = eventActorOf(gate.fresh, doc, EMPTY_RECORD_DIR);
     if (!canFinishEvent(doc, actor)) {
       return refused(doc.status !== EVENT_STATUS.ONGOING
         ? '只有进行中的赛事可以录入名次' : '只有协会负责人及以上可以录入名次');
@@ -1084,7 +1174,7 @@ async function advanceSchoolEvent(ctx, eventId) {
   const taken = new Set(matches.map(row => row._id));
   const drafts = buildPlannedDrafts(doc, plan.rounds, defaultFormatOf(ctx.association))
     .filter(draft => !taken.has(draft._id))
-    .map(draft => scopedMatchDoc(draft, ctx, 'advance'));
+    .map(draft => scopedMatchDoc(draft, ctx, 'advance', doc));
   if (drafts.length === 0) return { ok: true, inserted: 0 };
 
   await ctx.repo.transaction(async tx => {

@@ -28,7 +28,7 @@ const {
   buildTrainingPointFacts, factsInSeason,
 } = require('./training-points.js');
 const {
-  EVENT_STATUS, MATCH_TYPE, RATING_POOL,
+  EVENT_STATUS, MATCH_TYPE, RATING_POOL, EVENT_HOST_SCOPE,
 } = require('../../shared/utils/constants.js');
 
 /**
@@ -53,6 +53,8 @@ function collectEventPointFacts({ events, resetTime = null }) {
   const facts = [];
   for (const event of events || []) {
     if (!event || event.status !== EVENT_STATUS.FINISHED) continue;
+    // 院级或显式关闭积分的赛事不计入赛季积分
+    if (event.pointsEnabled === false || event.hostScope === EVENT_HOST_SCOPE.COLLEGE) continue;
     // 双打赛事不计分（决策 3）
     const isDoubles =
       event.matchType === MATCH_TYPE.DOUBLES || event.pool === RATING_POOL.DOUBLES;

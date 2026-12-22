@@ -15,20 +15,27 @@
  * ============================================================
  */
 
-const { canManageAssociationSpace, canReadAssociationSpace } = require('./association-space-permission.js');
+const {
+  canManageAssociationSpace,
+  canReadAssociationSpace,
+  isCollegeHostedEvent,
+  canManageHostedEvent,
+  canViewHostedEvent,
+} = require('./association-space-permission.js');
 const { runVersionedBatchJob } = require('./versioned-batch-job.js');
 const { collegeMemberCandidatesPage, resolveCollegeTeam } = require('./team-service.js');
 const { createBasketballLive, applyBasketballOperation, basketballLiveView, BASKETBALL_STAT_LIMITS } = require('../../shared/utils/basketball-live.js');
 const { buildDirectory } = require('./school-actor.js');
 const { loadTeamProfileData, indexMatches } = require('./team-profile-data.js');
 const { buildSchoolContext } = require('./school-context.js');
-const { canSchoolAction, isActiveCupCollegeLead } = require('./school-permission.js');
+const { canSchoolAction, isActiveCupCollegeLead, isActiveCollegeHost } = require('./school-permission.js');
 const { schoolKey, schoolMemberKey, schoolMembershipKey, teamMemberKey, collegeTeamKey, PLATFORM_STATUS } = require('../../shared/utils/school.js');
 const {
   TEAM_STATUS, TEAM_MEMBER_STATUS, TEAM_EVENT_STATUS, TEAM_ENTRY_STATUS, TEAM_MATCH_STATUS,
   TEAM_EVENT_STATUS_LABEL, TEAM_ENTRY_STATUS_LABEL, TEAM_MATCH_STATUS_LABEL,
   TEAM_STATUS_LABEL, TEAM_MEMBER_STATUS_LABEL,
   TEAM_TYPE, CUP_MODE, CUP_MODE_LABEL,
+  EVENT_HOST_SCOPE, EVENT_VISIBILITY,
   BRACKET_STAGE, EVENT_BRONZE_MODE, EVENT_PLACEMENT_MODE, TEAM_STAT_INTEGRITY, TEAM_STAT_STATUS,
 } = require('../../shared/utils/constants.js');
 const { EVENT_FORMAT } = require('../../shared/utils/constants.js');
@@ -171,6 +178,10 @@ function eventView(event, ctx, { manage, entryCount }) {
     cupMode,
     cupModeLabel: cupMode ? CUP_MODE_LABEL[cupMode] : '',
     isCollegeCup: cupMode === CUP_MODE.COLLEGE,
+    hostScope: event.hostScope === EVENT_HOST_SCOPE.COLLEGE ? EVENT_HOST_SCOPE.COLLEGE : EVENT_HOST_SCOPE.SCHOOL,
+    hostCollegeId: event.hostCollegeId || '',
+    hostCollegeName: event.hostCollegeName || '',
+    visibility: event.visibility === EVENT_VISIBILITY.COLLEGE_ONLY ? EVENT_VISIBILITY.COLLEGE_ONLY : EVENT_VISIBILITY.SCHOOL,
     supportsLiveScore: Boolean(strategy && strategy.supportsLiveScore),
     supportsMatchData: Boolean(strategy && strategy.supportsMatchData),
     rulesText: strategy ? strategy.formatRules(event.rules, event.format) : '',
@@ -283,6 +294,13 @@ async function listTeamEvents(payload = {}, ctx) {
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
 
   const manage = canManageAssociationSpace(ctx);
+  const canCreateCollege = Boolean(isActiveCollegeHost(ctx))
+    && !(ctx.associationConfig && ctx.associationConfig.kind === ASSOCIATION_KIND.CUP_ONLY);
+  const canHostCollegeId = (isActiveCollegeHost(ctx) && ctx.collegeLead && ctx.collegeLead.collegeId) || '';
+  const hostScopeFilter = payload.hostScope === EVENT_HOST_SCOPE.COLLEGE
+    ? EVENT_HOST_SCOPE.COLLEGE
+    : (payload.hostScope === EVENT_HOST_SCOPE.SCHOOL ? EVENT_HOST_SCOPE.SCHOOL : '');
+  const hostCollegeFilter = payload.hostCollegeId ? String(payload.hostCollegeId).trim() : '';
   const repo = ctx.repo.forScope(ctx);
   if (payload.home === true) {
     const page = await repo.teamEvents.homeSummary({ limit: payload.limit });
@@ -324,9 +342,9 @@ async function listTeamEvents(payload = {}, ctx) {
   let entries;
   let total;
   let pagedRows;
-  if (!keyword && !yearFilter) {
+  if (!keyword && !yearFilter && !hostScopeFilter && !hostCollegeFilter) {
     const eventPage = await repo.teamEvents.listPage({ includeDraft: manage, cupMode, offset, limit });
-    pagedRows = eventPage.rows;
+    pagedRows = eventPage.rows.filter(event => canViewHostedEvent(ctx, event));
     total = eventPage.total;
     entries = pagedRows.length
       ? await repo.teamEventEntries.listByEvents(pagedRows.map(event => event._id))
@@ -336,13 +354,20 @@ async function listTeamEvents(payload = {}, ctx) {
     // 原先连同 entries 一起整表读，翻一页搜一次就要读全协会历年报名，读量随历史线性涨。
     const events = await repo.teamEvents.list();
     const filtered = events
-      .filter(event => event.status !== TEAM_EVENT_STATUS.DRAFT || manage)
+      .filter(event => event.status !== TEAM_EVENT_STATUS.DRAFT || canManageHostedEvent(ctx, event))
+      .filter(event => canViewHostedEvent(ctx, event))
       .filter((event) => {
         if (!cupMode) return true;
         return cupMode === CUP_MODE.COLLEGE
           ? event.cupMode === CUP_MODE.COLLEGE
           : event.cupMode !== CUP_MODE.COLLEGE;
       })
+      .filter((event) => {
+        if (!hostScopeFilter) return true;
+        const scope = event.hostScope === EVENT_HOST_SCOPE.COLLEGE ? EVENT_HOST_SCOPE.COLLEGE : EVENT_HOST_SCOPE.SCHOOL;
+        return scope === hostScopeFilter;
+      })
+      .filter(event => !hostCollegeFilter || String(event.hostCollegeId || '').trim() === hostCollegeFilter)
       .filter(event => !keyword || [event.name, event.location]
         .some(value => String(value || '').toLowerCase().includes(keyword)))
       .filter((event) => {
@@ -365,7 +390,7 @@ async function listTeamEvents(payload = {}, ctx) {
   }
 
   const page = pagedRows.map((event) => {
-    const view = eventView(event, ctx, { manage, entryCount: countByEvent.get(event._id) });
+    const view = eventView(event, ctx, { manage: canManageHostedEvent(ctx, event), entryCount: countByEvent.get(event._id) });
     if (!view.isCollegeCup) return { ...view, canSubmit: false, myEntryStatusLabel: '' };
     const mine = myTeamId ? entries.find(row => row.eventId === event._id && row.teamId === myTeamId) : null;
     const entered = Boolean(mine) && mine.status !== TEAM_ENTRY_STATUS.REJECTED;
@@ -380,7 +405,7 @@ async function listTeamEvents(payload = {}, ctx) {
   const hasMore = offset + page.length < total;
   return ok({ ok: true, total, offset, limit, hasMore,
     nextOffset: hasMore ? offset + page.length : null,
-    events: page, canManage: manage, message: '' });
+    events: page, canManage: manage, canCreateCollege, canHostCollegeId, message: '' });
 }
 
 async function getTeamEvent(payload = {}, ctx) {
@@ -391,7 +416,8 @@ async function getTeamEvent(payload = {}, ctx) {
   const repo = ctx.repo.forScope(ctx);
   const event = await repo.teamEvents.getById(payload.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
-  const manage = canManageAssociationSpace(ctx);
+  if (!canViewHostedEvent(ctx, event)) return ok(refused('该赛事仅限主办学院查看'));
+  const manage = canManageHostedEvent(ctx, event);
   if (event.status === TEAM_EVENT_STATUS.DRAFT && !manage) return ok(refused('赛事尚未发布'));
 
   const strategy = teamSportStrategyFor(ctx.associationConfig || ctx.association, event);
@@ -513,6 +539,7 @@ async function getTeamEvent(payload = {}, ctx) {
           && !entered.has(team._id)
           // 普通赛事只列自由球队：院队与自由球队互不串门
           && team.type !== TEAM_TYPE.COLLEGE
+          && (!isCollegeHostedEvent(event) || team.type !== TEAM_TYPE.COLLEGE_UNIT || String(team.collegeId || '').trim() === String(event.hostCollegeId || '').trim())
           && (manage || team.captainId === ctx.actorId));
       const candidateTeamIds = candidateTeams.map(team => team._id);
       const memberRows = candidateTeamIds.length
@@ -702,12 +729,12 @@ async function commitEventChange(ctx, { event, reads = [], writes = [], nextEven
     return ctx.repo.transaction(async root => {
       const fresh = await freshContext(root, ctx);
       if (!canReadAssociationSpace(fresh)) return refused('账号或本校身份已失效');
-      if (!canManageAssociationSpace(fresh)) return refused('当前已无赛事管理权限');
       const tx = root.forScope(fresh);
       const current = await tx.teamEvents.getById(event._id);
       if (!current || Number(current.revision || 0) !== Number(event.revision || 0)) {
         return refused('赛事刚被改过，请刷新后重试');
       }
+      if (!canManageHostedEvent(fresh, current)) return refused('当前已无赛事管理权限');
       for (const row of expected.values()) {
         const actual = await tx[row.key].getById(row.id);
         if (drawPlan && row.writeOnly && actual) {
@@ -737,12 +764,12 @@ async function commitEventChange(ctx, { event, reads = [], writes = [], nextEven
       const txResult = await ctx.repo.transaction(async root => {
         const fresh = await freshContext(root, ctx);
         if (!canReadAssociationSpace(fresh)) return refused('账号或本校身份已失效');
-        if (!canManageAssociationSpace(fresh)) return refused('当前已无赛事管理权限');
         const tx = root.forScope(fresh);
         const current = await tx.teamEvents.getById(event._id);
         if (!current || Number(current.revision || 0) !== Number(workingEvent.revision || 0)) {
           return { ok: false, stale: true, message: '赛事刚被改过，请刷新后重试' };
         }
+        if (!canManageHostedEvent(fresh, current)) return refused('当前已无赛事管理权限');
         // 严格先读后写：先预读本批写入文档以对齐事务快照
         for (const row of slice) {
           const actual = await tx[row.key].getById(row.doc._id);
@@ -795,7 +822,28 @@ async function createTeamEvent(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以创建赛事'));
+  const hostScope = payload.hostScope === EVENT_HOST_SCOPE.COLLEGE
+    ? EVENT_HOST_SCOPE.COLLEGE
+    : EVENT_HOST_SCOPE.SCHOOL;
+  const isCollegeHost = hostScope === EVENT_HOST_SCOPE.COLLEGE;
+  let hostCollegeId = '';
+  let hostCollegeName = '';
+  if (isCollegeHost) {
+    if (ctx.associationConfig && ctx.associationConfig.kind === ASSOCIATION_KIND.CUP_ONLY) {
+      return ok(refused('仅杯赛项目不支持院级自办团队赛'));
+    }
+    hostCollegeId = String(payload.hostCollegeId || '').trim();
+    if (!hostCollegeId) return ok(refused('请选择主办学院'));
+    if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx, hostCollegeId)) {
+      return ok(refused('只有协会负责人或本院体育部长/协管可以创建院级团队赛'));
+    }
+    const dir = await buildDirectory(ctx);
+    const college = (dir.colleges || []).find(row => String(row.collegeId || '').trim() === hostCollegeId);
+    if (!college) return ok(refused('主办学院不存在或已停用'));
+    hostCollegeName = college.name || '';
+  } else if (!canManageAssociationSpace(ctx)) {
+    return ok(refused('只有协会负责人及以上可以创建赛事'));
+  }
 
   const name = String(payload.name || '').trim();
   if (name.length < 2 || name.length > NAME_MAX) return ok(refused(`赛事名称需 2–${NAME_MAX} 个字`));
@@ -853,10 +901,15 @@ async function createTeamEvent(payload = {}, ctx) {
   const statPolicy = payload.statPolicy === STAT_MODE.DETAILED ? STAT_MODE.DETAILED : STAT_MODE.BASIC;
   // 杯赛归属：只有石榴籽杯学院赛带这个标记；仅杯赛形态（cup_only）强制为学院赛。
   const isCupOnly = Boolean(ctx.associationConfig && ctx.associationConfig.kind === ASSOCIATION_KIND.CUP_ONLY);
-  const cupMode = isCupOnly || payload.cupMode === CUP_MODE.COLLEGE ? CUP_MODE.COLLEGE : '';
+  const cupMode = isCollegeHost
+    ? ''
+    : (isCupOnly || payload.cupMode === CUP_MODE.COLLEGE ? CUP_MODE.COLLEGE : '');
   if (cupMode === CUP_MODE.COLLEGE && ctx.associationConfig && ctx.associationConfig.enableCup === false) {
     return ok(refused('该项目未开启石榴籽杯学院赛'));
   }
+  const visibility = isCollegeHost && payload.visibility === EVENT_VISIBILITY.COLLEGE_ONLY
+    ? EVENT_VISIBILITY.COLLEGE_ONLY
+    : EVENT_VISIBILITY.SCHOOL;
 
   // 【权限与幂等都要在事务内再判一次】（2026-10-26 只读审查 P2-5）
   // 入口鉴权之后还要读规则、查重名、算主键，中间隔着好几次异步读；原先写完
@@ -867,7 +920,11 @@ async function createTeamEvent(payload = {}, ctx) {
   const created = await ctx.repo.transaction(async (root) => {
     const fresh = await freshContext(root, ctx);
     if (!canReadAssociationSpace(fresh)) return refused('账号或本校身份已失效');
-    if (!canManageAssociationSpace(fresh)) return refused('当前已无赛事管理权限');
+    if (isCollegeHost
+      ? (!canManageAssociationSpace(fresh) && !isActiveCollegeHost(fresh, hostCollegeId))
+      : !canManageAssociationSpace(fresh)) {
+      return refused('当前已无赛事管理权限');
+    }
     if (cupMode === CUP_MODE.COLLEGE && fresh.associationConfig && fresh.associationConfig.enableCup === false) {
       return refused('该项目未开启石榴籽杯学院赛');
     }
@@ -879,6 +936,10 @@ async function createTeamEvent(payload = {}, ctx) {
       _id: eventId, schoolId: fresh.schoolId, association: fresh.association,
       name, format, rules, sportFormat: strategy.sportFormat, bronzeMode, placementMode, statPolicy, status: TEAM_EVENT_STATUS.REGISTRATION,
       cupMode,
+      hostScope,
+      hostCollegeId: isCollegeHost ? hostCollegeId : '',
+      hostCollegeName: isCollegeHost ? hostCollegeName : '',
+      visibility,
       entryMin: rules.eventRosterMin === undefined ? rules.rosterMin : rules.eventRosterMin,
       entryMax: rules.eventRosterMax === undefined ? rules.rosterMax : rules.eventRosterMax,
       // 赛程的时间与地点在建赛时给一次，之后每场可单独改
@@ -1027,14 +1088,19 @@ async function submitTeamEntry(payload = {}, ctx) {
   if (!inScope(team, ctx) || team.status !== TEAM_STATUS.ACTIVE) return ok(refused('球队不存在或未通过审核'));
 
   const isCollegeTeam = team.type === TEAM_TYPE.COLLEGE;
+  const isCollegeUnit = team.type === TEAM_TYPE.COLLEGE_UNIT;
+  const isCollegeHostEvent = isCollegeHostedEvent(event);
   if (isCollegeCup && !isCollegeTeam) return ok(refused('石榴籽杯学院赛只接受学院代表队报名'));
   if (!isCollegeCup && isCollegeTeam) return ok(refused('学院代表队只参加石榴籽杯学院赛'));
+  if (isCollegeHostEvent && isCollegeUnit && String(team.collegeId || '').trim() !== String(event.hostCollegeId || '').trim()) {
+    return ok(refused('只有主办学院的院内分队可以报名该院级赛事'));
+  }
 
   // 院队没有队长，报名权挂在「本学院负责人」上（与学院赛交名单同一把尺子）
   const managesThisCollege = isCollegeTeam && canSchoolAction(ctx, 'manageCollege', {
     schoolId: ctx.schoolId, association: ctx.association, collegeId: team.collegeId,
   });
-  if (team.captainId !== ctx.actorId && !canManageAssociationSpace(ctx) && !managesThisCollege) {
+  if (team.captainId !== ctx.actorId && !canManageHostedEvent(ctx, event) && !managesThisCollege) {
     return ok(refused(isCollegeCup ? '只有本学院负责人可以为本院报名' : '只有队长可以为本队报名'));
   }
 
@@ -1150,7 +1216,7 @@ async function submitTeamEntry(payload = {}, ctx) {
         return refused('院队、报名或选人规则已变化，请刷新后重试');
       }
     } else if (!currentTeam || currentTeam.type === TEAM_TYPE.COLLEGE || currentTeam.status !== TEAM_STATUS.ACTIVE
-      || (currentTeam.captainId !== fresh.actorId && !canManageAssociationSpace(fresh))) {
+      || (currentTeam.captainId !== fresh.actorId && !canManageHostedEvent(fresh, currentEvent))) {
       return refused('当前无报名权限');
     }
     if (staged && Number((fresh.school && fresh.school.rosterRevision) || 0) !== expectedRosterRevision) {
@@ -1167,7 +1233,8 @@ async function submitTeamEntry(payload = {}, ctx) {
           additions.push({ key: memberKey, userId, previous: previousMember });
         }
       }
-      if (strictEntry || isCollegeTeam) {
+      const eventHostCollegeId = isCollegeHostedEvent(currentEvent) ? currentEvent.hostCollegeId : '';
+      if (strictEntry || isCollegeTeam || eventHostCollegeId) {
         if (staged) {
           // 账号状态与在册状态由补员批次复核并由 rosterRevision 锚定；
           // 学院归属仍按确定性主键复核 1 次（转院/转校会改变报名单位，不能只靠版本）。
@@ -1188,7 +1255,8 @@ async function submitTeamEntry(payload = {}, ctx) {
           }
         } else {
           // 学校池满额 30 人仍逐一复核账号、学籍和学院。超大协会名单已在补员批次复核会籍。
-          const error = await checkRosterIdentity(root, fresh, userId, isCollegeTeam ? currentTeam.collegeId : '',
+          const requiredCollegeId = isCollegeTeam ? currentTeam.collegeId : eventHostCollegeId;
+          const error = await checkRosterIdentity(root, fresh, userId, requiredCollegeId,
             isCollegeTeam && !schoolPool && roster.length <= 28);
           if (error) return refused(error);
         }
@@ -1257,7 +1325,7 @@ async function getTeamEntryRoster(payload = {}, ctx) {
   }
   if (!inScope(team, ctx)) return ok(refused('球队不存在，或不在本协会'));
 
-  const manage = canManageAssociationSpace(ctx);
+  const manage = canManageHostedEvent(ctx, event);
   const isCollegeTeamHere = team.type === TEAM_TYPE.COLLEGE;
   const managesThisCollege = isCollegeTeamHere && canSchoolAction(ctx, 'manageCollege', {
     schoolId: ctx.schoolId, association: ctx.association, collegeId: team.collegeId,
@@ -1361,17 +1429,17 @@ async function reviewTeamEntry(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以审核报名'));
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有协会负责人或主办学院体育部长/协管可以审核报名'));
 
   const key = entryKey(payload.eventId, payload.teamId);
   return ok(await ctx.repo.transaction(async root => {
     const fresh = await freshContext(root, ctx);
     if (!canReadAssociationSpace(fresh)) return refused('账号或本校身份已失效');
-    if (!canManageAssociationSpace(fresh)) return refused('当前已无赛事管理权限');
     const tx = root.forScope(fresh);
     const event = await tx.teamEvents.getById(payload.eventId);
     const entry = await tx.teamEventEntries.getById(key);
     if (!event || event.status !== TEAM_EVENT_STATUS.REGISTRATION) return refused('赛事已锁定或不在报名阶段');
+    if (!canManageHostedEvent(fresh, event)) return refused('当前已无赛事管理权限');
     if (!entry) return refused('找不到这条报名');
     if (entry.status === TEAM_ENTRY_STATUS.LOCKED) return refused('名单已锁定，不能再改');
     const status = payload.approve === true ? TEAM_ENTRY_STATUS.APPROVED : TEAM_ENTRY_STATUS.REJECTED;
@@ -1390,11 +1458,12 @@ async function lockTeamEntries(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以锁定名单'));
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有协会负责人或主办学院体育部长/协管可以锁定名单'));
 
   const repo = ctx.repo.forScope(ctx);
   const event = await repo.teamEvents.getById(payload.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
+  if (!canManageHostedEvent(ctx, event)) return ok(refused('当前已无赛事管理权限'));
   if (![TEAM_EVENT_STATUS.REGISTRATION, TEAM_EVENT_STATUS.LOCKED].includes(event.status)) {
     return ok(refused('只有在报名阶段可以锁定名单'));
   }
@@ -1454,7 +1523,7 @@ async function getTeamMatchLineup(payload = {}, ctx) {
 
   const teams = await repo.teams.listByIds([match.teamA, match.teamB]);
   const teamById = new Map(teams.map(team => [team._id, team]));
-  const manage = canManageAssociationSpace(ctx);
+  const manage = canManageHostedEvent(ctx, event);
   const captainOfMatch = [match.teamA, match.teamB].some(
     teamId => (teamById.get(teamId) || {}).captainId === ctx.actorId
   );
@@ -1551,7 +1620,7 @@ async function saveTeamMatchLineup(payload = {}, ctx) {
     const teamName = new Map();
     if (team) teamName.set(team._id, team.name);
     if (otherTeam) teamName.set(otherTeam._id, otherTeam.name);
-    if (!canManageAssociationSpace(fresh) && team.captainId !== fresh.actorId) {
+    if (!canManageHostedEvent(fresh, event) && team.captainId !== fresh.actorId) {
       return refused('只能定自己队的出场名单');
     }
 
@@ -1597,7 +1666,7 @@ async function saveTeamMatchLineup(payload = {}, ctx) {
       lineup: players,
       revision: nextRevision,
       match: matchView(next, teamName, {
-        canRecord: true, canPublish: canManageAssociationSpace(fresh), canSeePending: true,
+        canRecord: true, canPublish: canManageHostedEvent(fresh, event), canSeePending: true,
       }),
       message: '',
     };
@@ -1660,11 +1729,12 @@ async function drawTeamEvent(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以抽签'));
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有协会负责人或主办学院体育部长/协管可以抽签'));
 
   const repo = ctx.repo.forScope(ctx);
   const event = await repo.teamEvents.getById(payload.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
+  if (!canManageHostedEvent(ctx, event)) return ok(refused('当前已无赛事管理权限'));
   // 报名阶段还没锁定名单，抽签无从谈起；已开打的赛事交给下面的
   // 「已有比分」判定给出一句更准确的话
   if (event.status === TEAM_EVENT_STATUS.DRAFT || event.status === TEAM_EVENT_STATUS.REGISTRATION) {
@@ -1785,13 +1855,14 @@ async function listTeamMatches(payload = {}, ctx) {
   const repo = ctx.repo.forScope(ctx);
   const event = await repo.teamEvents.getById(payload.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
+  if (!canViewHostedEvent(ctx, event)) return ok(refused('该赛事仅限主办学院查看'));
   const strategy = teamSportStrategyFor(ctx.associationConfig || ctx.association, event);
   if (!strategy) return ok(refused('赛事运动规则与协会不符'));
   if (isRoundRobinDrawLocked(event, strategy.adapter)) {
-    return ok({ ok: true, rounds: 0, matches: [], canManage: canManageAssociationSpace(ctx), message: '' });
+    return ok({ ok: true, rounds: 0, matches: [], canManage: canManageHostedEvent(ctx, event), message: '' });
   }
 
-  const manage = canManageAssociationSpace(ctx);
+  const manage = canManageHostedEvent(ctx, event);
   // 按赛事下推（`eventId` 已在 EVENT_SCOPED 索引内，2026-10-26 第四轮审查 P-4）：
   // 原来读本协会**历年全部**团队比赛再内存过滤，赛程页每打开一次就翻若干页 RPC。
   const rows = (await repo.teamMatches.listByEvent(event._id))
@@ -1834,9 +1905,9 @@ function toScore(value) {
   return n;
 }
 
-async function canRecordTeamMatch(match, ctx, repo, cache = null) {
+async function canRecordTeamMatch(match, ctx, repo, cache = null, event = null) {
   if (!ctx.actorId || !canReadAssociationSpace(ctx)) return false;
-  if (canManageAssociationSpace(ctx)) return true;
+  if (event ? canManageHostedEvent(ctx, event) : canManageAssociationSpace(ctx)) return true;
   // 被指派为这一场的记录员，就负责录这一场——指派了却录不了，等于白指派
   if (ctx.actorId && match.recorderId && match.recorderId === ctx.actorId) return true;
   const teamA = cache && cache.teamA !== undefined ? cache.teamA : await repo.teams.getById(match.teamA);
@@ -1967,7 +2038,7 @@ async function recordTeamMatch(payload = {}, ctx) {
     if (match.status === TEAM_MATCH_STATUS.CANCELED) return refused('这场已取消');
     if (match.status === TEAM_MATCH_STATUS.LIVE) return refused('请在实时计分台结束比赛后提交比分');
 
-    if (!(await canRecordTeamMatch(match, fresh, tx))) {
+    if (!(await canRecordTeamMatch(match, fresh, tx, null, event))) {
       return refused('只有协会管理者或参赛队队长可以录分');
     }
 
@@ -2140,14 +2211,16 @@ async function publishTeamMatch(payload = {}, ctx) {
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
   if (!supportsMatchData(ctx)) return ok(refused('该运动的录分、名单及统计功能尚未开放'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以发布成绩'));
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有协会负责人或主办学院体育部长/协管可以发布成绩'));
 
   const result = await ctx.repo.transaction(async (root) => {
     const tx = root.forScope({ schoolId: ctx.schoolId, association: ctx.association });
     const fresh = await freshContext(root, ctx);
     if (!canReadAssociationSpace(fresh)) return refused('账号或本校身份已失效');
     if (!assertTeamSport(fresh)) return refused('该协会不是团队项目');
-    if (!canManageAssociationSpace(fresh)) return refused('只有协会负责人及以上可以发布成绩');
+    if (!canManageAssociationSpace(fresh) && !isActiveCollegeHost(fresh)) {
+      return refused('只有协会负责人或主办学院体育部长/协管可以发布成绩');
+    }
 
     const match = await tx.teamMatches.getById(payload.matchId);
     if (!inScope(match, ctx)) return refused('比赛不存在，或不在本协会');
@@ -2172,6 +2245,7 @@ async function publishTeamMatch(payload = {}, ctx) {
     if (!inScope(event, ctx) || !supportsMatchData(fresh, event, match)) {
       return refused('赛事运动规则与协会不符，或成绩发布功能尚未开放');
     }
+    if (!canManageHostedEvent(fresh, event)) return refused('当前已无赛事管理权限');
     if (reopening && !canReopenPublishedScore(event, match)) return refused('该比分已用于后续轮次或赛事已结算，不能退回');
     if (![TEAM_EVENT_STATUS.SCHEDULED, TEAM_EVENT_STATUS.RUNNING].includes(event.status)) {
       return refused('赛事当前不能发布或退回比分');
@@ -2283,13 +2357,15 @@ async function reviewTeamMatchStats(payload = {}, ctx) {
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
   if (!supportsMatchData(ctx)) return ok(refused('该运动的录分、名单及统计功能尚未开放'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以审核统计'));
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有协会负责人或主办学院体育部长/协管可以审核统计'));
 
   const result = await ctx.repo.transaction(async (root) => {
     const tx = root.forScope({ schoolId: ctx.schoolId, association: ctx.association });
     const fresh = await freshContext(root, ctx);
     if (!canReadAssociationSpace(fresh)) return refused('账号或本校身份已失效');
-    if (!canManageAssociationSpace(fresh)) return refused('只有协会负责人及以上可以审核统计');
+    if (!canManageAssociationSpace(fresh) && !isActiveCollegeHost(fresh)) {
+      return refused('只有协会负责人或主办学院体育部长/协管可以审核统计');
+    }
 
     const match = await tx.teamMatches.getById(payload.matchId);
     if (!inScope(match, ctx)) return refused('比赛不存在，或不在本协会');
@@ -2297,6 +2373,7 @@ async function reviewTeamMatchStats(payload = {}, ctx) {
     if (!inScope(event, ctx) || !supportsMatchData(fresh, event, match)) {
       return refused('赛事运动规则与协会不符，或统计功能尚未开放');
     }
+    if (!canManageHostedEvent(fresh, event)) return refused('当前已无赛事管理权限');
     if (match.status !== TEAM_MATCH_STATUS.PUBLISHED) {
       return refused('这场还没发布，统计跟随比赛一起发布');
     }
@@ -2420,13 +2497,14 @@ async function getTeamMatchSchedule(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以排赛程'));
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有协会负责人或主办学院体育部长/协管可以排赛程'));
 
   const repo = ctx.repo.forScope(ctx);
   const match = await repo.teamMatches.getById(payload.matchId);
   if (!inScope(match, ctx)) return ok(refused('比赛不存在，或不在本协会'));
   const event = await repo.teamEvents.getById(match.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
+  if (!canManageHostedEvent(ctx, event)) return ok(refused('当前已无赛事管理权限'));
 
   const teams = await repo.teams.listByIds([match.teamA, match.teamB]);
   const teamName = new Map(teams.map(team => [team._id, team.name]));
@@ -2464,19 +2542,22 @@ async function updateTeamMatchSchedule(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以排赛程'));
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有协会负责人或主办学院体育部长/协管可以排赛程'));
 
   const result = await ctx.repo.transaction(async (root) => {
     const tx = root.forScope({ schoolId: ctx.schoolId, association: ctx.association });
     const fresh = await freshContext(root, ctx);
     if (!canReadAssociationSpace(fresh)) return refused('账号或本校身份已失效');
     if (!assertTeamSport(fresh)) return refused('该协会不是团队项目');
-    if (!canManageAssociationSpace(fresh)) return refused('只有协会负责人及以上可以排赛程');
+    if (!canManageAssociationSpace(fresh) && !isActiveCollegeHost(fresh)) {
+      return refused('只有协会负责人或主办学院体育部长/协管可以排赛程');
+    }
 
     const match = await tx.teamMatches.getById(payload.matchId);
     if (!inScope(match, ctx)) return refused('比赛不存在，或不在本协会');
     const event = await tx.teamEvents.getById(match.eventId);
     if (!inScope(event, ctx)) return refused('赛事不存在，或不在本协会');
+    if (!canManageHostedEvent(fresh, event)) return refused('当前已无赛事管理权限');
     if (event.status === TEAM_EVENT_STATUS.FINISHED) return refused('赛事已结束，不能再改赛程');
     if (event.status === TEAM_EVENT_STATUS.CANCELED) return refused('赛事已取消');
     if (match.status === TEAM_MATCH_STATUS.CANCELED) return refused('这场已取消');
@@ -2589,7 +2670,7 @@ async function updateTeamRoundSchedule(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以排赛程'));
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有协会负责人或主办学院体育部长/协管可以排赛程'));
 
   const shift = Number(payload.shiftMinutes);
   if (!Number.isInteger(shift) || shift === 0) return ok(refused('顺延分钟数需为非零整数'));
@@ -2608,6 +2689,7 @@ async function updateTeamRoundSchedule(payload = {}, ctx) {
   const repo = ctx.repo.forScope(ctx);
   const event = await repo.teamEvents.getById(payload.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
+  if (!canManageHostedEvent(ctx, event)) return ok(refused('当前已无赛事管理权限'));
   if (event.status === TEAM_EVENT_STATUS.FINISHED) return ok(refused('赛事已结束，不能再改赛程'));
   if (event.status === TEAM_EVENT_STATUS.CANCELED) return ok(refused('赛事已取消'));
 
@@ -2625,12 +2707,15 @@ async function updateTeamRoundSchedule(payload = {}, ctx) {
     const tx = root.forScope({ schoolId: ctx.schoolId, association: ctx.association });
     const fresh = await freshContext(root, ctx);
     if (!canReadAssociationSpace(fresh)) return refused('账号或本校身份已失效');
-    if (!canManageAssociationSpace(fresh)) return refused('只有协会负责人及以上可以排赛程');
+    if (!canManageAssociationSpace(fresh) && !isActiveCollegeHost(fresh)) {
+      return refused('只有协会负责人或主办学院体育部长/协管可以排赛程');
+    }
 
     const currentEvent = await tx.teamEvents.getById(event._id);
     if (!currentEvent || [TEAM_EVENT_STATUS.FINISHED, TEAM_EVENT_STATUS.CANCELED].includes(currentEvent.status)) {
       return refused('赛事已结束，不能再改赛程');
     }
+    if (!canManageHostedEvent(fresh, currentEvent)) return refused('当前已无赛事管理权限');
     const receipts = Array.isArray(currentEvent.scheduleShiftRequests)
       ? currentEvent.scheduleShiftRequests : [];
     if (receiptKey) {
@@ -2689,11 +2774,12 @@ async function advanceTeamRound(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以编排赛程'));
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有协会负责人或主办学院体育部长/协管可以编排赛程'));
 
   const repo = ctx.repo.forScope(ctx);
   const event = await repo.teamEvents.getById(payload.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
+  if (!canManageHostedEvent(ctx, event)) return ok(refused('当前已无赛事管理权限'));
   if (event.format !== EVENT_FORMAT.SINGLE_ELIM) return ok(refused('循环赛没有下一轮'));
   if (!event.draw || !Array.isArray(event.draw.slots) || event.draw.slots.length < 2) {
     return ok(refused('还没有抽签'));
@@ -2753,11 +2839,12 @@ async function settleTeamEvent(payload = {}, ctx) {
   if (!ctx.actorId) return ok(refused('请先登录'));
   if (!canReadAssociationSpace(ctx)) return ok(refused('账号或本校在册会员身份已失效，无权访问本协会'));
   if (!assertTeamSport(ctx)) return ok(refused('该协会不是团队项目'));
-  if (!canManageAssociationSpace(ctx)) return ok(refused('只有协会负责人及以上可以结算名次'));
+  if (!canManageAssociationSpace(ctx) && !isActiveCollegeHost(ctx)) return ok(refused('只有协会负责人或主办学院体育部长/协管可以结算名次'));
 
   const repo = ctx.repo.forScope(ctx);
   const event = await repo.teamEvents.getById(payload.eventId);
   if (!inScope(event, ctx)) return ok(refused('赛事不存在，或不在本协会'));
+  if (!canManageHostedEvent(ctx, event)) return ok(refused('当前已无赛事管理权限'));
   if (event.status === TEAM_EVENT_STATUS.CANCELED) return ok(refused('赛事已取消'));
   if (event.status === TEAM_EVENT_STATUS.FINISHED && (event.placements || []).length) {
     const entries = await repo.teamEventEntries.listByEvent(event._id);
@@ -3017,7 +3104,7 @@ async function getTeamMatchStats(payload = {}, ctx) {
   const teams = await repo.teams.listByIds([match.teamA, match.teamB]);
   const teamById = new Map(teams.map(team => [team._id, team]));
   const teamName = new Map(teams.map(team => [team._id, team.name]));
-  const manage = canManageAssociationSpace(ctx);
+  const manage = canManageHostedEvent(ctx, event);
   const captain = [match.teamA, match.teamB].some(
     teamId => (teamById.get(teamId) || {}).captainId === ctx.actorId
   );
@@ -3144,7 +3231,7 @@ async function saveTeamMatchStats(payload = {}, ctx) {
     if (event.status === TEAM_EVENT_STATUS.FINISHED) return refused('赛事已结束，统计不能再改');
     if (match.status === TEAM_MATCH_STATUS.CANCELED) return refused('这场已取消');
     if (match.status === TEAM_MATCH_STATUS.LIVE) return refused('请在实时计分台记录球员统计');
-    if (!(await canRecordTeamMatch(match, fresh, tx))) {
+    if (!(await canRecordTeamMatch(match, fresh, tx, null, event))) {
       return refused('只有协会管理者或参赛队队长可以录统计');
     }
 
@@ -3994,7 +4081,7 @@ async function liveWriteTarget(root, ctx, matchId) {
     return { error: '该运动不支持实时计分' };
   }
   const teamCache = {};
-  if (!(await canRecordTeamMatch(match, fresh, tx, teamCache))) return { error: '你无权为这场比赛计分' };
+  if (!(await canRecordTeamMatch(match, fresh, tx, teamCache, event))) return { error: '你无权为这场比赛计分' };
   return { fresh, tx, match, event, teamCache };
 }
 

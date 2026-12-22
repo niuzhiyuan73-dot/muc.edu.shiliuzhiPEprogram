@@ -15,8 +15,15 @@
     <view class="field-note">当前协会尚未声明可用建赛表单，请联系协会负责人或平台管理员。</view>
   </view>
   <view wx:if="{{creating && !isFootball && eventFormMode !== 'unsupported'}}" class="card">
-    <view class="card-title">{{isCollegeCup ? '发起学院赛' : '新建赛事'}}</view>
+    <view class="card-title">{{isCollegeCup ? '发起学院赛' : (isCollegeHost ? '发起院级团队赛' : '新建赛事')}}</view>
     <view wx:if="{{isCollegeCup}}" class="field-note">本赛事为石榴籽杯学院赛：一院一队，由学院负责人以本院代表队报名，比赛规则与普通赛事相同。</view>
+    <view wx:if="{{isCollegeHost && !isCollegeCup}}" class="field-note">院级团队赛：仅限主办学院成员参加，赛程与比分规则与普通赛事相同。</view>
+    <view wx:if="{{isCollegeHost && !isCollegeCup}}" class="field">
+      <view class="field-label">可见范围</view>
+      <picker mode="selector" range="{{visibilityModes}}" value="{{visibilityIndex}}" bindchange="onPickVisibility">
+        <view class="picker">{{visibilityModes[visibilityIndex]}}</view>
+      </picker>
+    </view>
     <input
       class="create-input"
       placeholder="赛事名称（2–30 字）"
@@ -56,7 +63,7 @@
   <view wx:elif="{{error}}" class="hint">{{error}}</view>
   <view wx:elif="{{events.length === 0}}" class="hint">
     <view>还没有赛事</view>
-    <view wx:if="{{canManage}}" class="hint-sub">点右下角「建赛」开始第一届</view>
+    <view wx:if="{{canManage || canCreateCollege}}" class="hint-sub">点右下角「建赛」开始第一届</view>
   </view>
 
   <view wx:else class="event-list">
@@ -71,6 +78,7 @@
         <view class="event-name">
           {{item.name}}
           <text wx:if="{{item.isCollegeCup}}" class="tag tag-rank">学院赛</text>
+          <text wx:if="{{item.hostScope === 'college'}}" class="tag tag-warning">院级{{item.hostCollegeName ? ' · ' + item.hostCollegeName : ''}}</text>
         </view>
         <view class="event-meta">{{item.rulesText}}</view>
         <view class="event-meta">{{item.entryCount}} {{item.isCollegeCup ? '个学院' : '支球队'}}报名</view>
@@ -82,5 +90,5 @@
     </view>
   </view>
 
-  <view wx:if="{{canManage && !creating}}" class="fab" bindtap="onOpenCreate">＋ 建赛</view>
+  <view wx:if="{{(canManage || canCreateCollege) && !creating}}" class="fab" bindtap="onOpenCreate">＋ 建赛</view>
 </view>

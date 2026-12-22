@@ -19,7 +19,7 @@ const identity = require('../../services/school-identity.js');
 const { isCustomAssociationId, isKnownAssociation } = require('../../shared/utils/associations.js');
 const { currentThemeClass, currentThemeStyle } = require('../../services/branding.js');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
-const { CUP_MODE } = require('../../shared/utils/constants.js');
+const { CUP_MODE, EVENT_HOST_SCOPE, EVENT_VISIBILITY } = require('../../shared/utils/constants.js');
 const { eventFormConfigOf } = require('../services/team-event-form-view.js');
 
 /** 首版支持的赛制：与 team-event-service 的 FORMATS 保持一致 */
@@ -61,6 +61,12 @@ Page({
      */
     cupMode: '',
     isCollegeCup: false,
+    /** 院级自办团队赛能力与表单状态 */
+    canCreateCollege: false,
+    canHostCollegeId: '',
+    isCollegeHost: false,
+    visibilityModes: ['校内公开可见', '仅主办学院可见'],
+    visibilityIndex: 0,
   },
 
   async onLoad(query = {}) {
@@ -104,6 +110,8 @@ Page({
       presetIndex,
       cupMode,
       isCollegeCup: cupMode === CUP_MODE.COLLEGE,
+      isCollegeHost: !cupMode && query.hostScope === EVENT_HOST_SCOPE.COLLEGE,
+      canHostCollegeId: query.hostCollegeId ? String(query.hostCollegeId) : '',
     });
     // create=1：从杯赛页「发起学院赛」直接落在建赛面板上，少点一次
     if (String(query.create || '') === '1') {
@@ -132,6 +140,9 @@ Page({
         loading: false,
         events,
         canManage: result.canManage === true,
+        canCreateCollege: result.canCreateCollege === true,
+        canHostCollegeId: result.canHostCollegeId || this.data.canHostCollegeId || '',
+        isCollegeHost: this.data.isCollegeHost || (result.canManage !== true && result.canCreateCollege === true),
       };
       if ((this.reuseEventId || this.reuseLatest) && events.length > 0) {
         let wantedId = this.reuseEventId;
@@ -192,6 +203,21 @@ Page({
     this.setData({ placementTop8: event.detail.value === true });
   },
 
+  onPickVisibility(event) {
+    const index = Number(event.detail.value);
+    if (index !== 0 && index !== 1) return;
+    this.setData({ visibilityIndex: index });
+  },
+
+  hostPayload() {
+    if (!this.data.isCollegeHost || this.data.cupMode) return {};
+    return {
+      hostScope: EVENT_HOST_SCOPE.COLLEGE,
+      hostCollegeId: this.data.canHostCollegeId,
+      visibility: this.data.visibilityIndex === 1 ? EVENT_VISIBILITY.COLLEGE_ONLY : EVENT_VISIBILITY.SCHOOL,
+    };
+  },
+
   async onSubmitCreate() {
     if (this.data.isFootball) return undefined;
     if (this.data.submitting) return undefined;
@@ -211,6 +237,7 @@ Page({
         ...(format.value === 'single_elim' && this.data.placementTop8 ? { placementMode: 'top8' } : {}),
         // 普通赛事不带这个字段：请求体里没有杯赛标记，才不会被误读成学院赛
         ...(this.data.cupMode ? { cupMode: this.data.cupMode } : {}),
+        ...this.hostPayload(),
       });
       if (!result.ok) {
         this.setData({ submitting: false, notice: result.message || '建赛失败', noticeError: true });
@@ -241,6 +268,7 @@ Page({
       const result = await space.forScope(this.scope).createTeamEvent({
         ...(event.detail || {}),
         ...(this.data.cupMode ? { cupMode: this.data.cupMode } : {}),
+        ...this.hostPayload(),
       });
       if (!result || !result.ok) {
         this.setData({ submitting: false, noticeError: true, notice: result?.message || '建赛失败' });

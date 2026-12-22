@@ -15,6 +15,17 @@
 
   <block wx:else>
 
+    <!-- ========== 院级赛事提示与可见性 ========== -->
+    <view wx:if="{{isCollegeHost}}" class="card">
+      <view class="card-subtitle">院级赛事：仅限主办学院成员报名，不计入校级等级分与赛季积分。</view>
+      <view class="field-row">
+        <view class="field-label">可见范围</view>
+        <picker mode="selector" range="{{visibilityModes}}" value="{{visibilityIndex}}" bindchange="onPickVisibility">
+          <view class="field-value">{{visibilityModes[visibilityIndex]}} ›</view>
+        </picker>
+      </view>
+    </view>
+
     <!-- ========== 基本信息 ========== -->
     <view class="card">
       <button class="experience-fold-head" data-group="group-3" bindtap="onToggleFormGroup"><text>赛事信息</text><text>{{formFolds['group-3'] ? '展开 ＋' : '收起 －'}}</text></button><view hidden="{{formFolds['group-3']}}">

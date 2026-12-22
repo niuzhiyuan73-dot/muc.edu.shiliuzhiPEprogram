@@ -18,10 +18,13 @@
  * ============================================================
  */
 
-const { canSchoolAction, isPlatformAdminCtx, isLocalActiveMember, schoolReadable } = require('./school-permission.js');
+const {
+  canSchoolAction, isPlatformAdminCtx, isLocalActiveMember, schoolReadable, isActiveCollegeHost,
+} = require('./school-permission.js');
 const { SPORT_TYPE, isTeamSport } = require('../../shared/utils/associations.js');
 const { getBuiltinAssociation } = require('../../shared/associations/registry.js');
 const { ASSOCIATION_ENGINE } = require('../../shared/associations/custom.js');
+const { EVENT_HOST_SCOPE, EVENT_VISIBILITY } = require('../../shared/utils/constants.js');
 
 /**
  * 能不能管理本协会空间（建组、选人、发通知、发训练、确认签到）。
@@ -97,10 +100,32 @@ function scoringModeBlocker(ctx, record) {
   return '';
 }
 
+/** 判断是否为院级主办赛事（个人/双打或团队赛）。 */
+function isCollegeHostedEvent(event) {
+  return Boolean(event && event.hostScope === EVENT_HOST_SCOPE.COLLEGE && event.hostCollegeId);
+}
+
+/** 能不能管理某场赛事：协会管理者，或持有 college_host 的主办学院部长/协管。 */
+function canManageHostedEvent(ctx, event) {
+  if (canManageAssociationSpace(ctx)) return true;
+  return isCollegeHostedEvent(event) && isActiveCollegeHost(ctx, event.hostCollegeId);
+}
+
+/** 能不能查看某场赛事（college_only 仅主办学院成员与管理者可见）。 */
+function canViewHostedEvent(ctx, event) {
+  if (!canReadAssociationSpace(ctx)) return false;
+  if (!isCollegeHostedEvent(event) || event.visibility !== EVENT_VISIBILITY.COLLEGE_ONLY) return true;
+  if (canManageAssociationSpace(ctx) || isActiveCollegeHost(ctx, event.hostCollegeId)) return true;
+  return Boolean(isLocalActiveMember(ctx) && ctx.schoolMember.collegeId === event.hostCollegeId);
+}
+
 module.exports = {
   canManageAssociationSpace,
   canParticipateInAssociation,
   canReadAssociationSpace,
+  isCollegeHostedEvent,
+  canManageHostedEvent,
+  canViewHostedEvent,
   supportsPersonalMatches,
   personalScoreBlocker,
   personalEventBlocker,

@@ -46,7 +46,7 @@
     <view class="card">
       <view class="list-head">
         <view class="list-head-title">全部赛事</view>
-        <view wx:if="{{view.canPublish}}" class="event-publish" bindtap="onOpenPublish">＋ 发布</view>
+        <view wx:if="{{view.canPublish || view.canPublishCollege}}" class="event-publish" bindtap="onOpenPublish">＋ 发布</view>
       </view>
 
       <view wx:if="{{!view.hasEvents}}" class="empty-state event-empty">
@@ -67,6 +67,8 @@
             <text wx:if="{{item.associationGlyph}}" class="event-assoc-glyph">{{item.associationGlyph}}</text>
             <text class="event-name">{{item.title}}</text>
             <text wx:if="{{item.pinned}}" class="tag tag-danger">置顶</text>
+            <text wx:if="{{item.isCollegeHost}}" class="tag tag-warning">院级{{item.hostCollegeName ? ' · ' + item.hostCollegeName : ''}}</text>
+            <text wx:if="{{item.rated === false}}" class="tag tag-gray">不计分</text>
             <text class="tag {{item.isSignup ? 'tag-success' : (item.isOngoing ? 'tag-warning' : 'tag-gray')}}">{{item.statusLabel}}</text>
           </view>
           <view class="event-meta">
