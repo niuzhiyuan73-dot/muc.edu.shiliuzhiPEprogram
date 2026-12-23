@@ -98,6 +98,7 @@
       >{{item.label}}</view>
     </scroll-view>
 
+    <view wx:if="{{multiDisabled}}" class="meet-section-hint">自助报名 + 自定义班级/分队仅支持单人项目；多人/接力请改用「无分队」或统一选拔模式</view>
     <view wx:if="{{loading}}" class="loading">正在加载项目库…</view>
 
     <view wx:for="{{templates}}" wx:key="templateId" class="card meet-tpl">
@@ -110,7 +111,7 @@
           wx:for="{{item.groupOptions}}"
           wx:for-item="option"
           wx:key="group"
-          class="meet-group {{option.picked ? 'is-picked' : ''}}"
+          class="meet-group {{option.picked ? 'is-picked' : ''}} {{item.disabled ? 'is-disabled' : ''}}"
           data-template-id="{{item.templateId}}"
           data-group="{{option.group}}"
           bindtap="onToggleGroup"

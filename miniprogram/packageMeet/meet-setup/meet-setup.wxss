@@ -16,8 +16,10 @@
 .meet-tpl-groups { margin-top: 12rpx; display: flex; gap: 12rpx; align-items: center; flex-wrap: wrap; }
 .meet-group { padding: 6rpx 20rpx; border-radius: 999rpx; border: 1rpx solid #ddd; font-size: var(--font-xs); color: #555; }
 .meet-group.is-picked { background: var(--color-primary); border-color: var(--color-primary); color: #fff; }
+.meet-group.is-disabled { opacity: 0.45; border-style: dashed; }
 .meet-tpl-note { font-size: var(--font-2xs); color: #999; }
 .meet-section-title { margin: 24rpx 0 12rpx; font-size: var(--font-sm); font-weight: 600; color: #555; }
+.meet-section-hint { margin: 12rpx 0; padding: 12rpx 20rpx; border-radius: 12rpx; background: var(--color-primary-light); color: var(--color-primary); font-size: var(--font-caption); }
 .meet-pick { padding: 18rpx 24rpx; margin-bottom: 12rpx; }
 .meet-pick-name { font-size: var(--font-sm); font-weight: 500; }
 .meet-pick-meta { margin-top: 6rpx; font-size: var(--font-xs); color: #888; display: flex; gap: 16rpx; }

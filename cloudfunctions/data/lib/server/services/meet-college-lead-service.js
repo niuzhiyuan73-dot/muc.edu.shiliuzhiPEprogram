@@ -516,10 +516,17 @@ async function revokeMeetCollegeLead(payload = {}, ctx) {
       }
     }
     const transfersToCancel = [];
+    const incomingFromLeads = new Map();
     for (const tr of prePendingTransfers) {
       const freshTr = await tx.sportsMeetCollegeLeads.getById(tr._id);
       if (freshTr && freshTr.kind === 'transfer' && freshTr.status === MEET_TRANSFER_STATUS.PENDING) {
         transfersToCancel.push({ key: tr._id, doc: freshTr });
+        if (freshTr.toUserId === targetUserId && freshTr.fromUserId) {
+          const fkNew = meetCollegeLeadKey(fresh.schoolId, college.value, freshTr.fromUserId);
+          const fkLegacy = meetCollegeLeadKey(fresh.schoolId, college.value);
+          if (!incomingFromLeads.has(fkNew)) incomingFromLeads.set(fkNew, await tx.sportsMeetCollegeLeads.getById(fkNew));
+          if (!incomingFromLeads.has(fkLegacy)) incomingFromLeads.set(fkLegacy, await tx.sportsMeetCollegeLeads.getById(fkLegacy));
+        }
       }
     }
 
@@ -600,12 +607,26 @@ async function revokeMeetCollegeLead(payload = {}, ctx) {
         });
         revokedAssistantCount += 1;
       }
-      for (const { key, doc: tr } of transfersToCancel) {
-        await tx.sportsMeetCollegeLeads.set(key, {
-          ...tr,
-          status: MEET_TRANSFER_STATUS.CANCELED,
-          updatedAt: now,
-        });
+    }
+    for (const { key, doc: tr } of transfersToCancel) {
+      await tx.sportsMeetCollegeLeads.set(key, {
+        ...tr,
+        status: MEET_TRANSFER_STATUS.CANCELED,
+        respondedAt: now,
+        updatedAt: now,
+      });
+      if (tr.toUserId === targetUserId && tr.fromUserId && tr.fromUserId !== targetUserId) {
+        const fkNew = meetCollegeLeadKey(fresh.schoolId, college.value, tr.fromUserId);
+        const fkLegacy = meetCollegeLeadKey(fresh.schoolId, college.value);
+        const newDoc = incomingFromLeads.get(fkNew);
+        const legDoc = incomingFromLeads.get(fkLegacy);
+        if (isLeadDoc(newDoc) && newDoc.outgoingTransferTo === targetUserId) {
+          await tx.sportsMeetCollegeLeads.set(fkNew, { ...newDoc, outgoingTransferTo: '', updatedAt: now });
+        }
+        if (isLegacyMatch(legDoc, fresh.schoolId, college.value, tr.fromUserId)
+          && legDoc.outgoingTransferTo === targetUserId) {
+          await tx.sportsMeetCollegeLeads.set(fkLegacy, { ...legDoc, outgoingTransferTo: '', updatedAt: now });
+        }
       }
     }
     await tx.sportsMeetCollegeLeads.set(fenceKey, {

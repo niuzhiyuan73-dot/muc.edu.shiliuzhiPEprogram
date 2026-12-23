@@ -496,6 +496,7 @@ test('P2-2, P2-3 & P2-4 回归：updateMeetDraft 切换 unitMode 清理旧单位
   // 保存自定义单位并发布报名，校验冒号 unitId 业务拒绝、跨分队报名被拒、listMeetEntries 返回 collegeName
   const resaved = await call(repo, 'saveMeetUnits', { units: [{ unitId: u1.unitId, name: '计科1班' }, { unitId: u2.unitId, name: '计科2班' }] }, { actor: 'dir_c01', meetId });
   assert.equal(resaved.ok, true, resaved.message);
+  assert.equal(resaved.unitCount, 2);
   const ev1 = await call(repo, 'configureMeetEvent', { templateId: 'sprint-100m', group: 'male', perCollegeLimit: 5, rounds: 'final' }, { actor: 'dir_c01', meetId });
   const ev2 = await call(repo, 'configureMeetEvent', { templateId: 'sprint-200m', group: 'male', perCollegeLimit: 5, rounds: 'final' }, { actor: 'dir_c01', meetId });
   await call(repo, 'publishMeetRegistration', { openAt: OPEN_AT, closeAt: CLOSE_AT }, { actor: 'dir_c01', meetId });
@@ -542,4 +543,79 @@ test('P1-A 回归：自助报2项撤回1项后保留单位锁定，再跨分队�
   const crossUnit = await call(repo, 'submitMeetSelfEntry', { eventKey: ev2.event.eventKey, unitId: u2.unitId }, { actor: 'stu_c01_m1', meetId });
   assert.equal(crossUnit.ok, false);
   assert.match(crossUnit.message, /跨单位/);
+});
+
+test('复核修复 2：saveMeetUnits 分批写后 unitCount 与实际活跃单位一致', async () => {
+  const repo = fixture();
+  const created = await call(repo, 'createSportsMeet', baseMeet({
+    units: [{ name: '初始班' }],
+  }), { actor: 'dir_c01' });
+  assert.equal(created.ok, true, created.message);
+  const meetId = created.meet.meetId;
+
+  // 40 个单位超过单事务 100 次预算，拆两批提交；每批提交的 unitCount 都应与该批后活跃集合一致
+  const units = await call(repo, 'listMeetUnits', {}, { actor: 'dir_c01', meetId });
+  const initialId = units.units[0].unitId;
+  const next = Array.from({ length: 40 }, (_, i) => ({ name: `新增班${i + 1}` }));
+  const saved = await call(repo, 'saveMeetUnits', { units: next }, { actor: 'dir_c01', meetId });
+  assert.equal(saved.ok, true, saved.message);
+  assert.equal(saved.unitCount, 40);
+  const active = (await repo.forMeet({ schoolId: 'muc', meetId }).sportsMeetColleges.list())
+    .filter(row => row.active !== false);
+  assert.equal(active.length, 40);
+  assert.equal((await repo.sportsMeets.getById(meetId)).unitCount, 40);
+  assert.equal(active.some(row => row.collegeId === initialId), false, '草稿期删除的旧单位应停用');
+
+  // 报名期删减会增加 ops（改名 + 停用），unitCount 仍与活跃集合一致
+  const cfg = await call(repo, 'configureMeetEvent', {
+    templateId: 'sprint-100m', group: 'male', perCollegeLimit: 5, rounds: 'final',
+  }, { actor: 'dir_c01', meetId });
+  assert.equal(cfg.ok, true, cfg.message);
+  const published = await call(repo, 'publishMeetRegistration', { openAt: OPEN_AT, closeAt: CLOSE_AT }, { actor: 'dir_c01', meetId });
+  assert.equal(published.ok, true, published.message);
+  const keep = saved.units.slice(0, 30).map(row => ({ unitId: row.unitId, name: row.name }));
+  const trimmed = await call(repo, 'saveMeetUnits', { units: keep }, { actor: 'dir_c01', meetId });
+  assert.equal(trimmed.ok, false, '报名期不允许删除已有单位');
+  const renamed = await call(repo, 'saveMeetUnits', {
+    units: saved.units.map((row, i) => ({ unitId: row.unitId, name: `${row.name}改` })),
+  }, { actor: 'dir_c01', meetId });
+  assert.equal(renamed.ok, true, renamed.message);
+  assert.equal(renamed.unitCount, 40);
+  assert.equal((await repo.sportsMeets.getById(meetId)).unitCount, 40);
+});
+
+test('复核修复 3：自助报名 + 自定义分队禁配多人/接力项目，切模式也受同一把尺子约束', async () => {
+  const repo = fixture();
+  const created = await call(repo, 'createSportsMeet', baseMeet({
+    registrationMode: MEET_REGISTRATION_MODE.SELF_DIRECT,
+    unitMode: MEET_UNIT_MODE.CUSTOM,
+    units: [{ name: '计科1班' }, { name: '计科2班' }],
+  }), { actor: 'dir_c01' });
+  assert.equal(created.ok, true, created.message);
+  const meetId = created.meet.meetId;
+
+  const singleOk = await call(repo, 'configureMeetEvent', {
+    templateId: 'sprint-100m', group: 'male', perCollegeLimit: 5, rounds: 'final',
+  }, { actor: 'dir_c01', meetId });
+  assert.equal(singleOk.ok, true, singleOk.message);
+  const relayBlocked = await call(repo, 'configureMeetEvent', {
+    templateId: 'relay-4x100', group: 'male', perCollegeLimit: 2, rounds: 'final',
+  }, { actor: 'dir_c01', meetId });
+  assert.equal(relayBlocked.ok, false);
+  assert.match(relayBlocked.message, /仅支持单人项目/);
+
+  // 先切「无分队」配好多人项，再切回「自定义分队」应被 updateMeetDraft 拦下
+  const toNone = await call(repo, 'updateMeetDraft', { unitMode: MEET_UNIT_MODE.NONE }, { actor: 'dir_c01', meetId });
+  assert.equal(toNone.ok, true, toNone.message);
+  const relayOk = await call(repo, 'configureMeetEvent', {
+    templateId: 'relay-4x100', group: 'male', perCollegeLimit: 2, rounds: 'final',
+  }, { actor: 'dir_c01', meetId });
+  assert.equal(relayOk.ok, true, relayOk.message);
+  const backToCustom = await call(repo, 'updateMeetDraft', { unitMode: MEET_UNIT_MODE.CUSTOM }, { actor: 'dir_c01', meetId });
+  assert.equal(backToCustom.ok, false);
+  assert.match(backToCustom.message, /已配置多人\/接力项目/);
+
+  // 统一选拔 + 无分队不受影响
+  const toCollegeLead = await call(repo, 'updateMeetDraft', { registrationMode: MEET_REGISTRATION_MODE.COLLEGE_LEAD }, { actor: 'dir_c01', meetId });
+  assert.equal(toCollegeLead.ok, true, toCollegeLead.message);
 });

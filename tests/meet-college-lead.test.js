@@ -583,3 +583,36 @@ test('P1-1 & P1-2 回归：部长不能修改/撤销校管直任协管；接任�
   const trAfterPromote = await repo.sportsMeetCollegeLeads.getById(meetCollegeTransferKey(SCHOOL, 'c01', 'u_asst'));
   assert.equal(trAfterPromote.status, MEET_TRANSFER_STATUS.CANCELED);
 });
+
+test('复核修复：撤销部长/协管时取消指向其的待确认交接单并清空发起人 outgoingTransferTo', async () => {
+  const repo = makeRepo();
+  const admin = await ctxOf(repo, 'u_admin');
+  await grantMeetCollegeLead({ collegeId: 'c01', userId: 'u_lead', leadRole: 'director', scopes: ['meet'] }, admin);
+  await grantMeetCollegeLead({ collegeId: 'c01', userId: 'u_asst', leadRole: 'assistant', scopes: ['meet'] }, await ctxOf(repo, 'u_lead'));
+  await requestMeetCollegeDirectorTransfer(
+    { collegeId: 'c01', toUserId: 'u_asst', confirmed: true },
+    await ctxOf(repo, 'u_lead'),
+  );
+  const trKey = meetCollegeTransferKey(SCHOOL, 'c01', 'u_asst');
+  assert.equal((await readLead(repo, 'c01', 'u_lead')).outgoingTransferTo, 'u_asst');
+
+  // 撤销接任人 u_asst（协管档）→ 即使不走 DIRECTOR 分支，交接单也取消且发起人不再挂 outgoingTransferTo
+  const revokedAsst = await revokeMeetCollegeLead({ collegeId: 'c01', userId: 'u_asst' }, admin);
+  assert.equal(revokedAsst.ok, true);
+  const trAfter = await repo.sportsMeetCollegeLeads.getById(trKey);
+  assert.equal(trAfter.status, MEET_TRANSFER_STATUS.CANCELED);
+  assert.equal(trAfter.respondedAt, trAfter.updatedAt);
+  assert.equal((await readLead(repo, 'c01', 'u_lead')).outgoingTransferTo, '');
+
+  // 撤销原发起人 u_lead → 其发起的交接单同样取消并补 respondedAt、清空本人 outgoingTransferTo
+  await grantMeetCollegeLead({ collegeId: 'c01', userId: 'u_asst', leadRole: 'assistant', scopes: ['meet'] }, admin);
+  await requestMeetCollegeDirectorTransfer(
+    { collegeId: 'c01', toUserId: 'u_asst', confirmed: true },
+    await ctxOf(repo, 'u_lead'),
+  );
+  await revokeMeetCollegeLead({ collegeId: 'c01', userId: 'u_lead' }, admin);
+  const trOfLead = await repo.sportsMeetCollegeLeads.getById(trKey);
+  assert.equal(trOfLead.status, MEET_TRANSFER_STATUS.CANCELED);
+  assert.equal(trOfLead.respondedAt, trOfLead.updatedAt);
+  assert.equal((await readLead(repo, 'c01', 'u_lead')).outgoingTransferTo, '');
+});

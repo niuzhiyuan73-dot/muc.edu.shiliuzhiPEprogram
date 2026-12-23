@@ -54,11 +54,18 @@ function unitOf(entryForm) {
   return '组';
 }
 
+/** 自助报名 + 自定义班级/分队：多人/接力项目没有统一编报入口，只允许单人项目 */
+function multiBlocked(data) {
+  return Boolean(data && data.level === 'college'
+    && data.registrationMode !== 'college_lead' && data.unitMode === 'custom');
+}
+
 /** 给每个模板算出可勾选组别，并标出当前是否已选（WXML 只能读数据，不能调方法） */
-function decorateTemplates(templates, picked) {
+function decorateTemplates(templates, picked, blocked = false) {
   const chosen = new Set(picked.map((row) => row.key));
   return templates.map((item) => ({
     ...item,
+    disabled: Boolean(blocked && item.entryForm !== 'single'),
     groupOptions: GROUP_ORDER
       .filter((group) => item.recommendedGroups.includes(group))
       .map((group) => ({
@@ -305,10 +312,12 @@ Page({
         ? this.pickedFromEvents(existing.events, byId) : this.data.picked;
       const configuredError = this.configuredFailed && !this.configuredErrorShown;
       if (configuredError) this.configuredErrorShown = true;
+      const blocked = multiBlocked(this.data);
       this.update({
         loading: false,
         categories: (result && result.categories) || [],
-        templates: decorateTemplates((result && result.items) || [], picked),
+        templates: decorateTemplates((result && result.items) || [], picked, blocked),
+        multiDisabled: blocked,
         picked,
         pickedCount: picked.length,
         ...(configuredError ? { error: '读取已配置项目失败，请返回后重试' } : {}),
@@ -388,7 +397,7 @@ Page({
       }
       patch.notice = '统一选拔模式不支持自定义分队，已自动切换为无分队';
     }
-    this.update(patch);
+    this.update(this.withTemplateLimits(patch));
   },
 
   onUnitModeChange(event) {
@@ -399,7 +408,17 @@ Page({
       this.update({ error: '统一选拔模式不支持自定义班级/分队，请先切换为学生自助报名' });
       return;
     }
-    this.update({ unitModeIndex: index, unitMode: opt.value });
+    this.update(this.withTemplateLimits({ unitModeIndex: index, unitMode: opt.value }));
+  },
+
+  /** 报名/单位模式变化后同步刷新项目模板的禁用态（口径同服务端 configureMeetEvent） */
+  withTemplateLimits(patch) {
+    const blocked = multiBlocked({ ...this.data, ...patch });
+    return {
+      ...patch,
+      multiDisabled: blocked,
+      templates: decorateTemplates(this.data.templates || [], this.data.picked || [], blocked),
+    };
   },
 
   onVisibilityChange(event) {
@@ -451,7 +470,7 @@ Page({
         if (this.data.level === 'college' && this.data.unitMode === 'custom') {
           await api.saveMeetUnits({ units: this.data.units });
         }
-        this.update({ busy: false, step: 2, notice: '基本信息已保存' });
+        this.update(this.withTemplateLimits({ busy: false, step: 2, notice: '基本信息已保存' }));
         return undefined;
       }
       const created = await meet.forScope({ schoolId: this.data.schoolId }).createSportsMeet({
@@ -463,12 +482,12 @@ Page({
           ? { units: this.data.units }
           : {}),
       });
-      this.update({
+      this.update(this.withTemplateLimits({
         busy: false,
         step: 2,
         meetId: created.meet.meetId,
         notice: '草稿已建立，选中的项目会立即保存',
-      });
+      }));
     } catch (err) {
       this.update({ busy: false, error: (err && err.message) || (this.data.meetId ? '保存失败' : '创建失败') });
     }
@@ -499,6 +518,13 @@ Page({
     this.removingKeys = this.removingKeys || new Set();
     if (this.removingKeys.has(key)) return;
     const index = this.data.picked.findIndex((row) => row.key === key);
+    if (index < 0 && multiBlocked(this.data)) {
+      const template = (this.data.templates || []).find(item => item.templateId === templateId);
+      if (template && template.entryForm !== 'single') {
+        this.update({ error: '自助报名 + 自定义班级/分队仅支持单人项目；多人/接力请改用「无分队」或统一选拔模式' });
+        return undefined;
+      }
+    }
 
     if (index >= 0) {
       // 取消必须排在该 key 的保存队列之后：create/update 还在途时先删，随后那条
@@ -528,7 +554,7 @@ Page({
         savingKey: '',
         picked: remaining,
         pickedCount: remaining.length,
-        templates: decorateTemplates(this.data.templates, remaining),
+        templates: decorateTemplates(this.data.templates, remaining, multiBlocked(this.data)),
       });
       return;
     }
@@ -561,7 +587,7 @@ Page({
     this.update({
       picked,
       pickedCount: picked.length,
-      templates: decorateTemplates(this.data.templates, picked),
+      templates: decorateTemplates(this.data.templates, picked, multiBlocked(this.data)),
     });
     await this.persist(row);
   },
