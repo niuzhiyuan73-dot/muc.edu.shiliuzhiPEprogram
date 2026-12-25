@@ -12,7 +12,7 @@
 
   <block wx:else>
     <view wx:if="{{!canManage}}" class="empty-state">
-      <view class="empty-state-text">只有校级管理员及以上可以编排赛程</view>
+      <view class="empty-state-text">只有运动会管理者可以编排赛程</view>
     </view>
 
     <block wx:else>

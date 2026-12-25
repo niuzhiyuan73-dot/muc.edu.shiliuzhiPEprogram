@@ -288,6 +288,8 @@ function matchSummary(doc, ctx, dir) {
     canForfeit: supportsScores && canForfeit(doc, self, self, { role: options.role }),
     canAssignReferee: (canManageAssociationSpace(ctx) || isMatchCollegeHost(ctx, doc)) && canAssignReferee(doc),
     // 结算快照（已结算的计分/不计分比赛才有）：前端「已计分/不计分原因」展示用
+    hostScope: doc.hostScope === 'college' ? 'college' : 'school',
+    rated: doc.rated !== false && doc.hostScope !== 'college',
     settlement: doc.settlement || null,
     revision: Number(doc.revision || 1),
   };

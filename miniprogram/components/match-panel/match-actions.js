@@ -12,7 +12,8 @@ const ACTION_TEXT = {
 module.exports = {
     async onConfirm(event) {
       if (this.data.acting) return undefined;
-      const { matchId, revision } = event.currentTarget.dataset;
+      const { matchId, revision, rated } = event.currentTarget.dataset;
+      const isRated = rated !== false && rated !== 'false';
       const user = this.currentUser();
       if (!matchId) return undefined;
       if (!user) {
@@ -27,7 +28,9 @@ module.exports = {
         const confirmed = await new Promise((resolve) => {
           wx.showModal({
             title: '确认比分',
-            content: '确认后成绩立即生效并计入等级分，之后不可撤销、不可修改。确定确认吗？',
+            content: isRated
+              ? '确认后成绩立即生效并计入等级分，之后不可撤销、不可修改。确定确认吗？'
+              : '确认后成绩立即生效（本场不计入等级分），之后不可撤销、不可修改。确定确认吗？',
             success: (res) => resolve(Boolean(res && res.confirm)),
             fail: () => resolve(false),
           });
@@ -40,7 +43,7 @@ module.exports = {
           return undefined;
         }
 
-        this.showToast('已确认，成绩已计入等级分', 'success');
+        this.showToast(isRated ? '已确认，成绩已计入等级分' : '已确认（不计入等级分）', 'success');
         return this.refresh();
       } finally {
         this.setData({ acting: false });

@@ -22,6 +22,7 @@ const { resetBranding } = require('../../services/branding.js');
 const associationScope = require('../../services/association-scope.js');
 const { isTeamSport } = require('../../shared/utils/associations.js');
 const { teamSportStrategyFor } = require('../../shared/utils/team-sport-rules.js');
+const appSession = require('../../services/app-session.js');
 
 Page({
   data: {
@@ -100,7 +101,7 @@ Page({
   sessionKey(user) {
     if (!user) return null;
     const schoolId = require('../../services/school-session.js').getSchoolId() || 'muc';
-    return [user._id, user.nickName || '', user.avatarUrl || '', schoolId].join('|');
+    return [user._id, user.nickName || '', user.avatarUrl || '', schoolId, appSession.epochNow()].join('|');
   },
   onUnload() { this.unloaded = true; this.loadVersion = (this.loadVersion || 0) + 1; },
 

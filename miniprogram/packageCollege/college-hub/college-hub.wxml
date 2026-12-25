@@ -25,6 +25,66 @@
   </view>
 
   <block wx:else>
+    <!-- 收到学院体育部长交接邀请（常驻顶层提示） -->
+    <view wx:if="{{incomingTransfer}}" class="hub-section card">
+      <view class="hub-section-title">收到学院体育部长交接邀请</view>
+      <view class="hub-item-meta">{{incomingTransfer.fromName || incomingTransfer.fromUserId}} 邀请你接任「{{incomingTransfer.collegeName || incomingTransfer.collegeId}}」学院体育部长</view>
+      <view class="hub-warn">{{transferWarning}}</view>
+      <view class="hub-lead-actions">
+        <button class="btn btn-primary" disabled="{{leadBusy}}" bindtap="onAcceptDirectorTransfer">同意接任</button>
+        <button class="btn btn-outline" disabled="{{leadBusy}}" bindtap="onRejectDirectorTransfer">拒绝</button>
+      </view>
+    </view>
+
+    <!-- 本院协管与部长交接（默认折叠） -->
+    <view wx:if="{{canManageCollegeLeads}}" class="hub-section card">
+      <view class="hub-section-head" bindtap="onToggleLeadPanel">
+        <view class="hub-section-title">本院协管与部长交接</view>
+        <view class="hub-action">{{leadPanelOpen ? '收起' : '管理 ›'}}</view>
+      </view>
+      <block wx:if="{{leadPanelOpen}}">
+        <view wx:if="{{leadNotice}}" class="hub-notice">{{leadNotice}}</view>
+        <view wx:if="{{leadError}}" class="hub-error">{{leadError}}</view>
+        <view wx:if="{{outgoingTransfer}}" class="hub-warn">
+          已向 {{outgoingTransfer.toName || outgoingTransfer.toUserId}} 发起部长交接，等待对方确认。
+          <text class="hub-action" bindtap="onCancelDirectorTransfer"> 撤回交接</text>
+        </view>
+        <view class="hub-lead-actions">
+          <view class="hub-scope-chip" data-mode="assistant" bindtap="onOpenLeadPicker">{{leadPickerMode === 'assistant' ? '收起添加' : '＋ 添加协管'}}</view>
+          <view wx:if="{{!outgoingTransfer}}" class="hub-scope-chip" data-mode="transfer" bindtap="onOpenLeadPicker">{{leadPickerMode === 'transfer' ? '收起交接' : '交接部长'}}</view>
+          <view wx:if="{{currentEditLead}}" class="hub-scope-chip is-on" bindtap="onSaveAssistantScopes">保存范围</view>
+        </view>
+        <view class="hub-scope-row">
+          <view class="hub-scope-chip {{leadScopeMeet ? 'is-on' : ''}}" bindtap="onToggleScopeMeet">{{leadScopeMeet ? '✓ ' : ''}}运动会</view>
+          <view class="hub-scope-chip {{leadScopeCup ? 'is-on' : ''}}" bindtap="onToggleScopeCup">{{leadScopeCup ? '✓ ' : ''}}石榴籽杯</view>
+          <view class="hub-scope-chip {{leadScopeCollegeHost ? 'is-on' : ''}}" bindtap="onToggleScopeCollegeHost">{{leadScopeCollegeHost ? '✓ ' : ''}}院级办赛</view>
+        </view>
+        <view wx:for="{{collegeLeads}}" wx:key="userId" class="hub-item" data-user-id="{{item.userId}}" bindtap="onSelectAssistantForEdit">
+          <view class="hub-item-main">
+            <view class="hub-item-title">{{item.name}}</view>
+            <view class="hub-item-meta">{{item.leadRoleLabel}} · {{item.scopesText}}</view>
+          </view>
+          <view wx:if="{{item.leadRole === 'assistant'}}" class="hub-action" data-user-id="{{item.userId}}" catchtap="onRevokeAssistant">撤销</view>
+        </view>
+        <view wx:if="{{leadPickerMode}}" class="hub-picker">
+          <view wx:if="{{leadPickerMode === 'transfer'}}" class="hub-warn">{{transferWarning}}</view>
+          <input class="hub-search" placeholder="搜索本院成员姓名" value="{{leadKeyword}}" bindinput="onLeadKeywordInput" />
+          <view wx:if="{{!leadCandidates.length}}" class="hub-empty">没有匹配的本院成员</view>
+          <view
+            wx:for="{{leadCandidates}}"
+            wx:key="userId"
+            class="hub-item"
+            data-user-id="{{item.userId}}"
+            data-name="{{item.name}}"
+            bindtap="onPickLeadCandidate"
+          >
+            <view class="hub-item-main">{{item.name}}</view>
+            <view class="hub-action">{{leadPickerMode === 'transfer' ? '传位给 TA' : '设为协管'}}</view>
+          </view>
+        </view>
+      </block>
+    </view>
+
     <!-- 院级运动会 -->
     <view class="hub-section card">
       <view class="hub-section-head">
@@ -43,6 +103,7 @@
           <view class="hub-item-title">
             <text>{{item.name}}</text>
             <text class="tag tag-warning">院级{{item.hostCollegeName ? ' · ' + item.hostCollegeName : ''}}</text>
+            <text wx:if="{{item.visibility === 'college_only'}}" class="tag tag-gray">仅本院</text>
           </view>
           <view class="hub-item-meta">{{item.startDate || '日期待定'}}<text wx:if="{{item.location}}"> · {{item.location}}</text></view>
         </view>
@@ -91,6 +152,7 @@
             <view class="hub-item-title">
               <text>{{item.title}}</text>
               <text class="tag tag-warning">院级{{item.hostCollegeName ? ' · ' + item.hostCollegeName : ''}}</text>
+            <text wx:if="{{item.visibility === 'college_only'}}" class="tag tag-gray">仅本院</text>
               <text wx:if="{{item.rated === false}}" class="tag tag-gray">不计分</text>
             </view>
             <view class="hub-item-meta">

@@ -974,7 +974,7 @@ function createSchoolHandlers({ claimKey }) {
    * @param {Object} _payload
    * @param {Object} ctx
    */
-  async function getSchoolIdentitySession(_payload, ctx) {
+  async function getSchoolIdentitySession(payload = {}, ctx) {
     const active = ctx.actor && ctx.actor.platformStatus === 'active';
     // 浏览的是不是外校：本校身份只在 primarySchoolId 上，当前范围与它不一致即只读。
     const readOnly = Boolean(active && ctx.actor.primarySchoolId && ctx.actor.primarySchoolId !== ctx.schoolId);
@@ -995,28 +995,51 @@ function createSchoolHandlers({ claimKey }) {
     const incomingRoleTransfers = [];
     const outgoingRoleTransfers = [];
     if (manageable && ctx.school && ctx.school.status === 'active') {
-      const checks = [];
-      checks.push(ctx.repo.schoolRoles.getById(schoolRoleTransferKey(ctx.schoolId, ctx.actorId)));
-      checks.push(ctx.associationConfig
-        ? ctx.repo.memberships.get(associationLeaderTransferKey(ctx, ctx.actorId))
-        : Promise.resolve(null));
-      checks.push(ctx.schoolRole && ctx.schoolRole.outgoingTransferTo
-        ? ctx.repo.schoolRoles.getById(schoolRoleTransferKey(ctx.schoolId, ctx.schoolRole.outgoingTransferTo))
-        : Promise.resolve(null));
-      checks.push(ctx.associationConfig && ctx.membership && ctx.membership.outgoingTransferTo
-        ? ctx.repo.memberships.get(associationLeaderTransferKey(ctx, ctx.membership.outgoingTransferTo))
-        : Promise.resolve(null));
-      const [inAdmin, inLeader, outAdmin, outLeader] = await Promise.all(checks);
+      const includeAll = Boolean(payload && payload.includeAllAssociationTransfers === true);
+      const assocNameById = new Map();
+      if (ctx.associationConfig) {
+        assocNameById.set(ctx.association, ctx.associationConfig.name || ctx.associationConfig.shortName || ctx.association);
+      }
+      let checkAssocIds = ctx.associationConfig ? [ctx.association] : [];
+      if (includeAll) {
+        const { configs } = await loadSchoolAssociations(ctx.repo, ctx.schoolId);
+        const activeAssocs = (configs || []).filter(cfg => cfg && cfg.status === 'active' && cfg.id);
+        for (const cfg of activeAssocs) {
+          assocNameById.set(cfg.id, cfg.name || cfg.shortName || cfg.id);
+        }
+        checkAssocIds = [...new Set([
+          ...checkAssocIds,
+          ...activeAssocs.map(cfg => cfg.id),
+        ])];
+      }
+      const inLeaderChecks = checkAssocIds.map(assocId => ctx.repo.memberships.get(
+        associationLeaderTransferKey({ schoolId: ctx.schoolId, association: assocId }, ctx.actorId),
+      ));
+      const [inAdmin, outAdmin, outLeader, ...inLeaders] = await Promise.all([
+        ctx.repo.schoolRoles.getById(schoolRoleTransferKey(ctx.schoolId, ctx.actorId)),
+        ctx.schoolRole && ctx.schoolRole.outgoingTransferTo
+          ? ctx.repo.schoolRoles.getById(schoolRoleTransferKey(ctx.schoolId, ctx.schoolRole.outgoingTransferTo))
+          : Promise.resolve(null),
+        ctx.associationConfig && ctx.membership && ctx.membership.outgoingTransferTo
+          ? ctx.repo.memberships.get(associationLeaderTransferKey(ctx, ctx.membership.outgoingTransferTo))
+          : Promise.resolve(null),
+        ...inLeaderChecks,
+      ]);
       const pendingIn = [];
       if (inAdmin && inAdmin.kind === 'transfer' && inAdmin.status === ROLE_TRANSFER_STATUS.PENDING
         && inAdmin.toUserId === ctx.actorId) {
         const fromRole = await ctx.repo.schoolRoles.getById(schoolRoleKey(inAdmin.fromUserId, ctx.schoolId));
         if (isActiveSchoolAdminRole(fromRole)) pendingIn.push(inAdmin);
       }
-      if (inLeader && inLeader.kind === 'transfer' && inLeader.status === ROLE_TRANSFER_STATUS.PENDING
-        && inLeader.toUserId === ctx.actorId) {
-        const fromMb = await ctx.repo.memberships.get(schoolMembershipKey(inLeader.fromUserId, ctx));
-        if (isActiveLeaderMembership(fromMb)) pendingIn.push(inLeader);
+      const leaderCandidates = inLeaders.filter(d => d && d.kind === 'transfer'
+        && d.status === ROLE_TRANSFER_STATUS.PENDING && d.toUserId === ctx.actorId && d.association);
+      if (leaderCandidates.length > 0) {
+        const fromMbs = await Promise.all(leaderCandidates.map(d => ctx.repo.memberships.get(
+          schoolMembershipKey(d.fromUserId, { schoolId: ctx.schoolId, association: d.association }),
+        )));
+        for (let i = 0; i < leaderCandidates.length; i += 1) {
+          if (isActiveLeaderMembership(fromMbs[i])) pendingIn.push(leaderCandidates[i]);
+        }
       }
       const pendingOut = [];
       if (outAdmin && outAdmin.kind === 'transfer' && outAdmin.status === ROLE_TRANSFER_STATUS.PENDING
@@ -1029,8 +1052,18 @@ function createSchoolHandlers({ claimKey }) {
       ].filter(Boolean))];
       const userRows = userIds.length ? await ctx.repo.users.listByIds(userIds) : [];
       const nameById = new Map(userRows.map(u => [u._id, u.realName || u.nickName || u._id]));
-      for (const d of pendingIn) incomingRoleTransfers.push(transferSummaryOf(d, { fromName: nameById.get(d.fromUserId) || d.fromUserId }));
-      for (const d of pendingOut) outgoingRoleTransfers.push(transferSummaryOf(d, { toName: nameById.get(d.toUserId) || d.toUserId }));
+      for (const d of pendingIn) {
+        incomingRoleTransfers.push(transferSummaryOf(d, {
+          fromName: nameById.get(d.fromUserId) || d.fromUserId,
+          associationName: d.association ? (assocNameById.get(d.association) || d.association) : '',
+        }));
+      }
+      for (const d of pendingOut) {
+        outgoingRoleTransfers.push(transferSummaryOf(d, {
+          toName: nameById.get(d.toUserId) || d.toUserId,
+          associationName: d.association ? (assocNameById.get(d.association) || d.association) : '',
+        }));
+      }
     }
     // user 是**本人账号**的展示字段：真名 / 性别 / 头像随账号走（跨校不变），
     // platformStatus 让客户端分清「没有账号 / 账号停用」两种情形（B3：登录页

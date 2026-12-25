@@ -10,6 +10,7 @@
         <view class="team-name">
           {{team.name}}
           <text wx:if="{{team.isCollegeTeam}}" class="tag tag-rank">学院队</text>
+          <text wx:if="{{team.isCollegeUnitTeam}}" class="tag tag-warning">院内分队</text>
         </view>
         <view class="team-meta">
           <text wx:if="{{team.isCollegeTeam}}">学院负责人管理 · {{team.memberCount}} 人（不设上限）</text>

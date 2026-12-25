@@ -13,6 +13,8 @@
       <view class="head-meta">
         <text class="status status-{{event.status}}">{{event.statusLabel}}</text>
         <text wx:if="{{event.isCollegeCup}}" class="tag tag-rank">学院赛</text>
+        <text wx:if="{{event.hostScope === 'college'}}" class="tag tag-warning">院级{{event.hostCollegeName ? ' · ' + event.hostCollegeName : ''}}</text>
+        <text wx:if="{{event.visibility === 'college_only'}}" class="tag tag-gray">仅本院</text>
         <text class="head-count">{{event.entryCount}} {{event.isCollegeCup ? '个学院' : '支球队'}}</text>
       </view>
       <view class="head-rules">{{event.rulesText}}</view>

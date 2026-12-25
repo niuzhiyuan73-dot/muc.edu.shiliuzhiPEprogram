@@ -68,6 +68,7 @@
             <text class="event-name">{{item.title}}</text>
             <text wx:if="{{item.pinned}}" class="tag tag-danger">置顶</text>
             <text wx:if="{{item.isCollegeHost}}" class="tag tag-warning">院级{{item.hostCollegeName ? ' · ' + item.hostCollegeName : ''}}</text>
+            <text wx:if="{{item.isCollegeOnly}}" class="tag tag-gray">仅本院</text>
             <text wx:if="{{item.rated === false}}" class="tag tag-gray">不计分</text>
             <text class="tag {{item.isSignup ? 'tag-success' : (item.isOngoing ? 'tag-warning' : 'tag-gray')}}">{{item.statusLabel}}</text>
           </view>

@@ -143,6 +143,7 @@
             class="mini-btn is-primary"
             data-match-id="{{item.matchId}}"
             data-revision="{{item.revision}}"
+            data-rated="{{item.rated !== false}}"
             bindtap="onConfirm"
           >确认比分</view>
           <view

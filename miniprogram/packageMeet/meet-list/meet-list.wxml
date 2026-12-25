@@ -68,7 +68,7 @@
       </view>
       <view class="meet-card-meta">{{item.startDate}} 至 {{item.endDate}}<text wx:if="{{item.location}}"> · {{item.location}}</text></view>
       <view class="meet-card-meta">
-        <text wx:if="{{item.level === 'college'}}">院级 · {{item.hostCollegeName || item.hostCollegeId}} · </text>
+        <text wx:if="{{item.level === 'college'}}">院级 · {{item.hostCollegeName || item.hostCollegeId}}{{item.visibility === 'college_only' ? ' · 仅本院' : ''}} · </text>
         <text wx:else>校级 · </text>
         共 {{item.eventCount}} 个项目组别
       </view>

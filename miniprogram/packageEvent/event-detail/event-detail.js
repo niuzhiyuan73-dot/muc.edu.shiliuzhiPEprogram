@@ -507,13 +507,14 @@ Page(withDetailExperience({
     wx.navigateTo({ url: `/packageEvent/match-entry/match-entry?matchId=${encodeURIComponent(matchId)}` });
   },
 
-  /** 确认一场已录分的比赛，成绩随即计入等级分 */
+  /** 确认一场已录分的比赛，计分赛随即计入等级分 */
   onConfirmMatch(event) {
     const { matchId, revision } = event.currentTarget.dataset;
     if (!matchId) return undefined;
+    const isUnrated = Boolean(this.data.view && this.data.view.event && this.data.view.event.rated === false);
     return this.runWrite(
       () => space.forScope(this.scope || this.currentScope()).confirmSchoolMatch({ matchId, expectedRevision: revision }),
-      '已确认，成绩已计入等级分'
+      isUnrated ? '已确认（院级不计分赛事）' : '已确认，成绩已计入等级分'
     );
   },
 

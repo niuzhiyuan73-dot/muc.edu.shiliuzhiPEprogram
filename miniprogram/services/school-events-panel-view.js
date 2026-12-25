@@ -50,6 +50,8 @@ async function loadSchoolEventsPanelView(options) {
     events, hasEvents: events.length > 0, eventTotal,
     eventsEmptyNote: personal.eventsEmptyNote, hasMoreEvents: eventTotal > events.length,
     canPublish: personal.canPublish,
+    canPublishCollege: Boolean(personal.canPublishCollege),
+    canHostCollegeId: personal.canHostCollegeId || '',
   };
 }
 

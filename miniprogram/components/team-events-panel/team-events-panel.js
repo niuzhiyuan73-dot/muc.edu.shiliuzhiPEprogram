@@ -99,6 +99,7 @@ Component({
           loading: false,
           error: '',
           canManage: result.canManage === true,
+          canCreateCollege: result.canCreateCollege === true,
           events: events.slice(0, PANEL_LIMIT),
           total,
           more: Math.max(0, total - PANEL_LIMIT),

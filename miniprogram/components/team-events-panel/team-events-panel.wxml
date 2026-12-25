@@ -2,7 +2,7 @@
 <view class="panel {{themeClass}}">
   <view class="panel-head">
     <view class="panel-title">团队赛事</view>
-    <view class="panel-action" bindtap="onOpenAll">{{canManage ? '建赛 / 全部 ›' : '全部赛事 ›'}}</view>
+    <view class="panel-action" bindtap="onOpenAll">{{canManage || canCreateCollege ? '建赛 / 全部 ›' : '全部赛事 ›'}}</view>
   </view>
 
   <view wx:if="{{loading}}" class="panel-hint">加载中…</view>
@@ -18,7 +18,12 @@
       bindtap="onOpenEvent"
     >
       <view class="event-main">
-        <view class="event-name">{{item.name}}</view>
+        <view class="event-name">
+          {{item.name}}
+          <text wx:if="{{item.isCollegeCup}}" class="tag tag-rank">学院赛</text>
+          <text wx:if="{{item.hostScope === 'college'}}" class="tag tag-warning">院级{{item.hostCollegeName ? ' · ' + item.hostCollegeName : ''}}</text>
+          <text wx:if="{{item.visibility === 'college_only'}}" class="tag tag-gray">仅本院</text>
+        </view>
         <view class="event-meta">{{item.rulesText}}</view>
         <view class="event-meta">{{item.entryCount}} 支球队报名</view>
       </view>

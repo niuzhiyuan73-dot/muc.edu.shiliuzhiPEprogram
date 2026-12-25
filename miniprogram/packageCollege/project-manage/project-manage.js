@@ -207,13 +207,25 @@ Page({
     }
   },
 
+  async fetchAllMeetCollegeLeads(mClient) {
+    const items = [];
+    let offset = 0;
+    for (let page = 0; page < 10; page += 1) {
+      const res = await mClient.listMeetCollegeLeads({ limit: 200, offset });
+      items.push(...((res && res.items) || []));
+      if (!res || !res.hasMore || res.nextOffset === null || res.nextOffset === undefined) break;
+      offset = res.nextOffset;
+    }
+    return { items };
+  },
+
   async loadLeadsData() {
     this.setData({ leadsLoading: true, leadsError: '' });
     try {
       const mClient = this.meetClient();
       const [collegeRes, leadRes] = await Promise.all([
         mClient.listMeetColleges({}),
-        mClient.listMeetCollegeLeads({}),
+        this.fetchAllMeetCollegeLeads(mClient),
       ]);
       if (this.unloaded) return;
       const colleges = (collegeRes && collegeRes.items) || [];
@@ -286,7 +298,7 @@ Page({
     }
     this.setData({ leadsLoading: true, leadsError: '' });
     try {
-      const leadRes = await this.meetClient().listMeetCollegeLeads({});
+      const leadRes = await this.fetchAllMeetCollegeLeads(this.meetClient());
       if (this.unloaded) return undefined;
       const leadItems = ((leadRes && leadRes.items) || []).map((row) => ({
         ...row,

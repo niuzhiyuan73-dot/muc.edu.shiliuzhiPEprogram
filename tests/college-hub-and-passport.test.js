@@ -307,3 +307,44 @@ test('P2-A 回归：college-hub.wxml 切换项目加载中不得渲染旧赛事�
   assert.equal((wxml.match(/wx:for="{{events}}"/g) || []).length, 1);
   assert.match(wxml.slice(elseIdx), /<block wx:else>[\s\S]*wx:for="\{\{events\}\}"[\s\S]*<\/block>/);
 });
+
+test('批次 2 回归：college-hub 展示学院体育部长协管管理与待确认交接邀请', async () => {
+  const { loadPage, instantiate } = require('./helpers/page-harness.js');
+  const identity = require('../miniprogram/services/school-identity.js');
+  const space = require('../miniprogram/services/association-space.js');
+  const origIdentity = identity.forSchoolIdentity;
+  const origMeet = identity.forMeet;
+  const origSpace = space.forScope;
+  let acceptedPayload = null;
+  identity.forSchoolIdentity = () => ({ getSchoolIdentitySession: async () => ({ ok: true, account: { collegeId: 'c1' } }) });
+  identity.forMeet = () => ({
+    listSportsMeets: async () => ({ ok: true, items: [], permissions: {} }),
+    getMyMeetCollegeLead: async () => ({
+      lead: { collegeId: 'c1', leadRole: 'director', status: 'active' },
+      outgoingTransfer: null,
+      incomingTransfer: { collegeId: 'c1', collegeName: '信息工程学院', fromUserId: 'dir0', fromName: '老部长' },
+    }),
+    listMeetCollegeLeads: async () => ({ items: [{ userId: 'a1', name: '协管甲', leadRole: 'assistant', scopes: ['meet'] }] }),
+    respondMeetCollegeDirectorTransfer: async (payload) => { acceptedPayload = payload; return { ok: true }; },
+  });
+  space.forScope = () => ({
+    listSchoolEvents: async () => ({ ok: true, events: [{ eventId: 'e1', title: '院赛', visibility: 'college_only' }] }),
+    listTeamEvents: async () => ({ ok: true, events: [] }),
+  });
+  try {
+    const page = instantiate(loadPage('college-hub'));
+    await page.onLoad({ projectId: 'pkb' });
+    assert.equal(page.data.canManageCollegeLeads, true);
+    assert.equal(page.data.incomingTransfer.fromName, '老部长');
+    assert.equal(page.data.events[0].visibility, 'college_only');
+    await page.onToggleLeadPanel();
+    assert.equal(page.data.leadPanelOpen, true);
+    assert.equal(page.data.collegeLeads.length, 1);
+    await page.onAcceptDirectorTransfer();
+    assert.deepEqual(acceptedPayload, { collegeId: 'c1', decision: 'accept', confirmed: true });
+  } finally {
+    identity.forSchoolIdentity = origIdentity;
+    identity.forMeet = origMeet;
+    space.forScope = origSpace;
+  }
+});

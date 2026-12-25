@@ -54,6 +54,7 @@
           {{item.name}}
           <text wx:if="{{item.mineLabel}}" class="tag tag-mine">{{item.mineLabel}}</text>
           <text wx:elif="{{item.isMine}}" class="tag tag-mine">我的</text>
+          <text wx:if="{{item.isCollegeUnitTeam}}" class="tag tag-warning">院内分队</text>
           <text wx:if="{{item.status !== 'active'}}" class="tag tag-muted">{{item.statusLabel}}</text>
         </view>
         <!-- 院队没有队长：管理权挂在学院负责人身上，写「队长」只会显示成空白 -->

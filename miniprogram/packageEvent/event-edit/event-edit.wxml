@@ -125,7 +125,7 @@
         </picker>
       </view>
       <view wx:if="{{errors.level}}" id="form-level" class="field-error">{{errors.level}}</view>
-      <view class="field-hint">等级同时定等级分与名次分：一级 每场 K=32、名次 ×4；二级 K=24、名次 ×2；三级 K=16、名次 ×1</view>
+      <view wx:if="{{!isCollegeHost}}" class="field-hint">等级同时定等级分与名次分：一级 每场 K=32、名次 ×4；二级 K=24、名次 ×2；三级 K=16、名次 ×1</view>
 
       <!-- 三四名赛只对单败签表有意义：双败的名次由败者组自然排出 -->
       <block wx:if="{{form.format === 'single_elim' || form.format === 'group_knockout' || form.format === 'round_robin_knockout'}}">

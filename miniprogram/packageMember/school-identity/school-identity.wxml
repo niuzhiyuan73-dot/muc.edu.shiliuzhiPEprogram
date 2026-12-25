@@ -14,17 +14,17 @@
   <view wx:if="{{notice}}" class="card hint">{{notice}}</view>
   <view wx:if="{{loading}}" class="card hint">正在读取学校信息…</view>
   <block wx:else>
-    <view wx:for="{{incomingRoleTransfers}}" wx:key="permission" class="card">
-      <view class="card-title">收到{{item.permissionLabel}}交接邀请</view>
-      <view class="hint">{{item.fromName || item.fromUserId}} 邀请你接任{{item.permissionLabel}}</view>
+    <view wx:for="{{incomingRoleTransfers}}" wx:key="key" class="card">
+      <view class="card-title">收到{{item.associationName ? item.associationName + ' · ' : ''}}{{item.permissionLabel}}交接邀请</view>
+      <view class="hint">{{item.fromName || item.fromUserId}} 邀请你接任{{item.associationName ? item.associationName + ' · ' : ''}}{{item.permissionLabel}}</view>
       <view class="hint">{{item.warning}}</view>
       <view class="actions">
-        <button size="mini" class="btn btn-primary" data-permission="{{item.permission}}" disabled="{{submitting}}" bindtap="onAcceptRoleTransfer">同意接任</button>
-        <button size="mini" data-permission="{{item.permission}}" disabled="{{submitting}}" bindtap="onRejectRoleTransfer">拒绝</button>
+        <button size="mini" class="btn btn-primary" data-permission="{{item.permission}}" data-association="{{item.association || ''}}" disabled="{{submitting}}" bindtap="onAcceptRoleTransfer">同意接任</button>
+        <button size="mini" data-permission="{{item.permission}}" data-association="{{item.association || ''}}" disabled="{{submitting}}" bindtap="onRejectRoleTransfer">拒绝</button>
       </view>
     </view>
-    <view wx:for="{{outgoingRoleTransfers}}" wx:key="permission" class="card">
-      <view class="card-title">已发起{{item.permissionLabel}}交接</view>
+    <view wx:for="{{outgoingRoleTransfers}}" wx:key="key" class="card">
+      <view class="card-title">已发起{{item.associationName ? item.associationName + ' · ' : ''}}{{item.permissionLabel}}交接</view>
       <view class="hint">等待 {{item.toName || item.toUserId}} 确认（{{item.warning}}）。</view>
       <button size="mini" class="btn btn-ghost" data-permission="{{item.permission}}" data-to-user-id="{{item.toUserId}}" disabled="{{submitting}}" bindtap="onCancelRoleTransfer">撤回交接</button>
     </view>

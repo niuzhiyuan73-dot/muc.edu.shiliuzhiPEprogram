@@ -35,7 +35,7 @@
       <view class="rank-head">
         <view class="rank-head-title">赛事</view>
         <!-- 没有发布权时这个按钮根本不渲染，不给点进去再被拒的机会 -->
-        <view wx:if="{{view.canPublish}}" class="event-publish" bindtap="onOpenPublish">＋ 发布</view>
+        <view wx:if="{{view.canPublish || view.canPublishCollege}}" class="event-publish" bindtap="onOpenPublish">＋ 发布</view>
       </view>
 
       <view wx:if="{{!view.hasEvents}}" class="empty-note">{{view.eventsEmptyNote}}</view>
@@ -51,6 +51,9 @@
           <view class="event-title">
             <text class="event-name">{{item.title}}</text>
             <text wx:if="{{item.pinned}}" class="tag tag-danger">置顶</text>
+            <text wx:if="{{item.isCollegeHost}}" class="tag tag-warning">院级{{item.hostCollegeName ? ' · ' + item.hostCollegeName : ''}}</text>
+            <text wx:if="{{item.isCollegeOnly}}" class="tag tag-gray">仅本院</text>
+            <text wx:if="{{item.rated === false}}" class="tag tag-gray">不计分</text>
             <text class="tag {{item.isSignup ? 'tag-success' : (item.isOngoing ? 'tag-warning' : 'tag-gray')}}">{{item.statusLabel}}</text>
           </view>
           <view class="event-meta">

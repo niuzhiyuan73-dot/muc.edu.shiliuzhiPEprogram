@@ -28,6 +28,9 @@
     <view class="card">
       <view class="event-head">
         <view class="event-title">{{view.event.title}}</view>
+        <text wx:if="{{view.event.isCollegeHost}}" class="tag tag-warning">院级{{view.event.hostCollegeName ? ' · ' + view.event.hostCollegeName : ''}}</text>
+        <text wx:if="{{view.event.isCollegeOnly}}" class="tag tag-gray">仅本院</text>
+        <text wx:if="{{view.event.rated === false}}" class="tag tag-gray">不计分</text>
         <text class="tag {{view.event.isSignup ? 'tag-success' : (view.event.isOngoing ? 'tag-warning' : 'tag-gray')}}">{{view.event.statusLabel}}</text>
       </view>
 
@@ -51,6 +54,10 @@
         <view class="event-info-row">
           <text class="event-info-label">名额</text>
           <text class="event-info-value">{{view.event.quotaText}}</text>
+        </view>
+        <view wx:if="{{view.event.rated === false}}" class="event-info-row">
+          <text class="event-info-label">积分规则</text>
+          <text class="event-info-value">院级不计分赛事（不计入等级分与赛季积分）</text>
         </view>
       </view>
 

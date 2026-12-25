@@ -52,7 +52,10 @@ Page({
       incomingRoleTransfers: [], outgoingRoleTransfers: [],
       user: null, account: null, statusText: '', applicationsHasMore: false, ratingEditor: null });
     try {
-      const [directory, session] = await Promise.all([api.getSchoolDirectory(), api.getSchoolIdentitySession()]);
+      const [directory, session] = await Promise.all([
+        api.getSchoolDirectory(),
+        api.getSchoolIdentitySession({ includeAllAssociationTransfers: true }),
+      ]);
       if (!directory.ok || !session.ok) throw new Error(directory.message || session.message || '读取学校信息失败');
       let applications = [];
       let applicationsHasMore = false;
@@ -106,8 +109,14 @@ Page({
         transferPending,
         canTransferSchoolAdmin: Boolean(session.canTransferSchoolAdmin),
         canTransferAssociationLeader: Boolean(session.canTransferAssociationLeader),
-        incomingRoleTransfers: session.incomingRoleTransfers || [],
-        outgoingRoleTransfers: session.outgoingRoleTransfers || [],
+        incomingRoleTransfers: (session.incomingRoleTransfers || []).map(item => ({
+          ...item,
+          key: `${item.permission}:${item.association || ''}`,
+        })),
+        outgoingRoleTransfers: (session.outgoingRoleTransfers || []).map(item => ({
+          ...item,
+          key: `${item.permission}:${item.association || ''}`,
+        })),
         notice: homeMismatch
           ? (transferPending
             ? '转校申请已提交，等待本校管理员审核；原学校无需处理。'
@@ -182,6 +191,10 @@ Page({
       const result = await action(this.api);
       if (!result.ok) throw new Error(result.message || '提交失败');
       await this.reload();
+      const app = typeof getApp === 'function' ? getApp() : null;
+      if (app && typeof app.refreshSession === 'function') {
+        await app.refreshSession().catch(() => {});
+      }
       this.update({ notice: '操作成功' });
     } catch (err) {
       this.update({ error: err.message || '提交失败，请重试' });
@@ -380,21 +393,32 @@ Page({
   },
 
   async onAcceptRoleTransfer(event) {
-    const { permission } = event.currentTarget.dataset;
-    const tr = (this.data.incomingRoleTransfers || []).find(item => item.permission === permission);
+    const { permission, association = '' } = event.currentTarget.dataset;
+    const tr = (this.data.incomingRoleTransfers || []).find(
+      item => item.permission === permission && (item.association || '') === (association || ''),
+    );
     if (!tr || this.data.submitting) return undefined;
+    const targetLabel = `${tr.associationName ? `${tr.associationName} · ` : ''}${tr.permissionLabel}`;
     const confirmed = await this.confirmRoleModal(
-      `确认接任${tr.permissionLabel}`,
-      `${tr.fromName || tr.fromUserId} 邀请你接任${tr.permissionLabel}。\n${tr.warning}`,
+      `确认接任${targetLabel}`,
+      `${tr.fromName || tr.fromUserId} 邀请你接任${targetLabel}。\n${tr.warning}`,
     );
     if (!confirmed || this.unloaded) return undefined;
-    return this.write(api => api.respondSchoolRoleTransfer({ permission, decision: 'accept', confirmed: true }));
+    const targetApi = service.forSchoolIdentity({
+      schoolId: this.data.schoolId,
+      association: tr.association || this.data.association,
+    });
+    return this.write(() => targetApi.respondSchoolRoleTransfer({ permission, decision: 'accept', confirmed: true }));
   },
 
   onRejectRoleTransfer(event) {
-    const { permission } = event.currentTarget.dataset;
+    const { permission, association = '' } = event.currentTarget.dataset;
     if (!permission || this.data.submitting) return undefined;
-    return this.write(api => api.respondSchoolRoleTransfer({ permission, decision: 'reject' }));
+    const targetApi = service.forSchoolIdentity({
+      schoolId: this.data.schoolId,
+      association: association || this.data.association,
+    });
+    return this.write(() => targetApi.respondSchoolRoleTransfer({ permission, decision: 'reject' }));
   },
 
   onCancelRoleTransfer(event) {

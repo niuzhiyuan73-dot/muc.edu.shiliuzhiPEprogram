@@ -15,8 +15,18 @@ const { currentThemeClass, currentThemeStyle } = require('../../services/brandin
 const { listAssociationsForView, sportTypeOf, SPORT_TYPE } = require('../../shared/utils/associations.js');
 const { LEGACY_SCHOOL_ID } = require('../../shared/utils/school.js');
 const { EVENT_HOST_SCOPE } = require('../../shared/utils/constants.js');
+const { DIRECTOR_TRANSFER_WARNING } = require('../../shared/utils/meet-scope.js');
 
 const DEFAULT_LIMIT = 20;
+
+function scopeTextOfLead(scopes) {
+  const list = Array.isArray(scopes) && scopes.length > 0 ? scopes : ['meet'];
+  const labels = [];
+  if (list.includes('meet')) labels.push('运动会');
+  if (list.includes('cup')) labels.push('石榴籽杯');
+  if (list.includes('college_host')) labels.push('院级办赛');
+  return labels.length > 0 ? labels.join(' + ') : '仅运动会';
+}
 
 function buildProjects() {
   return listAssociationsForView({ kind: 'association' })
@@ -50,6 +60,24 @@ Page({
     eventsError: '',
     canCreateEvent: false,
     canHostEventCollegeId: '',
+    // 学院体育部长常驻管理与双向交接入口
+    myCollegeLead: null,
+    canManageCollegeLeads: false,
+    leadPanelOpen: false,
+    leadBusy: false,
+    leadNotice: '',
+    leadError: '',
+    collegeLeads: [],
+    currentEditLead: null,
+    leadScopeMeet: true,
+    leadScopeCup: true,
+    leadScopeCollegeHost: false,
+    leadPickerMode: '',
+    leadKeyword: '',
+    leadCandidates: [],
+    outgoingTransfer: null,
+    incomingTransfer: null,
+    transferWarning: DIRECTOR_TRANSFER_WARNING,
   },
 
   async onLoad(query = {}) {
@@ -85,6 +113,9 @@ Page({
     this.unloaded = true;
     this.loadSeq = (this.loadSeq || 0) + 1;
     this.eventSeq = (this.eventSeq || 0) + 1;
+    this.leadSearchSeq = (this.leadSearchSeq || 0) + 1;
+    clearTimeout(this.leadSearchTimer);
+    this.leadSearchTimer = null;
   },
 
   onPullDownRefresh() {
@@ -136,23 +167,35 @@ Page({
     this.setData({ scopeMode, myCollegeId, myCollegeName });
 
     try {
-      const [meetRes] = await Promise.all([
-        identity.forMeet({ schoolId }).listSportsMeets({
+      const mClient = identity.forMeet({ schoolId });
+      const [meetRes, myLeadRes] = await Promise.all([
+        mClient.listSportsMeets({
           level: 'college',
           ...(filterCollegeId ? { hostCollegeId: filterCollegeId } : {}),
           limit: DEFAULT_LIMIT,
         }),
+        typeof mClient.getMyMeetCollegeLead === 'function'
+          ? mClient.getMyMeetCollegeLead({}).catch(() => null)
+          : Promise.resolve(null),
         this.loadProjectEvents(projectId, filterCollegeId, { silent: true }),
       ]);
       if (this.unloaded || seq !== this.loadSeq) return undefined;
       const meets = (meetRes && meetRes.ok && Array.isArray(meetRes.items)) ? meetRes.items : [];
       const perms = (meetRes && meetRes.permissions) || {};
+      const myCollegeLead = (myLeadRes && myLeadRes.lead) || null;
+      const canManageCollegeLeads = Boolean(myCollegeLead
+        && myCollegeLead.status === 'active'
+        && myCollegeLead.leadRole !== 'assistant');
       this.setData({
         loading: false,
         error: meetRes && meetRes.ok === false ? (meetRes.message || '院级运动会加载失败') : '',
         meets,
         canCreateMeet: Boolean(perms.canCreate),
         canHostMeetCollegeId: perms.canHostCollegeId || '',
+        myCollegeLead,
+        canManageCollegeLeads,
+        outgoingTransfer: (myLeadRes && myLeadRes.outgoingTransfer) || null,
+        incomingTransfer: (myLeadRes && myLeadRes.incomingTransfer) || null,
       });
     } catch (err) {
       if (this.unloaded || seq !== this.loadSeq) return undefined;
@@ -242,6 +285,7 @@ Page({
         statusLabel: row.statusLabel || '',
         location: row.location || '',
         hostCollegeName: row.hostCollegeName || '',
+        visibility: row.visibility || 'school',
         isTeam,
         rated: isTeam ? undefined : row.rated !== false,
         entryText: isTeam ? `${Number(row.entryCount || 0)} 队报名` : (row.quotaText || ''),
@@ -325,5 +369,240 @@ Page({
       ? `/packageTeam/team-event-list/team-event-list?hostScope=college&hostCollegeId=${collegeId}&create=1`
       : `/packageEvent/event-edit/event-edit?hostScope=college&hostCollegeId=${collegeId}`;
     return wx.navigateTo({ url });
+  },
+
+  /* ---------- 学院体育部长：本院协管管理与双向交接 ---------- */
+
+  confirmLeadModal(title, content) {
+    if (typeof wx === 'undefined' || typeof wx.showModal !== 'function') return Promise.resolve(true);
+    return new Promise((resolve) => {
+      wx.showModal({
+        title, content, confirmText: '确认', cancelText: '取消',
+        success: (res) => resolve(Boolean(res && res.confirm)),
+        fail: () => resolve(false),
+      });
+    });
+  },
+
+  async onToggleLeadPanel() {
+    if (!this.data.canManageCollegeLeads) return undefined;
+    const nextOpen = !this.data.leadPanelOpen;
+    this.setData({ leadPanelOpen: nextOpen, leadError: '', leadNotice: '', leadPickerMode: '' });
+    if (nextOpen) return this.loadCollegeLeads();
+    return undefined;
+  },
+
+  async loadCollegeLeads() {
+    const lead = this.data.myCollegeLead;
+    if (!lead || !lead.collegeId) return undefined;
+    try {
+      const res = await identity.forMeet({ schoolId: this.currentSchoolId() })
+        .listMeetCollegeLeads({ collegeId: lead.collegeId });
+      if (this.unloaded) return undefined;
+      const rows = ((res && res.items) || []).map(row => ({
+        ...row,
+        leadRole: row.leadRole || 'director',
+        leadRoleLabel: row.leadRoleLabel || (row.leadRole === 'assistant' ? '学院协管' : '学院体育部长'),
+        scopesText: scopeTextOfLead(row.scopes),
+      }));
+      this.setData({ collegeLeads: rows, leadError: '' });
+    } catch (err) {
+      if (this.unloaded) return undefined;
+      this.setData({ leadError: (err && err.message) || '读取本院协管失败' });
+    }
+    return undefined;
+  },
+
+  onOpenLeadPicker(event) {
+    const mode = event.currentTarget.dataset.mode || '';
+    if (this.data.leadPickerMode === mode) {
+      this.setData({ leadPickerMode: '' });
+      return undefined;
+    }
+    this.setData({ leadPickerMode: mode, leadKeyword: '', leadError: '' });
+    return this.searchCollegeLeadCandidates('');
+  },
+
+  onLeadKeywordInput(event) {
+    const leadKeyword = event.detail.value;
+    this.setData({ leadKeyword });
+    clearTimeout(this.leadSearchTimer);
+    this.leadSearchTimer = setTimeout(() => {
+      this.leadSearchTimer = null;
+      this.searchCollegeLeadCandidates(leadKeyword);
+    }, 250);
+  },
+
+  async searchCollegeLeadCandidates(keyword) {
+    const lead = this.data.myCollegeLead;
+    if (!lead || !lead.collegeId) return undefined;
+    const seq = this.leadSearchSeq = (this.leadSearchSeq || 0) + 1;
+    try {
+      const res = await space.forScope({
+        schoolId: this.currentSchoolId(),
+        association: this.data.projectId || 'pkb',
+      }).listSchoolMembers({
+        page: true, limit: 30, collegeId: lead.collegeId, keyword: String(keyword || '').trim(),
+      });
+      if (this.unloaded || seq !== this.leadSearchSeq) return undefined;
+      const rows = ((res && res.members) || [])
+        .filter(m => m.collegeId === lead.collegeId)
+        .map(m => ({ userId: m.userId, name: m.realName || m.nickName || m.userId }));
+      this.setData({ leadCandidates: rows });
+    } catch (err) {
+      if (this.unloaded || seq !== this.leadSearchSeq) return undefined;
+      this.setData({ leadCandidates: [], leadError: (err && err.message) || '成员加载失败' });
+    }
+    return undefined;
+  },
+
+  onToggleScopeMeet() { this.setData({ leadScopeMeet: !this.data.leadScopeMeet }); },
+  onToggleScopeCup() { this.setData({ leadScopeCup: !this.data.leadScopeCup }); },
+  onToggleScopeCollegeHost() { this.setData({ leadScopeCollegeHost: !this.data.leadScopeCollegeHost }); },
+
+  onSelectAssistantForEdit(event) {
+    const userId = event.currentTarget.dataset.userId;
+    const target = (this.data.collegeLeads || []).find(r => r.userId === userId);
+    if (!target || target.leadRole !== 'assistant') return;
+    const scopes = Array.isArray(target.scopes) && target.scopes.length ? target.scopes : ['meet'];
+    this.setData({
+      currentEditLead: target,
+      leadScopeMeet: scopes.includes('meet'),
+      leadScopeCup: scopes.includes('cup'),
+      leadScopeCollegeHost: scopes.includes('college_host'),
+    });
+  },
+
+  selectedScopes() {
+    const scopes = [];
+    if (this.data.leadScopeMeet) scopes.push('meet');
+    if (this.data.leadScopeCup) scopes.push('cup');
+    if (this.data.leadScopeCollegeHost) scopes.push('college_host');
+    return scopes;
+  },
+
+  async onPickLeadCandidate(event) {
+    const userId = event.currentTarget.dataset.userId;
+    const name = event.currentTarget.dataset.name || userId;
+    const lead = this.data.myCollegeLead;
+    if (!userId || !lead || this.data.leadBusy) return undefined;
+    if (this.data.leadPickerMode === 'transfer') {
+      const confirmed = await this.confirmLeadModal(
+        '确认发起部长交接',
+        `拟将学院体育部长位置传给「${name}」。\n${DIRECTOR_TRANSFER_WARNING}`,
+      );
+      if (!confirmed || this.unloaded) return undefined;
+      this.setData({ leadBusy: true, leadError: '', leadNotice: '' });
+      try {
+        await identity.forMeet({ schoolId: this.currentSchoolId() }).requestMeetCollegeDirectorTransfer({
+          collegeId: lead.collegeId, toUserId: userId, confirmed: true,
+        });
+        this.setData({ leadBusy: false, leadPickerMode: '', leadNotice: '已发起部长交接，等待对方确认' });
+        return this.refresh();
+      } catch (err) {
+        this.setData({ leadBusy: false, leadError: (err && err.message) || '发起交接失败' });
+        return undefined;
+      }
+    }
+    return this.saveAssistant(userId);
+  },
+
+  async onSaveAssistantScopes() {
+    if (!this.data.currentEditLead || this.data.leadBusy) return undefined;
+    return this.saveAssistant(this.data.currentEditLead.userId);
+  },
+
+  async saveAssistant(userId) {
+    const lead = this.data.myCollegeLead;
+    const scopes = this.selectedScopes();
+    if (!lead || scopes.length === 0) {
+      this.setData({ leadError: '请至少选择一个授权范围' });
+      return undefined;
+    }
+    this.setData({ leadBusy: true, leadError: '', leadNotice: '' });
+    try {
+      await identity.forMeet({ schoolId: this.currentSchoolId() }).grantMeetCollegeLead({
+        collegeId: lead.collegeId, userId, leadRole: 'assistant', scopes,
+      });
+      this.setData({ leadBusy: false, leadPickerMode: '', leadNotice: '已保存协管授权' });
+      return this.loadCollegeLeads();
+    } catch (err) {
+      this.setData({ leadBusy: false, leadError: (err && err.message) || '保存失败' });
+      return undefined;
+    }
+  },
+
+  async onRevokeAssistant(event) {
+    const userId = event.currentTarget.dataset.userId;
+    const lead = this.data.myCollegeLead;
+    if (!userId || !lead || this.data.leadBusy) return undefined;
+    this.setData({ leadBusy: true, leadError: '', leadNotice: '' });
+    try {
+      await identity.forMeet({ schoolId: this.currentSchoolId() }).revokeMeetCollegeLead({
+        collegeId: lead.collegeId, userId,
+      });
+      this.setData({ leadBusy: false, currentEditLead: null, leadNotice: '已撤销协管授权' });
+      return this.loadCollegeLeads();
+    } catch (err) {
+      this.setData({ leadBusy: false, leadError: (err && err.message) || '撤销失败' });
+      return undefined;
+    }
+  },
+
+  async onCancelDirectorTransfer() {
+    const tr = this.data.outgoingTransfer;
+    if (!tr || this.data.leadBusy) return undefined;
+    this.setData({ leadBusy: true, leadError: '', leadNotice: '' });
+    try {
+      await identity.forMeet({ schoolId: this.currentSchoolId() }).cancelMeetCollegeDirectorTransfer({
+        collegeId: tr.collegeId, toUserId: tr.toUserId,
+      });
+      this.setData({ leadBusy: false, outgoingTransfer: null, leadNotice: '已撤回交接申请' });
+      return this.refresh();
+    } catch (err) {
+      this.setData({ leadBusy: false, leadError: (err && err.message) || '撤回失败' });
+      return undefined;
+    }
+  },
+
+  async onAcceptDirectorTransfer() {
+    const tr = this.data.incomingTransfer;
+    if (!tr || this.data.leadBusy) return undefined;
+    const confirmed = await this.confirmLeadModal(
+      '确认接任学院体育部长',
+      `${tr.fromName || tr.fromUserId} 邀请你接任「${tr.collegeName || tr.collegeId}」学院体育部长。\n${DIRECTOR_TRANSFER_WARNING}`,
+    );
+    if (!confirmed || this.unloaded) return undefined;
+    this.setData({ leadBusy: true, leadError: '', leadNotice: '' });
+    try {
+      await identity.forMeet({ schoolId: this.currentSchoolId() }).respondMeetCollegeDirectorTransfer({
+        collegeId: tr.collegeId, decision: 'accept', confirmed: true,
+      });
+      this.setData({ leadBusy: false, incomingTransfer: null, leadNotice: '已接任学院体育部长' });
+      const app = typeof getApp === 'function' ? getApp() : null;
+      if (app && typeof app.refreshSession === 'function') {
+        await app.refreshSession().catch(() => {});
+      }
+      return this.refresh();
+    } catch (err) {
+      this.setData({ leadBusy: false, leadError: (err && err.message) || '接任失败' });
+      return undefined;
+    }
+  },
+
+  async onRejectDirectorTransfer() {
+    const tr = this.data.incomingTransfer;
+    if (!tr || this.data.leadBusy) return undefined;
+    this.setData({ leadBusy: true, leadError: '', leadNotice: '' });
+    try {
+      await identity.forMeet({ schoolId: this.currentSchoolId() }).respondMeetCollegeDirectorTransfer({
+        collegeId: tr.collegeId, decision: 'reject',
+      });
+      this.setData({ leadBusy: false, incomingTransfer: null, leadNotice: '已拒绝接任邀请' });
+      return this.refresh();
+    } catch (err) {
+      this.setData({ leadBusy: false, leadError: (err && err.message) || '操作失败' });
+      return undefined;
+    }
   },
 });

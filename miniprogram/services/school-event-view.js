@@ -443,6 +443,8 @@ function buildListRow(summary, ctx = {}) {
     hostCollegeId: isCollegeHost ? (summary.hostCollegeId || '') : '',
     hostCollegeName: isCollegeHost ? (summary.hostCollegeName || '') : '',
     isCollegeHost: Boolean(isCollegeHost),
+    visibility: isCollegeHost && summary.visibility === 'college_only' ? 'college_only' : 'school',
+    isCollegeOnly: Boolean(isCollegeHost && summary.visibility === 'college_only'),
     rated: summary ? summary.rated !== false : true,
   };
 }

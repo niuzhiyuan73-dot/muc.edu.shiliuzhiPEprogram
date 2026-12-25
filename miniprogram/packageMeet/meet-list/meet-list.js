@@ -165,6 +165,10 @@ Page({
         confirmed: true,
       });
       this.update({ busy: false, incomingTransfer: null, transferNotice: '已同意接任学院体育部长' });
+      const app = typeof getApp === 'function' ? getApp() : null;
+      if (app && typeof app.refreshSession === 'function') {
+        await app.refreshSession().catch(() => {});
+      }
       return this.reload();
     } catch (err) {
       this.update({ busy: false, error: (err && err.message) || '接任失败' });

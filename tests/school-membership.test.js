@@ -13,8 +13,8 @@ function fixture() {
   seed.users.push(...['new1', 'new2'].map(id => ({ _id: id, openId: id, platformStatus: 'active', platformRole: 'member' })));
   return createMemoryRepo(seed);
 }
-const request = (repo, action, payload = {}, openId = 'new1', schoolId = 'muc') => handleSchoolRequest({
-  protocolVersion: 2, schoolId, association: 'pkb', action, payload,
+const request = (repo, action, payload = {}, openId = 'new1', schoolId = 'muc', association = 'pkb') => handleSchoolRequest({
+  protocolVersion: 2, schoolId, association, action, payload,
 }, { repo, openId, now: new Date('2026-10-13T12:00:00Z') });
 const apply = (repo, user = 'new1', schoolId = 'muc', studentId = 'NEW001') => request(repo, 'applySchoolMembership', { collegeId: 'c01', studentId }, user, schoolId);
 const review = (repo, user = 'new1', schoolId = 'muc', revision = 1) => request(repo, 'reviewSchoolMembership', {
@@ -894,4 +894,34 @@ test('P2-B 回归：对在任同级角色重复授予不得清空 outgoingTransf
   const acceptLeader = (await request(repo, 'respondSchoolRoleTransfer',
     { permission: 'associationLeader', decision: 'accept', confirmed: true }, 'new1', 'muc')).data;
   assert.equal(acceptLeader.ok, true, acceptLeader.message);
+});
+
+test('批次 2 回归：getSchoolIdentitySession 支持跨协会拉取待确认负责人交接邀请并附带协会名', async () => {
+  const { schoolMembershipKey, schoolAssociationKey } = require('../src/shared/utils/school');
+  const repo = fixture();
+  await repo.schoolAssociations.set(schoolAssociationKey({ schoolId: 'muc', association: 'bk' }), {
+    _id: schoolAssociationKey({ schoolId: 'muc', association: 'bk' }),
+    schoolId: 'muc', association: 'bk', status: 'active',
+  });
+  await join(repo, 'new1', 'muc', 'MUC001');
+  await join(repo, 'new2', 'muc', 'MUC002');
+  const bkLeaderKey = schoolMembershipKey('new1', { schoolId: 'muc', association: 'bk' });
+  await repo.memberships.set(bkLeaderKey, {
+    _id: bkLeaderKey, schoolId: 'muc', association: 'bk', userId: 'new1',
+    role: 'leader', status: 'active',
+  });
+
+  // 在 bk 协会发起交接给 new2
+  const reqTr = (await request(repo, 'requestSchoolRoleTransfer',
+    { permission: 'associationLeader', toUserId: 'new2', confirmed: true }, 'new1', 'muc', 'bk')).data;
+  assert.equal(reqTr.ok, true, reqTr.message);
+
+  // new2 当前停在 pkb 协会查询：不带参数只看当前协会，带 includeAllAssociationTransfers 可见 bk 交接单
+  const defaultSess = (await request(repo, 'getSchoolIdentitySession', {}, 'new2', 'muc', 'pkb')).data;
+  assert.equal(defaultSess.incomingRoleTransfers.length, 0);
+  const allSess = (await request(repo, 'getSchoolIdentitySession',
+    { includeAllAssociationTransfers: true }, 'new2', 'muc', 'pkb')).data;
+  assert.equal(allSess.incomingRoleTransfers.length, 1);
+  assert.equal(allSess.incomingRoleTransfers[0].association, 'bk');
+  assert.ok(allSess.incomingRoleTransfers[0].associationName);
 });
