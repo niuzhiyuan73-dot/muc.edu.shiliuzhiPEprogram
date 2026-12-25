@@ -165,7 +165,14 @@ Page({
     const filterCollegeId = this.activeFilterCollegeId(scopeMode, myCollegeId);
 
     this.setData({ scopeMode, myCollegeId, myCollegeName });
+    return this.refreshLists({ silent: true, includeLead: true, clearLoading: true });
+  },
 
+  async refreshLists({ silent = false, includeLead = false, clearLoading = false } = {}) {
+    const seq = this.loadSeq = (this.loadSeq || 0) + 1;
+    const schoolId = this.currentSchoolId();
+    const filterCollegeId = this.activeFilterCollegeId(this.data.scopeMode, this.data.myCollegeId);
+    if (!silent) this.setData({ error: '' });
     try {
       const mClient = identity.forMeet({ schoolId });
       const [meetRes, myLeadRes] = await Promise.all([
@@ -174,72 +181,36 @@ Page({
           ...(filterCollegeId ? { hostCollegeId: filterCollegeId } : {}),
           limit: DEFAULT_LIMIT,
         }),
-        typeof mClient.getMyMeetCollegeLead === 'function'
+        includeLead && typeof mClient.getMyMeetCollegeLead === 'function'
           ? mClient.getMyMeetCollegeLead({}).catch(() => null)
           : Promise.resolve(null),
-        this.loadProjectEvents(projectId, filterCollegeId, { silent: true }),
+        this.loadProjectEvents(this.data.projectId, filterCollegeId, { silent }),
       ]);
       if (this.unloaded || seq !== this.loadSeq) return undefined;
-      const meets = (meetRes && meetRes.ok && Array.isArray(meetRes.items)) ? meetRes.items : [];
+      const meetFailed = Boolean(meetRes && meetRes.ok === false);
       const perms = (meetRes && meetRes.permissions) || {};
-      const myCollegeLead = (myLeadRes && myLeadRes.lead) || null;
-      const canManageCollegeLeads = Boolean(myCollegeLead
-        && myCollegeLead.status === 'active'
-        && myCollegeLead.leadRole !== 'assistant');
-      this.setData({
-        loading: false,
-        error: meetRes && meetRes.ok === false ? (meetRes.message || '院级运动会加载失败') : '',
-        meets,
-        canCreateMeet: Boolean(perms.canCreate),
-        canHostMeetCollegeId: perms.canHostCollegeId || '',
-        myCollegeLead,
-        canManageCollegeLeads,
-        outgoingTransfer: (myLeadRes && myLeadRes.outgoingTransfer) || null,
-        incomingTransfer: (myLeadRes && myLeadRes.incomingTransfer) || null,
-      });
+      const patch = {
+        ...(clearLoading ? { loading: false } : {}),
+        error: meetFailed ? (meetRes.message || '院级运动会加载失败') : '',
+        meets: !meetFailed && meetRes && Array.isArray(meetRes.items) ? meetRes.items : [],
+        canCreateMeet: !meetFailed && Boolean(perms.canCreate),
+        canHostMeetCollegeId: !meetFailed ? (perms.canHostCollegeId || '') : '',
+      };
+      if (includeLead) {
+        const myCollegeLead = (myLeadRes && myLeadRes.lead) || null;
+        patch.myCollegeLead = myCollegeLead;
+        patch.canManageCollegeLeads = Boolean(myCollegeLead
+          && myCollegeLead.status === 'active'
+          && myCollegeLead.leadRole !== 'assistant');
+        patch.outgoingTransfer = (myLeadRes && myLeadRes.outgoingTransfer) || null;
+        patch.incomingTransfer = (myLeadRes && myLeadRes.incomingTransfer) || null;
+      }
+      this.setData(patch);
     } catch (err) {
       if (this.unloaded || seq !== this.loadSeq) return undefined;
       console.error('[college-hub] 加载失败', err);
       this.setData({
-        loading: false,
-        error: (err && err.message) || '学院体育数据加载失败，请重试',
-        meets: [],
-        canCreateMeet: false,
-        canHostMeetCollegeId: '',
-      });
-    }
-    return undefined;
-  },
-
-  async refreshLists({ silent = false } = {}) {
-    const seq = this.loadSeq = (this.loadSeq || 0) + 1;
-    const schoolId = this.currentSchoolId();
-    const filterCollegeId = this.activeFilterCollegeId(this.data.scopeMode, this.data.myCollegeId);
-    if (!silent) this.setData({ error: '' });
-    try {
-      const [meetRes] = await Promise.all([
-        identity.forMeet({ schoolId }).listSportsMeets({
-          level: 'college',
-          ...(filterCollegeId ? { hostCollegeId: filterCollegeId } : {}),
-          limit: DEFAULT_LIMIT,
-        }),
-        this.loadProjectEvents(this.data.projectId, filterCollegeId, { silent }),
-      ]);
-      if (this.unloaded || seq !== this.loadSeq) return undefined;
-      if (meetRes && meetRes.ok === false) {
-        this.setData({ error: meetRes.message || '院级运动会加载失败', meets: [], canCreateMeet: false, canHostMeetCollegeId: '' });
-        return undefined;
-      }
-      const perms = (meetRes && meetRes.permissions) || {};
-      this.setData({
-        error: '',
-        meets: (meetRes && Array.isArray(meetRes.items)) ? meetRes.items : [],
-        canCreateMeet: Boolean(perms.canCreate),
-        canHostMeetCollegeId: perms.canHostCollegeId || '',
-      });
-    } catch (err) {
-      if (this.unloaded || seq !== this.loadSeq) return undefined;
-      this.setData({
+        ...(clearLoading ? { loading: false } : {}),
         error: (err && err.message) || '学院体育数据加载失败，请重试',
         meets: [],
         canCreateMeet: false,

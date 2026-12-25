@@ -295,36 +295,10 @@ test('撤权后旧部长立即失去报名权，记录保留；多人时省略 u
   assert.match(ambiguous.message, /指定要撤销/);
 });
 
-test('历史 2 段旧键记录兼容读取、重授自动迁移且列表不重复', async () => {
-  const legacyKey = meetCollegeLeadKey(SCHOOL, 'c01');
-  const repo = makeRepo([], [], [{
-    _id: legacyKey,
-    schoolId: SCHOOL,
-    collegeId: 'c01',
-    userId: 'u_lead',
-    status: MEET_COLLEGE_LEAD_STATUS.ACTIVE,
-    grantedBy: 'u_admin',
-    grantedAt: '2026-09-01T00:00:00.000Z',
-    updatedAt: '2026-09-01T00:00:00.000Z',
-  }]);
-
-  const mineBefore = await getMyMeetCollegeLead({}, await ctxOf(repo, 'u_lead'));
-  assert.equal(mineBefore.data.collegeId, 'c01');
-  assert.equal(mineBefore.data.lead.leadRole, 'director');
-  assert.equal(mineBefore.data.lead.canManageAssistants, true);
-
-  // 管理员更新 scopes → 自动迁移到新键并把旧键标 revoked
-  const admin = await ctxOf(repo, 'u_admin');
-  const migrated = await grantMeetCollegeLead({
-    collegeId: 'c01', userId: 'u_lead', scopes: ['meet', 'cup'],
-  }, admin);
-  assert.equal(migrated.ok, true);
-  assert.equal((await repo.sportsMeetCollegeLeads.getById(legacyKey)).status, MEET_COLLEGE_LEAD_STATUS.REVOKED);
-  assert.equal((await readLead(repo, 'c01', 'u_lead')).status, MEET_COLLEGE_LEAD_STATUS.ACTIVE);
-
-  const list = await listMeetCollegeLeads({ collegeId: 'c01' }, admin);
-  assert.equal(list.data.items.length, 1);
-  assert.deepEqual(list.data.items[0].scopes, ['meet', 'cup']);
+test('meetCollegeLeadKey 强制要求 3 段键（缺 userId 抛错）', () => {
+  assert.throws(() => meetCollegeLeadKey(SCHOOL, 'c01'));
+  assert.throws(() => meetCollegeLeadKey(SCHOOL, 'c01', ''));
+  assert.equal(meetCollegeLeadKey(SCHOOL, 'c01', 'u_lead'), `mtl:${SCHOOL}:c01:u_lead`);
 });
 
 test('没有任职记录时撤销被拒绝', async () => {

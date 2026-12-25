@@ -179,15 +179,19 @@ async function counterOf(tx, meetId, userId) {
   };
 }
 
-/** 取当前操作者在指定学院的授权记录（新键优先，兼容历史旧键） */
+/** 取当前操作者在指定学院的授权记录（非事务内优先复用上下文已读取的 hostCollegeLead）。 */
 async function leadOf(ctx, collegeId) {
   if (!collegeId) return null;
+  if (!(ctx.repo && ctx.repo.inTx)
+    && ctx.meet && isCollegeMeet(ctx.meet) && ctx.meet.hostCollegeId === collegeId
+    && ctx.hostCollegeLead !== undefined) {
+    return ctx.hostCollegeLead;
+  }
   return findCollegeLeadDoc(
     ctx.repo.sportsMeetCollegeLeads,
     ctx.schoolId,
     collegeId,
     ctx.actorId,
-    { parallel: !(ctx.repo && ctx.repo.inTx) },
   );
 }
 
@@ -196,21 +200,22 @@ async function resolveCollege(ctx, payload = {}) {
   const requested = String((payload && payload.collegeId) || '').trim();
   const member = ctx.schoolMember;
   const ownCollege = member && member.collegeId ? member.collegeId : '';
+  let ownLead = null;
   let isOwnLead = false;
   if (ownCollege) {
-    const lead = await leadOf(ctx, ownCollege);
-    isOwnLead = canLeadCollegeMeet(ctx, lead, ownCollege);
+    ownLead = await leadOf(ctx, ownCollege);
+    isOwnLead = canLeadCollegeMeet(ctx, ownLead, ownCollege);
   }
   const canProxy = canPublishMeetResult(ctx);
   if (requested && canProxy && (!isOwnLead || requested !== ownCollege)) {
-    return { ok: true, collegeId: requested, byAdmin: true };
+    return { ok: true, collegeId: requested, byAdmin: true, ownLead };
   }
   if (isOwnLead) {
-    return { ok: true, collegeId: ownCollege, byAdmin: false };
+    return { ok: true, collegeId: ownCollege, byAdmin: false, ownLead };
   }
   if (canProxy) {
     if (!requested) return { ok: false, message: '请指定要代报的学院' };
-    return { ok: true, collegeId: requested, byAdmin: true };
+    return { ok: true, collegeId: requested, byAdmin: true, ownLead };
   }
   return { ok: false, message: '只有学院部长可以提交正式报名' };
 }
@@ -612,7 +617,7 @@ async function listMeetCollegeEvents(payload = {}, ctx) {
   });
 
   const ownCollege = ctx.schoolMember && ctx.schoolMember.collegeId ? ctx.schoolMember.collegeId : '';
-  const ownLead = ownCollege && ownCollege === collegeId ? await leadOf(ctx, ownCollege) : null;
+  const ownLead = ownCollege && ownCollege === collegeId ? resolved.ownLead : null;
   const canManage = isSchoolOrPlatformAdmin(ctx);
   const canProxy = isCollegeMeet(ctx.meet) ? isSchoolOrPlatformAdmin(ctx) : canPublishMeetResult(ctx);
   const canManageAssistants = isSchoolOrPlatformAdmin(ctx) || isActiveCollegeDirector(ctx, ownLead, collegeId);

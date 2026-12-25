@@ -453,14 +453,10 @@ function hasCollegeLeadScope(leadDoc, scope = COLLEGE_LEAD_SCOPE.MEET) {
 }
 
 /**
- * 学院授权主键：
- * - 传 userId：新主键 `mtl:<学校>:<学院>:<userPart(userId)>`，支持同院多人并行授权（部长 + 协管）；
- * - 省略 userId：兼容历史单人主键 `mtl:<学校>:<学院>`（供存量兜底点读与迁移使用）。
+ * 学院授权主键：`mtl:<学校>:<学院>:<userPart(userId)>`，支持同院多人并行授权（部长 + 协管）。
  */
-function meetCollegeLeadKey(schoolId, collegeId, userId = '') {
-  const base = `mtl:${part(schoolId, '学校')}:${part(collegeId, '学院')}`;
-  const uid = String(userId == null ? '' : userId).trim();
-  return uid ? `${base}:${userPart(uid, '用户')}` : base;
+function meetCollegeLeadKey(schoolId, collegeId, userId) {
+  return `mtl:${part(schoolId, '学校')}:${part(collegeId, '学院')}:${userPart(userId, '用户')}`;
 }
 
 /** 学院授权人数版本锚点主键：事务外计数 + 事务内比对递增，防并发超限。 */

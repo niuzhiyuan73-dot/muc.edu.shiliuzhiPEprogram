@@ -217,13 +217,6 @@ function parseCustomUnits(rawUnits) {
       if (!/^[a-zA-Z0-9_-]{1,40}$/.test(unitId)) {
         return { ok: false, message: '参赛单位编号格式无效' };
       }
-      const m = /^u(\d+)$/.exec(unitId);
-      if (m) {
-        const num = Number(m[1]);
-        if (!Number.isSafeInteger(num) || num <= 0 || num > 1e9) {
-          return { ok: false, message: '参赛单位编号格式无效' };
-        }
-      }
       if (seenIds.has(unitId)) {
         return { ok: false, message: `参赛单位编号「${unitId}」重复` };
       }
@@ -1330,13 +1323,14 @@ async function getSportsMeet(payload = {}, ctx) {
 
   const ownCollege = detailCtx.schoolMember ? detailCtx.schoolMember.collegeId : '';
   const lead = ownCollege
-    ? await findCollegeLeadDoc(
-      ctx.repo.sportsMeetCollegeLeads,
-      detailCtx.schoolId,
-      ownCollege,
-      detailCtx.actorId,
-      { parallel: true },
-    )
+    ? ((isCollegeMeet(met) && met.hostCollegeId === ownCollege && detailCtx.hostCollegeLead !== undefined)
+      ? detailCtx.hostCollegeLead
+      : await findCollegeLeadDoc(
+        ctx.repo.sportsMeetCollegeLeads,
+        detailCtx.schoolId,
+        ownCollege,
+        detailCtx.actorId,
+      ))
     : null;
   const hostCollegeLead = isCollegeMeet(met) && met.hostCollegeId === ownCollege ? lead : detailCtx.hostCollegeLead;
   const enrichedCtx = { ...detailCtx, hostCollegeLead };

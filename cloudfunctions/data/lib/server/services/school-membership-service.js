@@ -123,9 +123,7 @@ async function revokeMeetAuthorizations(repo, { schoolId, userId, actorId, now }
         transfersToCancel.push({ key: tr._id, doc: fresh });
         if (fresh.toUserId === userId && fresh.fromUserId && fresh.fromUserId !== userId) {
           const fkNew = meetCollegeLeadKey(schoolId, fresh.collegeId, fresh.fromUserId);
-          const fkLegacy = meetCollegeLeadKey(schoolId, fresh.collegeId);
           if (!fromLeadsToClear.has(fkNew)) fromLeadsToClear.set(fkNew, await tx.sportsMeetCollegeLeads.getById(fkNew));
-          if (!fromLeadsToClear.has(fkLegacy)) fromLeadsToClear.set(fkLegacy, await tx.sportsMeetCollegeLeads.getById(fkLegacy));
         }
       }
     }
@@ -151,16 +149,10 @@ async function revokeMeetAuthorizations(repo, { schoolId, userId, actorId, now }
         respondedAt: nowIso, updatedAt: nowIso });
       if (doc.toUserId === userId && doc.fromUserId && doc.fromUserId !== userId) {
         const fkNew = meetCollegeLeadKey(schoolId, doc.collegeId, doc.fromUserId);
-        const fkLegacy = meetCollegeLeadKey(schoolId, doc.collegeId);
         const newDoc = fromLeadsToClear.get(fkNew);
-        const legDoc = fromLeadsToClear.get(fkLegacy);
         if (isCollegeLeadDoc(newDoc) && newDoc.outgoingTransferTo === userId) {
           await tx.sportsMeetCollegeLeads.set(fkNew, { ...newDoc, outgoingTransferTo: '', updatedAt: nowIso });
           fromLeadsToClear.set(fkNew, { ...newDoc, outgoingTransferTo: '' });
-        }
-        if (isCollegeLeadDoc(legDoc) && legDoc.userId === doc.fromUserId && legDoc.outgoingTransferTo === userId) {
-          await tx.sportsMeetCollegeLeads.set(fkLegacy, { ...legDoc, outgoingTransferTo: '', updatedAt: nowIso });
-          fromLeadsToClear.set(fkLegacy, { ...legDoc, outgoingTransferTo: '' });
         }
       }
     }
@@ -1688,20 +1680,6 @@ function createSchoolHandlers({ claimKey }) {
       const inSrtrFromKey = inSrtr && inSrtr.kind === 'transfer' && inSrtr.status === ROLE_TRANSFER_STATUS.PENDING && inSrtr.fromUserId
         ? schoolRoleKey(inSrtr.fromUserId, targetSchoolId) : '';
       const inSrtrFromRole = inSrtrFromKey ? await tx.schoolRoles.getById(inSrtrFromKey) : null;
-      const outSrtrKey = targetSchoolId && roleDoc && roleDoc.outgoingTransferTo
-        ? schoolRoleTransferKey(targetSchoolId, roleDoc.outgoingTransferTo) : '';
-      const outSrtr = outSrtrKey ? await tx.schoolRoles.getById(outSrtrKey) : null;
-      if (roleDoc && roleDoc.status === 'active') {
-        await tx.schoolRoles.set(roleKey, {
-          ...roleDoc, status: 'disabled', outgoingTransferTo: '', updatedBy: ctx.actorId, updatedAt: nowIso,
-        });
-      }
-      if (outSrtr && outSrtr.kind === 'transfer' && outSrtr.status === ROLE_TRANSFER_STATUS.PENDING
-        && outSrtr.fromUserId === ctx.actorId) {
-        await tx.schoolRoles.set(outSrtrKey, {
-          ...outSrtr, status: ROLE_TRANSFER_STATUS.CANCELED, respondedAt: nowIso, updatedAt: nowIso,
-        });
-      }
       if (inSrtr && inSrtr.kind === 'transfer' && inSrtr.status === ROLE_TRANSFER_STATUS.PENDING
         && inSrtr.toUserId === ctx.actorId) {
         await tx.schoolRoles.set(inSrtrKey, {

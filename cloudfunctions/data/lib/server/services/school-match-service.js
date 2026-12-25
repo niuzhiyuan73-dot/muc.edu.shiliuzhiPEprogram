@@ -311,30 +311,6 @@ async function withLive(summary, ctx) {
   return { ...summary, live: liveScoreOf(state) };
 }
 
-async function filterVisibleMatches(rows, ctx) {
-  const list = Array.isArray(rows) ? rows : [];
-  if (list.length === 0) return [];
-  const missingEventIds = [...new Set(
-    list
-      .filter(doc => doc && doc.hostScope === EVENT_HOST_SCOPE.COLLEGE && !doc.visibility && doc.eventId)
-      .map(doc => doc.eventId),
-  )];
-  const eventById = new Map();
-  if (missingEventIds.length > 0 && ctx && ctx.repo) {
-    const events = await ctx.repo.forScope(ctx).events.listByIds(missingEventIds);
-    for (const event of events || []) {
-      if (event && event._id && belongsToSchoolScope(event, ctx)) eventById.set(event._id, event);
-    }
-  }
-  return list.filter((doc) => {
-    if (!doc || doc.hostScope !== EVENT_HOST_SCOPE.COLLEGE) return true;
-    if (doc.visibility) return canViewHostedEvent(ctx, doc);
-    const event = doc.eventId ? eventById.get(doc.eventId) : null;
-    if (event) return canViewHostedEvent(ctx, event);
-    return canViewHostedEvent(ctx, doc);
-  });
-}
-
 async function listSchoolMatches(payload = {}, ctx) {
   if (!canReadAssociationSpace(ctx)) {
     return ok({ ok: false, matches: [], canManage: false, message: '没有读取协会空间的权限' });
@@ -377,7 +353,7 @@ async function listSchoolMatches(payload = {}, ctx) {
   // 真正用到的只有「这页参赛者属于哪个学院」——学院关系只参与**学院负责人**
   // 那一档的行级判定（管理员与参赛者本人在 canRecordScore 里更早返回），
   // 所以非学院负责人直接给空目录，学院负责人按这页的人批读学籍。
-  const visibleRows = await filterVisibleMatches(page.rows, ctx);
+  const visibleRows = page.rows.filter(doc => doc && canViewHostedEvent(ctx, doc));
   const participants = [];
   for (const doc of visibleRows) {
     for (const id of [...(doc.teamA || []), ...(doc.teamB || [])]) {
@@ -492,8 +468,7 @@ async function getSchoolMatch(payload = {}, ctx) {
   if (typeof payload.matchId !== 'string' || !payload.matchId) return ok(refused('缺少比赛编号'));
   const doc = await ctx.repo.matches.getById(payload.matchId);
   if (!isMatchDoc(doc) || !belongsToSchoolScope(doc, ctx)) return ok(refused('找不到这场比赛'));
-  const visible = await filterVisibleMatches([doc], ctx);
-  if (visible.length === 0) return ok(refused('该赛事仅限主办学院查看'));
+  if (!canViewHostedEvent(ctx, doc)) return ok(refused('该赛事仅限主办学院查看'));
   // 【2026-10-23 H-4】单场详情只需要「操作者学院 + 这两队选手的学院」：
   // 学院关系只在**学院负责人**那一档参与判定（管理员与参赛者本人在
   // canRecordScore 里更早就返回了），没必要为此读全院名册（2000 人 = 40 次 RPC）。

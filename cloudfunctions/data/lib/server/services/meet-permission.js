@@ -93,30 +93,17 @@ function canViewMeet(ctx, meet, hostCollegeLead = null) {
 }
 
 /**
- * 内部非递归读取某人在指定学院的原始授权记录（新键优先，兼容历史 2 段旧键）。
+ * 内部非递归读取某人在指定学院的原始授权记录。
  * 排除 kind='counter' 与 kind='transfer' 文档。
  */
-async function findRawCollegeLeadDoc(collection, schoolId, collegeId, userId, { parallel = false } = {}) {
+async function findRawCollegeLeadDoc(collection, schoolId, collegeId, userId) {
   if (!collection || !schoolId || !collegeId || !userId) return null;
-  const newKey = meetCollegeLeadKey(schoolId, collegeId, userId);
-  const legacyKey = meetCollegeLeadKey(schoolId, collegeId);
-  const matches = (doc) => Boolean(doc
+  const doc = await collection.getById(meetCollegeLeadKey(schoolId, collegeId, userId));
+  return Boolean(doc
     && isCollegeLeadDoc(doc)
     && doc.schoolId === schoolId
     && doc.collegeId === collegeId
-    && doc.userId === userId);
-  if (parallel) {
-    const [newDoc, legacyDoc] = await Promise.all([
-      collection.getById(newKey),
-      collection.getById(legacyKey),
-    ]);
-    if (matches(newDoc)) return newDoc;
-    return matches(legacyDoc) ? legacyDoc : null;
-  }
-  const newDoc = await collection.getById(newKey);
-  if (newDoc) return matches(newDoc) ? newDoc : null;
-  const legacyDoc = await collection.getById(legacyKey);
-  return matches(legacyDoc) ? legacyDoc : null;
+    && doc.userId === userId) ? doc : null;
 }
 
 /**
@@ -124,14 +111,14 @@ async function findRawCollegeLeadDoc(collection, schoolId, collegeId, userId, { 
  * 若为部长任命的协管（appointedBy 非空），核验任命人是否仍为本院在任 director；
  * 任命人一旦失去部长身份，协管立刻在读时视为失效，不依赖异步清理。
  */
-async function findCollegeLeadDoc(collection, schoolId, collegeId, userId, options = {}) {
-  const doc = await findRawCollegeLeadDoc(collection, schoolId, collegeId, userId, options);
+async function findCollegeLeadDoc(collection, schoolId, collegeId, userId) {
+  const doc = await findRawCollegeLeadDoc(collection, schoolId, collegeId, userId);
   if (!doc) return null;
   const role = normalizeCollegeLeadRole(doc.leadRole) || COLLEGE_LEAD_ROLE.DIRECTOR;
   if (doc.status === MEET_COLLEGE_LEAD_STATUS.ACTIVE
     && role === COLLEGE_LEAD_ROLE.ASSISTANT
     && typeof doc.appointedBy === 'string' && doc.appointedBy) {
-    const appointer = await findRawCollegeLeadDoc(collection, schoolId, collegeId, doc.appointedBy, options);
+    const appointer = await findRawCollegeLeadDoc(collection, schoolId, collegeId, doc.appointedBy);
     if (!isCollegeDirector(appointer)) {
       return { ...doc, status: MEET_COLLEGE_LEAD_STATUS.REVOKED, effectiveRevoked: true };
     }

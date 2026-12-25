@@ -56,7 +56,7 @@ function setupRepo() {
 
   // 存量无 scopes 的运动会学院部长（模拟历史数据，只应管运动会）
   seed.sportsMeetCollegeLeads = [{
-    _id: meetCollegeLeadKey('muc', 'c01'),
+    _id: meetCollegeLeadKey('muc', 'c01', 'lead_c01'),
     schoolId: 'muc', collegeId: 'c01', userId: 'lead_c01',
     status: 'active', grantedBy: 'muc_admin', grantedAt: NOW.toISOString(), updatedAt: NOW.toISOString(),
   }];

@@ -171,16 +171,6 @@ function sameArray(a, b) {
   return a.every((x) => setB.has(x));
 }
 
-function isLegacyMatch(doc, schoolId, collegeId, userId) {
-  return Boolean(
-    isLeadDoc(doc)
-    && doc.schoolId === schoolId
-    && doc.collegeId === collegeId
-    && doc.userId === userId
-    && doc.status === MEET_COLLEGE_LEAD_STATUS.ACTIVE,
-  );
-}
-
 /**
  * 任命或更新学院体育部长 / 学院协管。
  * - 校管降级部长为协管时，级联注销其任命的所有协管并取消其未完成的传位交接单。
@@ -262,9 +252,7 @@ async function grantMeetCollegeLead(payload = {}, ctx) {
     // 同一集合所有点读必须先于首次写入
     const fenceDoc = await tx.sportsMeetCollegeLeads.getById(fenceKey);
     const newKey = meetCollegeLeadKey(fresh.schoolId, college.value, user.value);
-    const legacyKey = meetCollegeLeadKey(fresh.schoolId, college.value);
     const currentNew = await tx.sportsMeetCollegeLeads.getById(newKey);
-    const currentLegacy = await tx.sportsMeetCollegeLeads.getById(legacyKey);
 
     const depToRevoke = [];
     for (const dep of preDepAssistants) {
@@ -309,9 +297,8 @@ async function grantMeetCollegeLead(payload = {}, ctx) {
       return refused('该账号不可用或不属于本校');
     }
 
-    const legacyMatchesTarget = isLegacyMatch(currentLegacy, fresh.schoolId, college.value, user.value);
     const newIsActive = Boolean(isLeadDoc(currentNew) && isActiveCollegeLead(currentNew));
-    const existingActive = newIsActive ? currentNew : (legacyMatchesTarget ? currentLegacy : null);
+    const existingActive = newIsActive ? currentNew : null;
     const existingRole = existingActive
       ? (normalizeCollegeLeadRole(existingActive.leadRole) || COLLEGE_LEAD_ROLE.DIRECTOR)
       : null;
@@ -381,16 +368,6 @@ async function grantMeetCollegeLead(payload = {}, ctx) {
 
     await tx.users.set(user.value, { ...account, meetRoleRevision: Number(account.meetRoleRevision || 0) + 1 });
     await tx.sportsMeetCollegeLeads.set(newKey, doc);
-    if (legacyMatchesTarget) {
-      await tx.sportsMeetCollegeLeads.set(legacyKey, {
-        ...currentLegacy,
-        status: MEET_COLLEGE_LEAD_STATUS.REVOKED,
-        migratedTo: newKey,
-        revokedBy: fresh.actorId,
-        revokedAt: now,
-        updatedAt: now,
-      });
-    }
     let revokedAssistantCount = 0;
     if (demotingDirector) {
       for (const { key, doc: dep } of depToRevoke) {
@@ -423,9 +400,6 @@ async function grantMeetCollegeLead(payload = {}, ctx) {
           const fromNewDoc = incomingFromLeads.get(fkNew);
           if (isLeadDoc(fromNewDoc) && fromNewDoc.outgoingTransferTo === user.value) {
             await tx.sportsMeetCollegeLeads.set(fkNew, { ...fromNewDoc, outgoingTransferTo: '', updatedAt: now });
-          } else if (isLegacyMatch(currentLegacy, fresh.schoolId, college.value, tr.fromUserId)
-            && currentLegacy.outgoingTransferTo === user.value) {
-            await tx.sportsMeetCollegeLeads.set(legacyKey, { ...currentLegacy, outgoingTransferTo: '', updatedAt: now });
           }
         }
       }
@@ -502,10 +476,8 @@ async function revokeMeetCollegeLead(payload = {}, ctx) {
 
     // 同一集合点读全部前置
     const fenceDoc = await tx.sportsMeetCollegeLeads.getById(fenceKey);
-    const legacyKey = meetCollegeLeadKey(fresh.schoolId, college.value);
     const newKey = targetUserId ? meetCollegeLeadKey(fresh.schoolId, college.value, targetUserId) : '';
     const currentNew = newKey ? await tx.sportsMeetCollegeLeads.getById(newKey) : null;
-    const currentLegacy = await tx.sportsMeetCollegeLeads.getById(legacyKey);
 
     const depToRevoke = [];
     for (const dep of preDepAssistants) {
@@ -523,9 +495,7 @@ async function revokeMeetCollegeLead(payload = {}, ctx) {
         transfersToCancel.push({ key: tr._id, doc: freshTr });
         if (freshTr.toUserId === targetUserId && freshTr.fromUserId) {
           const fkNew = meetCollegeLeadKey(fresh.schoolId, college.value, freshTr.fromUserId);
-          const fkLegacy = meetCollegeLeadKey(fresh.schoolId, college.value);
           if (!incomingFromLeads.has(fkNew)) incomingFromLeads.set(fkNew, await tx.sportsMeetCollegeLeads.getById(fkNew));
-          if (!incomingFromLeads.has(fkLegacy)) incomingFromLeads.set(fkLegacy, await tx.sportsMeetCollegeLeads.getById(fkLegacy));
         }
       }
     }
@@ -535,27 +505,21 @@ async function revokeMeetCollegeLead(payload = {}, ctx) {
     }
 
     if (!targetUserId) {
-      if (!isLeadDoc(currentLegacy) || currentLegacy.schoolId !== fresh.schoolId) {
-        return refused('该学院没有任职记录');
-      }
-      return refused('该学院当前没有在任的学院部长');
+      const hasAnyInCollege = (allLeads || []).some((doc) => isLeadDoc(doc)
+        && doc.schoolId === fresh.schoolId && doc.collegeId === college.value);
+      return refused(hasAnyInCollege ? '该学院当前没有在任的学院部长' : '该学院没有任职记录');
     }
 
     const newMatches = Boolean(
       isLeadDoc(currentNew) && currentNew.schoolId === fresh.schoolId
       && currentNew.collegeId === college.value && currentNew.userId === targetUserId,
     );
-    const legacyMatches = Boolean(
-      isLeadDoc(currentLegacy) && currentLegacy.schoolId === fresh.schoolId
-      && currentLegacy.collegeId === college.value && currentLegacy.userId === targetUserId,
-    );
-    if (!newMatches && !legacyMatches) return refused('该成员没有任职记录');
+    if (!newMatches) return refused('该成员没有任职记录');
 
-    const newActive = newMatches && isActiveCollegeLead(currentNew);
-    const legacyActive = legacyMatches && isActiveCollegeLead(currentLegacy);
-    if (!newActive && !legacyActive) return refused('该成员当前没有在任授权');
+    const newActive = isActiveCollegeLead(currentNew);
+    if (!newActive) return refused('该成员当前没有在任授权');
 
-    const targetDoc = newActive ? currentNew : currentLegacy;
+    const targetDoc = currentNew;
     const targetRole = normalizeCollegeLeadRole(targetDoc.leadRole) || COLLEGE_LEAD_ROLE.DIRECTOR;
     if (!isAdmin) {
       if (targetUserId === fresh.actorId) return refused('不能撤销自己的授权');
@@ -571,29 +535,16 @@ async function revokeMeetCollegeLead(payload = {}, ctx) {
     }
 
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
-    const revokedNew = newActive
-      ? {
-        ...currentNew,
-        status: MEET_COLLEGE_LEAD_STATUS.REVOKED,
-        outgoingTransferTo: '',
-        revokedBy: fresh.actorId,
-        revokedAt: now,
-        updatedAt: now,
-      }
-      : null;
-    const revokedLegacy = legacyActive
-      ? {
-        ...currentLegacy,
-        status: MEET_COLLEGE_LEAD_STATUS.REVOKED,
-        outgoingTransferTo: '',
-        revokedBy: fresh.actorId,
-        revokedAt: now,
-        updatedAt: now,
-      }
-      : null;
+    const revokedNew = {
+      ...currentNew,
+      status: MEET_COLLEGE_LEAD_STATUS.REVOKED,
+      outgoingTransferTo: '',
+      revokedBy: fresh.actorId,
+      revokedAt: now,
+      updatedAt: now,
+    };
 
-    if (revokedNew) await tx.sportsMeetCollegeLeads.set(newKey, revokedNew);
-    if (revokedLegacy) await tx.sportsMeetCollegeLeads.set(legacyKey, revokedLegacy);
+    await tx.sportsMeetCollegeLeads.set(newKey, revokedNew);
     let revokedAssistantCount = 0;
     if (targetRole === COLLEGE_LEAD_ROLE.DIRECTOR) {
       for (const { key, doc: dep } of depToRevoke) {
@@ -617,15 +568,9 @@ async function revokeMeetCollegeLead(payload = {}, ctx) {
       });
       if (tr.toUserId === targetUserId && tr.fromUserId && tr.fromUserId !== targetUserId) {
         const fkNew = meetCollegeLeadKey(fresh.schoolId, college.value, tr.fromUserId);
-        const fkLegacy = meetCollegeLeadKey(fresh.schoolId, college.value);
         const newDoc = incomingFromLeads.get(fkNew);
-        const legDoc = incomingFromLeads.get(fkLegacy);
         if (isLeadDoc(newDoc) && newDoc.outgoingTransferTo === targetUserId) {
           await tx.sportsMeetCollegeLeads.set(fkNew, { ...newDoc, outgoingTransferTo: '', updatedAt: now });
-        }
-        if (isLegacyMatch(legDoc, fresh.schoolId, college.value, tr.fromUserId)
-          && legDoc.outgoingTransferTo === targetUserId) {
-          await tx.sportsMeetCollegeLeads.set(fkLegacy, { ...legDoc, outgoingTransferTo: '', updatedAt: now });
         }
       }
     }
@@ -637,7 +582,7 @@ async function revokeMeetCollegeLead(payload = {}, ctx) {
       updatedAt: now,
     });
 
-    return ok({ lead: summaryOf(revokedNew || revokedLegacy), revokedAssistantCount, message: '' });
+    return ok({ lead: summaryOf(revokedNew), revokedAssistantCount, message: '' });
   });
 }
 
@@ -659,8 +604,6 @@ async function requestMeetCollegeDirectorTransfer(payload = {}, ctx) {
   if (!college.ok) return refused(college.message);
 
   const fenceKey = meetCollegeLeadFenceKey(ctx.schoolId, college.value);
-  const preFence = await ctx.repo.sportsMeetCollegeLeads.getById(fenceKey);
-  const preFenceRev = Number((preFence && preFence.revision) || 0);
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
@@ -668,32 +611,24 @@ async function requestMeetCollegeDirectorTransfer(payload = {}, ctx) {
     const fromUserId = fresh.actorId;
     const toUserId = toUser.value;
 
-    const actorNewKey = meetCollegeLeadKey(fresh.schoolId, collegeId, fromUserId);
-    const legacyKey = meetCollegeLeadKey(fresh.schoolId, collegeId);
-    const targetNewKey = meetCollegeLeadKey(fresh.schoolId, collegeId, toUserId);
+    const actorKey = meetCollegeLeadKey(fresh.schoolId, collegeId, fromUserId);
+    const targetKey = meetCollegeLeadKey(fresh.schoolId, collegeId, toUserId);
     const transferKey = meetCollegeTransferKey(fresh.schoolId, collegeId, toUserId);
 
     // 同一集合点读全部前置
     const fenceDoc = await tx.sportsMeetCollegeLeads.getById(fenceKey);
-    const actorNew = await tx.sportsMeetCollegeLeads.getById(actorNewKey);
-    const currentLegacy = await tx.sportsMeetCollegeLeads.getById(legacyKey);
-    const targetNew = await tx.sportsMeetCollegeLeads.getById(targetNewKey);
+    const actorNew = await tx.sportsMeetCollegeLeads.getById(actorKey);
+    const targetDoc = await tx.sportsMeetCollegeLeads.getById(targetKey);
     const existingTransfer = await tx.sportsMeetCollegeLeads.getById(transferKey);
-    const actorLegacyMatches = isLegacyMatch(currentLegacy, fresh.schoolId, collegeId, fromUserId);
-    const actorKey = (isLeadDoc(actorNew) && isActiveCollegeLead(actorNew)) ? actorNewKey : (actorLegacyMatches ? legacyKey : '');
-    const actorDoc = actorKey === actorNewKey ? actorNew : (actorKey === legacyKey ? currentLegacy : null);
+    const actorDoc = (isLeadDoc(actorNew) && isActiveCollegeLead(actorNew)) ? actorNew : null;
     const otherOut = actorDoc && actorDoc.outgoingTransferTo && actorDoc.outgoingTransferTo !== toUserId
       ? await tx.sportsMeetCollegeLeads.getById(meetCollegeTransferKey(fresh.schoolId, collegeId, actorDoc.outgoingTransferTo))
       : null;
-    const existingFromNew = existingTransfer && existingTransfer.kind === 'transfer'
+    const existingFromDoc = existingTransfer && existingTransfer.kind === 'transfer'
       && existingTransfer.status === MEET_TRANSFER_STATUS.PENDING
       && existingTransfer.fromUserId && existingTransfer.fromUserId !== fromUserId
       ? await tx.sportsMeetCollegeLeads.getById(meetCollegeLeadKey(fresh.schoolId, collegeId, existingTransfer.fromUserId))
       : null;
-
-    if (Number((fenceDoc && fenceDoc.revision) || 0) !== preFenceRev) {
-      return refused('该学院授权名单已变化，请刷新后重试');
-    }
 
     if (!isActiveCollegeDirector(fresh, actorDoc, collegeId)) {
       return refused('只有本院在任学院体育部长可以发起交接');
@@ -715,10 +650,6 @@ async function requestMeetCollegeDirectorTransfer(payload = {}, ctx) {
     }
 
     // 拦传给已经是本院部长的人
-    const targetLegacyMatches = isLegacyMatch(currentLegacy, fresh.schoolId, collegeId, toUserId);
-    const targetDoc = (isLeadDoc(targetNew) && isActiveCollegeLead(targetNew))
-      ? targetNew
-      : (targetLegacyMatches ? currentLegacy : null);
     if (isCollegeDirector(targetDoc)) {
       return refused('对方已经是本院学院体育部长，不能重复交接');
     }
@@ -729,10 +660,6 @@ async function requestMeetCollegeDirectorTransfer(payload = {}, ctx) {
       if (existingTransfer.fromUserId === fromUserId) {
         return ok({ transfer: transferSummaryOf(existingTransfer), created: false, message: '' });
       }
-      const existingFromLegacy = isLegacyMatch(currentLegacy, fresh.schoolId, collegeId, existingTransfer.fromUserId)
-        ? currentLegacy : null;
-      const existingFromDoc = (isLeadDoc(existingFromNew) && isActiveCollegeLead(existingFromNew))
-        ? existingFromNew : existingFromLegacy;
       if (isCollegeDirector(existingFromDoc)) {
         return refused('该成员已有待确认的部长交接申请，不能重复传位给同一个人');
       }
@@ -764,7 +691,7 @@ async function requestMeetCollegeDirectorTransfer(payload = {}, ctx) {
       kind: 'counter',
       schoolId: fresh.schoolId,
       collegeId,
-      revision: preFenceRev + 1,
+      revision: Number((fenceDoc && fenceDoc.revision) || 0) + 1,
       updatedAt: now,
     });
 
@@ -792,27 +719,29 @@ async function respondMeetCollegeDirectorTransfer(payload = {}, ctx) {
 
   const fenceKey = meetCollegeLeadFenceKey(ctx.schoolId, college.value);
   const transferKey = meetCollegeTransferKey(ctx.schoolId, college.value, ctx.actorId);
-  const [allLeads, preFence, preTransfer] = await Promise.all([
-    ctx.repo.sportsMeetCollegeLeads.listBySchool(ctx.schoolId),
-    ctx.repo.sportsMeetCollegeLeads.getById(fenceKey),
-    ctx.repo.sportsMeetCollegeLeads.getById(transferKey),
-  ]);
-  const preFenceRev = Number((preFence && preFence.revision) || 0);
-  const preDepAssistants = (decision === 'accept' && preTransfer && preTransfer.fromUserId)
-    ? collectDependentAssistants(allLeads, ctx.schoolId, college.value, preTransfer.fromUserId, ctx.actorId)
-    : [];
+  let preFenceRev = 0;
+  let preDepAssistants = [];
+  if (decision === 'accept') {
+    const [allLeads, preFence, preTransfer] = await Promise.all([
+      ctx.repo.sportsMeetCollegeLeads.listBySchool(ctx.schoolId),
+      ctx.repo.sportsMeetCollegeLeads.getById(fenceKey),
+      ctx.repo.sportsMeetCollegeLeads.getById(transferKey),
+    ]);
+    preFenceRev = Number((preFence && preFence.revision) || 0);
+    if (preTransfer && preTransfer.fromUserId) {
+      preDepAssistants = collectDependentAssistants(allLeads, ctx.schoolId, college.value, preTransfer.fromUserId, ctx.actorId);
+    }
+  }
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     const collegeId = college.value;
     const toUserId = fresh.actorId;
-    const legacyKey = meetCollegeLeadKey(fresh.schoolId, collegeId);
     const toNewKey = meetCollegeLeadKey(fresh.schoolId, collegeId, toUserId);
 
     // 同一集合点读全部前置
     const fenceDoc = await tx.sportsMeetCollegeLeads.getById(fenceKey);
     const transferDoc = await tx.sportsMeetCollegeLeads.getById(transferKey);
-    const currentLegacy = await tx.sportsMeetCollegeLeads.getById(legacyKey);
     const toNew = await tx.sportsMeetCollegeLeads.getById(toNewKey);
 
     if (!transferDoc || transferDoc.kind !== 'transfer'
@@ -834,14 +763,14 @@ async function respondMeetCollegeDirectorTransfer(payload = {}, ctx) {
       }
     }
 
-    if (Number((fenceDoc && fenceDoc.revision) || 0) !== preFenceRev) {
+    const nextFenceRev = Number((fenceDoc && fenceDoc.revision) || 0) + 1;
+    if (decision === 'accept' && Number((fenceDoc && fenceDoc.revision) || 0) !== preFenceRev) {
       return refused('该学院授权名单已变化，请刷新后重试');
     }
 
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
-    const fromLegacyMatches = isLegacyMatch(currentLegacy, fresh.schoolId, collegeId, fromUserId);
     const fromNewActive = isLeadDoc(fromNew) && isActiveCollegeLead(fromNew);
-    const fromDoc = fromNewActive ? fromNew : (fromLegacyMatches ? currentLegacy : null);
+    const fromDoc = fromNewActive ? fromNew : null;
 
     if (decision === 'reject') {
       const nextTransfer = {
@@ -854,14 +783,11 @@ async function respondMeetCollegeDirectorTransfer(payload = {}, ctx) {
       if (fromNewActive && fromNew.outgoingTransferTo === toUserId) {
         await tx.sportsMeetCollegeLeads.set(fromNewKey, { ...fromNew, outgoingTransferTo: '', updatedAt: now });
       }
-      if (fromLegacyMatches && currentLegacy.outgoingTransferTo === toUserId) {
-        await tx.sportsMeetCollegeLeads.set(legacyKey, { ...currentLegacy, outgoingTransferTo: '', updatedAt: now });
-      }
       await tx.sportsMeetCollegeLeads.set(fenceKey, {
         kind: 'counter',
         schoolId: fresh.schoolId,
         collegeId,
-        revision: preFenceRev + 1,
+        revision: nextFenceRev,
         updatedAt: now,
       });
       return ok({ transfer: transferSummaryOf(nextTransfer), lead: null, revokedAssistantCount: 0, message: '' });
@@ -878,7 +804,7 @@ async function respondMeetCollegeDirectorTransfer(payload = {}, ctx) {
         kind: 'counter',
         schoolId: fresh.schoolId,
         collegeId,
-        revision: preFenceRev + 1,
+        revision: nextFenceRev,
         updatedAt: now,
       });
       return refused('原部长已不在任，本次交接已自动取消');
@@ -892,10 +818,7 @@ async function respondMeetCollegeDirectorTransfer(payload = {}, ctx) {
     if (!toAccount || toAccount.platformStatus !== PLATFORM_STATUS.ACTIVE || toAccount.primarySchoolId !== fresh.schoolId) {
       return refused('账号不可用或不属于本校，无法接任');
     }
-    const toLegacyMatches = isLegacyMatch(currentLegacy, fresh.schoolId, collegeId, toUserId);
-    const toCurrent = (isLeadDoc(toNew) && isActiveCollegeLead(toNew))
-      ? toNew
-      : (toLegacyMatches ? currentLegacy : null);
+    const toCurrent = (isLeadDoc(toNew) && isActiveCollegeLead(toNew)) ? toNew : null;
     if (isCollegeDirector(toCurrent)) {
       return refused('你已经是本院学院体育部长，无需重复接任');
     }
@@ -927,41 +850,17 @@ async function respondMeetCollegeDirectorTransfer(payload = {}, ctx) {
     };
 
     await tx.users.set(toUserId, { ...toAccount, meetRoleRevision: Number(toAccount.meetRoleRevision || 0) + 1 });
-    if (fromNewActive) {
-      await tx.sportsMeetCollegeLeads.set(fromNewKey, {
-        ...fromNew,
-        status: MEET_COLLEGE_LEAD_STATUS.REVOKED,
-        outgoingTransferTo: '',
-        transferredTo: toUserId,
-        revokedReason: 'director_transferred',
-        revokedBy: toUserId,
-        revokedAt: now,
-        updatedAt: now,
-      });
-    }
-    if (fromLegacyMatches) {
-      await tx.sportsMeetCollegeLeads.set(legacyKey, {
-        ...currentLegacy,
-        status: MEET_COLLEGE_LEAD_STATUS.REVOKED,
-        outgoingTransferTo: '',
-        transferredTo: toUserId,
-        revokedReason: 'director_transferred',
-        revokedBy: toUserId,
-        revokedAt: now,
-        updatedAt: now,
-      });
-    }
+    await tx.sportsMeetCollegeLeads.set(fromNewKey, {
+      ...fromNew,
+      status: MEET_COLLEGE_LEAD_STATUS.REVOKED,
+      outgoingTransferTo: '',
+      transferredTo: toUserId,
+      revokedReason: 'director_transferred',
+      revokedBy: toUserId,
+      revokedAt: now,
+      updatedAt: now,
+    });
     await tx.sportsMeetCollegeLeads.set(toNewKey, newDirectorDoc);
-    if (toLegacyMatches && !fromLegacyMatches) {
-      await tx.sportsMeetCollegeLeads.set(legacyKey, {
-        ...currentLegacy,
-        status: MEET_COLLEGE_LEAD_STATUS.REVOKED,
-        migratedTo: toNewKey,
-        revokedBy: toUserId,
-        revokedAt: now,
-        updatedAt: now,
-      });
-    }
 
     let revokedAssistantCount = 0;
     for (const { key, doc: dep } of depToRevoke) {
@@ -981,7 +880,7 @@ async function respondMeetCollegeDirectorTransfer(payload = {}, ctx) {
       kind: 'counter',
       schoolId: fresh.schoolId,
       collegeId,
-      revision: preFenceRev + 1,
+      revision: nextFenceRev,
       updatedAt: now,
     });
 
@@ -1005,14 +904,11 @@ async function cancelMeetCollegeDirectorTransfer(payload = {}, ctx) {
 
   const fenceKey = meetCollegeLeadFenceKey(ctx.schoolId, college.value);
   const transferKey = meetCollegeTransferKey(ctx.schoolId, college.value, toUser.value);
-  const preFence = await ctx.repo.sportsMeetCollegeLeads.getById(fenceKey);
-  const preFenceRev = Number((preFence && preFence.revision) || 0);
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
     const isAdmin = isSchoolOrPlatformAdmin(fresh);
     const collegeId = college.value;
-    const legacyKey = meetCollegeLeadKey(fresh.schoolId, collegeId);
 
     const fenceDoc = await tx.sportsMeetCollegeLeads.getById(fenceKey);
     const transferDoc = await tx.sportsMeetCollegeLeads.getById(transferKey);
@@ -1026,11 +922,6 @@ async function cancelMeetCollegeDirectorTransfer(payload = {}, ctx) {
 
     const fromNewKey = meetCollegeLeadKey(fresh.schoolId, collegeId, transferDoc.fromUserId);
     const fromNew = await tx.sportsMeetCollegeLeads.getById(fromNewKey);
-    const currentLegacy = await tx.sportsMeetCollegeLeads.getById(legacyKey);
-
-    if (Number((fenceDoc && fenceDoc.revision) || 0) !== preFenceRev) {
-      return refused('该学院授权名单已变化，请刷新后重试');
-    }
 
     const now = fresh.now instanceof Date ? fresh.now.toISOString() : String(fresh.now);
     const nextTransfer = {
@@ -1043,15 +934,11 @@ async function cancelMeetCollegeDirectorTransfer(payload = {}, ctx) {
     if (isLeadDoc(fromNew) && fromNew.outgoingTransferTo === toUser.value) {
       await tx.sportsMeetCollegeLeads.set(fromNewKey, { ...fromNew, outgoingTransferTo: '', updatedAt: now });
     }
-    if (isLegacyMatch(currentLegacy, fresh.schoolId, collegeId, transferDoc.fromUserId)
-      && currentLegacy.outgoingTransferTo === toUser.value) {
-      await tx.sportsMeetCollegeLeads.set(legacyKey, { ...currentLegacy, outgoingTransferTo: '', updatedAt: now });
-    }
     await tx.sportsMeetCollegeLeads.set(fenceKey, {
       kind: 'counter',
       schoolId: fresh.schoolId,
       collegeId,
-      revision: preFenceRev + 1,
+      revision: Number((fenceDoc && fenceDoc.revision) || 0) + 1,
       updatedAt: now,
     });
     return ok({ transfer: transferSummaryOf(nextTransfer), message: '' });

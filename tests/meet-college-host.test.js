@@ -422,10 +422,6 @@ test('P1-5 & P1-6 回归：saveMeetUnits 校验与预算、禁 college_lead+cust
     units: [{ unitId: 'u1', name: '甲班' }, { unitId: 'u1', name: '乙班' }],
   }, { actor: 'dir_c01', meetId });
   assert.equal(dupId.ok, false);
-  const hugeId = await call(repo, 'saveMeetUnits', {
-    units: [{ unitId: 'u999999999999999999999', name: '甲班' }],
-  }, { actor: 'dir_c01', meetId });
-  assert.equal(hugeId.ok, false);
 
   // 40 个单位分批保存不超 100 操作预算
   const batch40 = Array.from({ length: 40 }, (_, i) => ({ name: `第${i + 1}班` }));

@@ -120,13 +120,7 @@ async function startSchoolLiveScore(payload = {}, ctx) {
     const existing = await tx.liveScores.getById(id);
     if (existing) return existing;
     const isCollegeMatch = current.match.hostScope === EVENT_HOST_SCOPE.COLLEGE && Boolean(current.match.hostCollegeId);
-    let visibility = current.match.visibility || EVENT_VISIBILITY.SCHOOL;
-    if (isCollegeMatch && !current.match.visibility && current.match.eventId) {
-      const eventDoc = await tx.events.getById(current.match.eventId);
-      if (eventDoc && belongsToSchoolScope(eventDoc, ctx) && eventDoc.visibility) {
-        visibility = eventDoc.visibility;
-      }
-    }
+    const visibility = current.match.visibility || EVENT_VISIBILITY.SCHOOL;
     const state = createLive(current.match, { actorId: ctx.actorId, now: ctx.now });
     const doc = {
       ...state,
@@ -281,47 +275,10 @@ async function getSchoolLiveScores(payload = {}, ctx) {
   const states = await scoped.liveScores.listByIds(
     ids.map(matchId => schoolLiveKey(matchId, ctx)),
   );
-  const scopedStates = states.filter(state => state && belongsToSchoolScope(state, ctx));
-  const legacyMatchIds = [...new Set(
-    scopedStates
-      .filter(state => !state.visibility && state.matchId)
-      .map(state => state.matchId),
-  )];
-  const legacyMatchById = new Map();
-  const legacyEventById = new Map();
-  if (legacyMatchIds.length > 0) {
-    const matches = await scoped.matches.listByIds(legacyMatchIds);
-    const missingEventIds = [];
-    for (const match of matches || []) {
-      if (!match || !match._id || !belongsToSchoolScope(match, ctx)) continue;
-      legacyMatchById.set(match._id, match);
-      if (match.hostScope === EVENT_HOST_SCOPE.COLLEGE && !match.visibility && match.eventId) {
-        missingEventIds.push(match.eventId);
-      }
-    }
-    const uniqueEventIds = [...new Set(missingEventIds)];
-    if (uniqueEventIds.length > 0) {
-      const events = await scoped.events.listByIds(uniqueEventIds);
-      for (const event of events || []) {
-        if (event && event._id && belongsToSchoolScope(event, ctx)) legacyEventById.set(event._id, event);
-      }
-    }
-  }
-  const scores = [];
   // 编号由调用方给，直读集合前判一次归属——别校 / 别协会的实时比分同样读不到，且 college_only 需校验可见性。
-  for (const state of scopedStates) {
-    let target = state;
-    if (!state.visibility && state.matchId) {
-      const match = legacyMatchById.get(state.matchId);
-      if (match) {
-        target = (match.hostScope === EVENT_HOST_SCOPE.COLLEGE && !match.visibility && match.eventId)
-          ? (legacyEventById.get(match.eventId) || match)
-          : match;
-      }
-    }
-    if (!canViewHostedEvent(ctx, target)) continue;
-    scores.push(liveScoreOf(state));
-  }
+  const scores = states
+    .filter(state => state && belongsToSchoolScope(state, ctx) && canViewHostedEvent(ctx, state))
+    .map(liveScoreOf);
   return ok({ ok: true, scores, message: '' });
 }
 

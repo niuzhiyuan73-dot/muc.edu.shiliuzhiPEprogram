@@ -12,7 +12,7 @@ const { formatDateTime } = require('../../shared/utils/format');
 const { maskPublicNickName } = require('../../shared/utils/privacy-mask');
 const { ASSOCIATION_KIND } = require('../../shared/associations/custom');
 const {
-  meetPublicationKey, meetResultRowKey, meetCollegeKey, meetCollegeLeadKey,
+  meetPublicationKey, meetResultRowKey, meetCollegeKey,
   COLLEGE_LEAD_SCOPE, hasCollegeLeadScope,
 } = require('../../shared/utils/meet-scope');
 const { SOURCES, DIRECTIONS, PAGE_MAX } = require('./personal-sports-query');
