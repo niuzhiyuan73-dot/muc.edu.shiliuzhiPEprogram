@@ -703,3 +703,139 @@ test('meet-college 代报场景提交名单必须携带选中的学院编号', a
   assert.deepEqual(submitted, [{ eventKey: 'ev-1', userIds: ['u_stu_1'], collegeId: 'c02' }]);
 });
 
+test('meet-detail 自助多人组队：发起、转发带 joinCode、扫码/卡片自动弹窗加入与撤回', async () => {
+  const detail = instantiate(loadPage('meet-detail'));
+  const called = [];
+  const sampleTeam = {
+    entryKey: 'mform:m1:AB23CD',
+    inviteCode: 'AB23CD',
+    eventKey: 'ev-relay',
+    eventName: '4×100接力',
+    group: 'male',
+    entryForm: 'team',
+    expectedMembers: 2,
+    unitId: 'u1',
+    unitName: '计科1班',
+    status: 'forming',
+    captainId: 'stu1',
+    isCaptain: true,
+    joined: true,
+    members: [{ userId: 'stu1', name: '甲', isCaptain: true }],
+  };
+  detail.client = () => ({
+    getSportsMeet: async () => ({
+      meet: {
+        meetId: 'm1', name: '计科院运会', level: 'college',
+        registrationMode: 'self_direct', unitMode: 'custom', status: 'registration',
+        registration: { open: true, late: false },
+      },
+      events: [{ eventKey: 'ev-relay', name: '4×100接力', group: 'male', entryForm: 'team', members: 2 }],
+      permissions: { canManage: false, canLeadCollege: false, canSelfRegister: true },
+    }),
+    listMeetUnits: async () => ({ units: [{ unitId: 'u1', name: '计科1班' }] }),
+    getMyMeetParticipation: async () => ({ interests: [], entries: [] }),
+    createMeetSelfTeam: async (payload) => {
+      called.push(['create', payload]);
+      return { ok: true, inviteCode: 'AB23CD', team: sampleTeam };
+    },
+    getMeetSelfTeam: async (payload) => {
+      called.push(['get', payload]);
+      return { ok: true, team: { ...sampleTeam, isCaptain: false, joined: false } };
+    },
+    joinMeetSelfTeam: async (payload) => {
+      called.push(['join', payload]);
+      return { ok: true, finalized: true, directApproved: true, entryKey: 'mtr:1' };
+    },
+  });
+
+  await detail.onLoad({ meetId: 'm1', schoolId: 'muc' });
+  assert.equal(detail.data.hasMultiEvent, true);
+
+  await detail.onCreateTeam({ currentTarget: { dataset: { eventKey: 'ev-relay' } } });
+  assert.equal(detail.data.teamSheet.visible, true);
+  assert.equal(detail.data.teamSheet.inviteCode, 'AB23CD');
+  const share = detail.onShareAppMessage();
+  assert.match(share.path, /joinCode=AB23CD/);
+
+  // 队友点转发卡片进入
+  const mate = instantiate(loadPage('meet-detail'));
+  mate.client = detail.client;
+  await mate.onLoad({ meetId: 'm1', schoolId: 'muc', joinCode: 'ab23cd' });
+  assert.equal(mate.data.teamSheet.visible, true);
+  assert.equal(mate.data.teamSheet.mode, 'join');
+  assert.equal(mate.data.teamSheet.inviteCode, 'AB23CD');
+
+  await mate.onJoinTeam();
+  assert.equal(mate.data.teamSheet.visible, false);
+  assert.equal(mate.data.notice, '人数已齐，报名成功');
+  assert.ok(called.some(([name, p]) => name === 'join' && p.inviteCode === 'AB23CD'));
+});
+
+test('meet-setup 院级自助报名 + 自定义分队允许勾选多人/接力模板', async () => {
+  const page = instantiate(loadPage('meet-setup'));
+  page.data.schoolId = 'muc';
+  page.data.meetId = 'm1';
+  page.data.level = 'college';
+  page.data.registrationMode = 'self_direct';
+  page.data.unitMode = 'custom';
+  page.data.templates = [{
+    templateId: 'relay-4x100', name: '4×100米接力', category: 'relay',
+    entryForm: 'team', scoreType: 'time', defaultMembers: 4,
+    recommendedGroups: ['male'],
+  }];
+  page.persist = async () => {};
+  await page.onToggleGroup({ currentTarget: { dataset: { templateId: 'relay-4x100', group: 'male' } } });
+  assert.equal(page.data.error, '');
+  assert.equal(page.data.pickedCount, 1);
+  assert.equal(page.data.picked[0].templateId, 'relay-4x100');
+});
+
+test('meet-college 院级运动会：部长查本院授权并拉取交接态，协管不露管理面板且可接任', async () => {
+  const leadCalls = [];
+  let myLeadCalls = 0;
+  let acceptPayload = null;
+
+  const dirPage = instantiate(loadPage('meet-college'));
+  dirPage.client = () => ({
+    listMeetCollegeEvents: async () => ({
+      collegeId: 'c01', collegeName: '信息工程学院', byAdmin: false,
+      canManage: false, canManageAssistants: true, canProxy: false,
+      myLeadScopes: ['meet', 'college_host'], meetStatus: 'registration',
+      registration: { open: true }, items: [],
+    }),
+    listMeetEntries: async () => ({ items: [] }),
+    listMeetCollegeLeads: async (payload) => { leadCalls.push(payload); return { items: [] }; },
+    getMyMeetCollegeLead: async () => {
+      myLeadCalls += 1;
+      return { outgoingTransfer: { collegeId: 'c01', toUserId: 'asst1', toName: '小张' }, incomingTransfer: null };
+    },
+  });
+  await dirPage.onLoad({ meetId: 'm1', schoolId: 'muc' });
+  assert.equal(dirPage.data.collegeName, '信息工程学院');
+  assert.deepEqual(leadCalls, [{ collegeId: 'c01' }], '应按当前学院过滤授权列表');
+  assert.equal(myLeadCalls, 1);
+  assert.equal(dirPage.data.outgoingTransfer.toName, '小张');
+
+  const asstPage = instantiate(loadPage('meet-college'));
+  asstPage.client = () => ({
+    listMeetCollegeEvents: async () => ({
+      collegeId: 'c01', collegeName: '信息工程学院', byAdmin: false,
+      canManage: false, canManageAssistants: false, canProxy: false,
+      myLeadScopes: ['meet', 'college_host'], meetStatus: 'registration',
+      registration: { open: true }, items: [],
+    }),
+    listMeetEntries: async () => ({ items: [] }),
+    listMeetCollegeLeads: async () => { throw new Error('协管不应请求授权名单'); },
+    getMyMeetCollegeLead: async () => ({
+      outgoingTransfer: null,
+      incomingTransfer: { collegeId: 'c01', collegeName: '信息工程学院', fromUserId: 'dir1', fromName: '老王' },
+    }),
+    respondMeetCollegeDirectorTransfer: async (payload) => { acceptPayload = payload; return { ok: true }; },
+  });
+  await asstPage.onLoad({ meetId: 'm1', schoolId: 'muc' });
+  assert.equal(asstPage.data.canManageAssistants, false);
+  assert.equal(asstPage.data.incomingTransfer.fromName, '老王');
+  await asstPage.onAcceptTransfer();
+  assert.deepEqual(acceptPayload, { collegeId: 'c01', decision: 'accept', confirmed: true });
+});
+

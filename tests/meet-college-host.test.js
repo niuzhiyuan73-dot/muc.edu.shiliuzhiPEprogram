@@ -584,7 +584,7 @@ test('复核修复 2：saveMeetUnits 分批写后 unitCount 与实际活跃单�
   assert.equal((await repo.sportsMeets.getById(meetId)).unitCount, 40);
 });
 
-test('复核修复 3：自助报名 + 自定义分队禁配多人/接力项目，切模式也受同一把尺子约束', async () => {
+test('复核修复 3：自助报名 + 自定义分队放开多人/接力项目配置，统一选拔仍互斥自定义分队', async () => {
   const repo = fixture();
   const created = await call(repo, 'createSportsMeet', baseMeet({
     registrationMode: MEET_REGISTRATION_MODE.SELF_DIRECT,
@@ -598,24 +598,297 @@ test('复核修复 3：自助报名 + 自定义分队禁配多人/接力项目�
     templateId: 'sprint-100m', group: 'male', perCollegeLimit: 5, rounds: 'final',
   }, { actor: 'dir_c01', meetId });
   assert.equal(singleOk.ok, true, singleOk.message);
-  const relayBlocked = await call(repo, 'configureMeetEvent', {
-    templateId: 'relay-4x100', group: 'male', perCollegeLimit: 2, rounds: 'final',
-  }, { actor: 'dir_c01', meetId });
-  assert.equal(relayBlocked.ok, false);
-  assert.match(relayBlocked.message, /仅支持单人项目/);
-
-  // 先切「无分队」配好多人项，再切回「自定义分队」应被 updateMeetDraft 拦下
-  const toNone = await call(repo, 'updateMeetDraft', { unitMode: MEET_UNIT_MODE.NONE }, { actor: 'dir_c01', meetId });
-  assert.equal(toNone.ok, true, toNone.message);
   const relayOk = await call(repo, 'configureMeetEvent', {
     templateId: 'relay-4x100', group: 'male', perCollegeLimit: 2, rounds: 'final',
   }, { actor: 'dir_c01', meetId });
   assert.equal(relayOk.ok, true, relayOk.message);
-  const backToCustom = await call(repo, 'updateMeetDraft', { unitMode: MEET_UNIT_MODE.CUSTOM }, { actor: 'dir_c01', meetId });
-  assert.equal(backToCustom.ok, false);
-  assert.match(backToCustom.message, /已配置多人\/接力项目/);
 
-  // 统一选拔 + 无分队不受影响
+  // 统一选拔仍不可配自定义分队
   const toCollegeLead = await call(repo, 'updateMeetDraft', { registrationMode: MEET_REGISTRATION_MODE.COLLEGE_LEAD }, { actor: 'dir_c01', meetId });
-  assert.equal(toCollegeLead.ok, true, toCollegeLead.message);
+  assert.equal(toCollegeLead.ok, false);
+  assert.match(toCollegeLead.message, /统一选拔模式不支持自定义班级\/分队/);
+
+  // 切「无分队」后可切统一选拔
+  const toNone = await call(repo, 'updateMeetDraft', { unitMode: MEET_UNIT_MODE.NONE }, { actor: 'dir_c01', meetId });
+  assert.equal(toNone.ok, true, toNone.message);
+  const leadOk = await call(repo, 'updateMeetDraft', { registrationMode: MEET_REGISTRATION_MODE.COLLEGE_LEAD }, { actor: 'dir_c01', meetId });
+  assert.equal(leadOk.ok, true, leadOk.message);
+});
+
+test('自助拉队友 1：self_direct + none 固定人数凑齐自动转正，仅队长可整队撤回', async () => {
+  const repo = fixture();
+  const created = await call(repo, 'createSportsMeet', baseMeet({
+    registrationMode: MEET_REGISTRATION_MODE.SELF_DIRECT,
+    unitMode: MEET_UNIT_MODE.NONE,
+  }), { actor: 'dir_c01' });
+  const meetId = created.meet.meetId;
+  const ev = await call(repo, 'configureMeetEvent', {
+    templateId: 'fun-three-leg', group: 'male', perCollegeLimit: 2, rounds: 'final',
+  }, { actor: 'dir_c01', meetId });
+  assert.equal(ev.ok, true, ev.message);
+  await call(repo, 'publishMeetRegistration', { openAt: OPEN_AT, closeAt: CLOSE_AT }, { actor: 'dir_c01', meetId });
+
+  // 发起组队
+  const t1 = await call(repo, 'createMeetSelfTeam', { eventKey: ev.event.eventKey }, { actor: 'stu_c01_m1', meetId });
+  assert.equal(t1.ok, true, t1.message);
+  assert.match(t1.inviteCode, /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/);
+
+  // 外院不能查看/加入
+  const extView = await call(repo, 'getMeetSelfTeam', { inviteCode: t1.inviteCode }, { actor: 'stu_c02_m1', meetId });
+  assert.equal(extView.ok, false);
+  const extJoin = await call(repo, 'joinMeetSelfTeam', { inviteCode: t1.inviteCode }, { actor: 'stu_c02_m1', meetId });
+  assert.equal(extJoin.ok, false);
+
+  // 性别不符不能加入
+  const wrongGender = await call(repo, 'joinMeetSelfTeam', { inviteCode: t1.inviteCode }, { actor: 'stu_c01_f1', meetId });
+  assert.equal(wrongGender.ok, false);
+
+  // 组队中本人列表可见且不占正式名额
+  const mineBefore = await call(repo, 'getMyMeetParticipation', {}, { actor: 'stu_c01_m1', meetId });
+  assert.equal(mineBefore.entries.length, 1);
+  assert.equal(mineBefore.entries[0].status, MEET_ENTRY_STATUS.FORMING);
+  assert.equal(mineBefore.entries[0].inviteCode, t1.inviteCode);
+  const entriesBefore = await call(repo, 'listMeetEntries', {}, { actor: 'dir_c01', meetId });
+  assert.equal(entriesBefore.items.length, 0);
+
+  // 第 2 人加入 → 凑齐 2 人自动转正 approved
+  const joined = await call(repo, 'joinMeetSelfTeam', { inviteCode: t1.inviteCode }, { actor: 'stu_c01_m2', meetId });
+  assert.equal(joined.ok, true, joined.message);
+  assert.equal(joined.finalized, true);
+  assert.equal(joined.directApproved, true);
+  assert.equal(joined.entry.status, MEET_ENTRY_STATUS.APPROVED);
+
+  // 已提交队伍不可再加入
+  const rejoin = await call(repo, 'joinMeetSelfTeam', { inviteCode: t1.inviteCode }, { actor: 'nohost_c01', meetId });
+  assert.equal(rejoin.ok, false);
+  assert.match(rejoin.message, /已完成报名/);
+
+  // 非队长不能撤回正式多人队
+  const memberWithdraw = await call(repo, 'withdrawMeetSelfEntry', { entryKey: joined.entryKey }, { actor: 'stu_c01_m2', meetId });
+  assert.equal(memberWithdraw.ok, false);
+  assert.match(memberWithdraw.message, /队长/);
+
+  // 队长撤回整队，释放全员名额/声明/计数
+  const capWithdraw = await call(repo, 'withdrawMeetSelfEntry', { entryKey: joined.entryKey }, { actor: 'stu_c01_m1', meetId });
+  assert.equal(capWithdraw.ok, true, capWithdraw.message);
+  const entriesAfter = await call(repo, 'listMeetEntries', {}, { actor: 'dir_c01', meetId });
+  assert.equal(entriesAfter.items.length, 0);
+  const counterM1 = await repo.forMeet({ schoolId: 'muc', meetId })
+    .sportsMeetParticipantClaims.getById(meetParticipantCounterKey(meetId, 'stu_c01_m1'));
+  const counterM2 = await repo.forMeet({ schoolId: 'muc', meetId })
+    .sportsMeetParticipantClaims.getById(meetParticipantCounterKey(meetId, 'stu_c01_m2'));
+  assert.equal(counterM1.personal, 0);
+  assert.equal(counterM2.personal, 0);
+});
+
+test('自助拉队友 2：self_review + custom 分队禁跨单位，team 项保留个人计数，listMeetEntries 过滤草稿', async () => {
+  const repo = fixture();
+  const created = await call(repo, 'createSportsMeet', baseMeet({
+    registrationMode: MEET_REGISTRATION_MODE.SELF_REVIEW,
+    unitMode: MEET_UNIT_MODE.CUSTOM,
+    units: [{ name: '计科1班' }, { name: '计科2班' }],
+  }), { actor: 'dir_c01' });
+  const meetId = created.meet.meetId;
+  const units = await call(repo, 'listMeetUnits', {}, { actor: 'dir_c01', meetId });
+  const [u1, u2] = units.units;
+
+  const singleEv = await call(repo, 'configureMeetEvent', {
+    templateId: 'sprint-100m', group: 'male', perCollegeLimit: 5, rounds: 'final',
+  }, { actor: 'dir_c01', meetId });
+  const teamEv = await call(repo, 'configureMeetEvent', {
+    templateId: 'relay-4x100', group: 'male', members: 2, perCollegeLimit: 2, rounds: 'final',
+  }, { actor: 'dir_c01', meetId });
+  await call(repo, 'publishMeetRegistration', { openAt: OPEN_AT, closeAt: CLOSE_AT }, { actor: 'dir_c01', meetId });
+
+  // m1 先在 u1 报单人（personal=1, unitId=u1），m2 先在 u2 报单人（personal=1, unitId=u2）
+  await call(repo, 'submitMeetSelfEntry', { eventKey: singleEv.event.eventKey, unitId: u1.unitId }, { actor: 'stu_c01_m1', meetId });
+  await call(repo, 'submitMeetSelfEntry', { eventKey: singleEv.event.eventKey, unitId: u2.unitId }, { actor: 'stu_c01_m2', meetId });
+
+  // m1 在 u1 发起接力（team 类）
+  const t = await call(repo, 'createMeetSelfTeam', { eventKey: teamEv.event.eventKey, unitId: u1.unitId }, { actor: 'stu_c01_m1', meetId });
+  assert.equal(t.ok, true, t.message);
+
+  // m2 已在 u2 参赛，不能加入 u1 队伍
+  const crossUnit = await call(repo, 'joinMeetSelfTeam', { inviteCode: t.inviteCode }, { actor: 'stu_c01_m2', meetId });
+  assert.equal(crossUnit.ok, false);
+  assert.match(crossUnit.message, /跨单位/);
+
+  // 同院未跨班的 nohost_c01 加入 → 自动转正 pending_review
+  const joined = await call(repo, 'joinMeetSelfTeam', { inviteCode: t.inviteCode }, { actor: 'nohost_c01', meetId });
+  assert.equal(joined.ok, true, joined.message);
+  assert.equal(joined.finalized, true);
+  assert.equal(joined.directApproved, false);
+  assert.equal(joined.entry.status, MEET_ENTRY_STATUS.PENDING_REVIEW);
+
+  // listMeetEntries 只含 3 条正式记录（2 单人 + 1 接力），不含 mform 草稿/已提交记录
+  const entries = await call(repo, 'listMeetEntries', {}, { actor: 'dir_c01', meetId });
+  assert.equal(entries.items.length, 3);
+
+  // 验证 m1 的 personal 计数未被 team 项目写回 0，且 unitId 保持 u1
+  const c1 = await repo.forMeet({ schoolId: 'muc', meetId })
+    .sportsMeetParticipantClaims.getById(meetParticipantCounterKey(meetId, 'stu_c01_m1'));
+  assert.equal(c1.personal, 1);
+  assert.equal(c1.team, 1);
+  assert.equal(c1.unitId, u1.unitId);
+
+  // 审核通过
+  const approved = await call(repo, 'reviewMeetEntry', { entryKey: joined.entryKey, decision: 'approve' }, { actor: 'dir_c01', meetId });
+  assert.equal(approved.ok, true, approved.message);
+});
+
+test('自助拉队友 3：组队中退出/解散，以及不限人数项目由队长手动确认提交', async () => {
+  const repo = fixture();
+  const created = await call(repo, 'createSportsMeet', baseMeet({
+    registrationMode: MEET_REGISTRATION_MODE.SELF_DIRECT,
+    unitMode: MEET_UNIT_MODE.NONE,
+  }), { actor: 'dir_c01' });
+  const meetId = created.meet.meetId;
+  const ev = await call(repo, 'configureMeetEvent', {
+    templateId: 'show-parade', group: 'mixed', members: 0, perCollegeLimit: 2, rounds: 'final',
+  }, { actor: 'dir_c01', meetId });
+  assert.equal(ev.ok, true, ev.message);
+  await call(repo, 'publishMeetRegistration', { openAt: OPEN_AT, closeAt: CLOSE_AT }, { actor: 'dir_c01', meetId });
+
+  const t = await call(repo, 'createMeetSelfTeam', { eventKey: ev.event.eventKey }, { actor: 'stu_c01_m1', meetId });
+  assert.equal(t.ok, true, t.message);
+
+  // 队员加入（不限人数不会自动转正）
+  const j1 = await call(repo, 'joinMeetSelfTeam', { inviteCode: t.inviteCode }, { actor: 'stu_c01_m2', meetId });
+  assert.equal(j1.ok, true, j1.message);
+  assert.equal(j1.finalized, false);
+
+  // 队员退出仅移除自己
+  const left = await call(repo, 'withdrawMeetSelfEntry', { entryKey: t.entryKey }, { actor: 'stu_c01_m2', meetId });
+  assert.equal(left.ok, true, left.message);
+  assert.equal(left.left, true);
+
+  // 再加入一位队友，非队长不能确认提交
+  const j2 = await call(repo, 'joinMeetSelfTeam', { inviteCode: t.inviteCode }, { actor: 'stu_c01_f1', meetId });
+  assert.equal(j2.ok, true, j2.message);
+  const nonCapConfirm = await call(repo, 'confirmMeetSelfTeam', { inviteCode: t.inviteCode }, { actor: 'stu_c01_f1', meetId });
+  assert.equal(nonCapConfirm.ok, false);
+  assert.match(nonCapConfirm.message, /队长/);
+
+  // 队长确认提交
+  const confirmed = await call(repo, 'confirmMeetSelfTeam', { inviteCode: t.inviteCode }, { actor: 'stu_c01_m1', meetId });
+  assert.equal(confirmed.ok, true, confirmed.message);
+  assert.equal(confirmed.finalized, true);
+  assert.equal(confirmed.entry.members, 2);
+
+  // 另一支队队长解散
+  const t2 = await call(repo, 'createMeetSelfTeam', { eventKey: ev.event.eventKey }, { actor: 'nohost_c01', meetId });
+  assert.equal(t2.ok, true, t2.message);
+  const disbanded = await call(repo, 'withdrawMeetSelfEntry', { entryKey: t2.entryKey }, { actor: 'nohost_c01', meetId });
+  assert.equal(disbanded.ok, true, disbanded.message);
+  assert.equal(disbanded.disbanded, true);
+});
+
+test('自助拉队友 4：20 人满编组队转正事务操作数在 100 预算以内', async () => {
+  const seed = createSchoolDemoSeed();
+  const memberIds = [];
+  for (let i = 1; i <= 20; i += 1) {
+    const id = `stu_b_${i}`;
+    memberIds.push(id);
+    seed.users.push({
+      _id: id, openId: `oid_${id}`, nickName: id, realName: id, gender: 'M',
+      platformStatus: 'active', platformRole: 'member', primarySchoolId: 'muc',
+    });
+    seed.schoolMembers.push({
+      _id: schoolMemberKey(id, 'muc'), userId: id, schoolId: 'muc',
+      collegeId: 'c01', studentId: `SB${i}`, status: 'active',
+    });
+  }
+  seed.users.push({
+    _id: 'dir_b', openId: 'oid_dir_b', nickName: 'dir_b', realName: 'dir_b', gender: 'M',
+    platformStatus: 'active', platformRole: 'member', primarySchoolId: 'muc',
+  });
+  seed.schoolMembers.push({
+    _id: schoolMemberKey('dir_b', 'muc'), userId: 'dir_b', schoolId: 'muc',
+    collegeId: 'c01', studentId: 'SBDIR', status: 'active',
+  });
+  seed.sportsMeetCollegeLeads = seed.sportsMeetCollegeLeads || [];
+  seed.sportsMeetCollegeLeads.push({
+    _id: meetCollegeLeadKey('muc', 'c01', 'dir_b'),
+    schoolId: 'muc', collegeId: 'c01', userId: 'dir_b',
+    leadRole: COLLEGE_LEAD_ROLE.DIRECTOR,
+    scopes: [COLLEGE_LEAD_SCOPE.MEET, COLLEGE_LEAD_SCOPE.COLLEGE_HOST],
+    status: 'active',
+  });
+  const repo = createSchoolMemoryRepo(seed);
+  const created = await call(repo, 'createSportsMeet', baseMeet({
+    registrationMode: MEET_REGISTRATION_MODE.SELF_DIRECT,
+    unitMode: MEET_UNIT_MODE.CUSTOM,
+    units: [{ name: '计科大班' }],
+  }), { actor: 'dir_b' });
+  const meetId = created.meet.meetId;
+  const units = await call(repo, 'listMeetUnits', {}, { actor: 'dir_b', meetId });
+  const ev = await call(repo, 'configureMeetEvent', {
+    templateId: 'show-parade', group: 'mixed', members: 20, perCollegeLimit: 1, rounds: 'final',
+  }, { actor: 'dir_b', meetId });
+  await call(repo, 'publishMeetRegistration', { openAt: OPEN_AT, closeAt: CLOSE_AT }, { actor: 'dir_b', meetId });
+
+  const t = await call(repo, 'createMeetSelfTeam', {
+    eventKey: ev.event.eventKey, unitId: units.units[0].unitId,
+  }, { actor: memberIds[0], meetId });
+  assert.equal(t.ok, true, t.message);
+
+  for (let i = 1; i < 19; i += 1) {
+    const step = await call(repo, 'joinMeetSelfTeam', { inviteCode: t.inviteCode }, { actor: memberIds[i], meetId });
+    assert.equal(step.ok, true, step.message);
+    assert.equal(step.finalized, false);
+  }
+  const origTx = repo.transaction;
+  let lastOps = 0;
+  repo.transaction = (fn) => origTx(async (tx) => {
+    const wrapped = new Proxy(tx, {
+      get(target, prop) {
+        const val = target[prop];
+        if (!val || typeof val !== 'object') return val;
+        return new Proxy(val, {
+          get(col, method) {
+            const fn2 = col[method];
+            if (typeof fn2 !== 'function') return fn2;
+            return (...args) => { lastOps += 1; return fn2.apply(col, args); };
+          },
+        });
+      },
+    });
+    return fn(wrapped);
+  });
+  const finalized = await call(repo, 'joinMeetSelfTeam', { inviteCode: t.inviteCode }, { actor: memberIds[19], meetId });
+  assert.equal(finalized.ok, true, finalized.message);
+  assert.equal(finalized.finalized, true);
+  assert.equal(finalized.entry.members, 20);
+  assert.ok(lastOps <= 100, `20 人满编转正事务操作数应 <= 100，实测 ${lastOps}`);
+});
+
+test('批次 1 修复：listMeetCollegeEvents 区分校管与院级主办方并返回中文学院名', async () => {
+  const repo = fixture();
+  const created = await call(repo, 'createSportsMeet', baseMeet({
+    registrationMode: MEET_REGISTRATION_MODE.COLLEGE_LEAD,
+    unitMode: MEET_UNIT_MODE.NONE,
+  }), { actor: 'dir_c01' });
+  const meetId = created.meet.meetId;
+  await call(repo, 'configureMeetEvent', {
+    templateId: 'sprint-100m', group: 'male', perCollegeLimit: 3, rounds: 'final',
+  }, { actor: 'dir_c01', meetId });
+  await call(repo, 'publishMeetRegistration', { openAt: OPEN_AT, closeAt: CLOSE_AT }, { actor: 'dir_c01', meetId });
+
+  const dirBoard = await call(repo, 'listMeetCollegeEvents', {}, { actor: 'dir_c01', meetId });
+  assert.equal(dirBoard.ok, true, dirBoard.message);
+  assert.equal(dirBoard.canManage, false, '本院部长不是校级管理员');
+  assert.equal(dirBoard.canManageAssistants, true);
+  assert.equal(dirBoard.canProxy, false, '院级运动会不对本院部长开放切换学院');
+  assert.ok(dirBoard.collegeName && dirBoard.collegeName !== 'c01', `应返回中文学院名，实测 ${dirBoard.collegeName}`);
+
+  const asstBoard = await call(repo, 'listMeetCollegeEvents', {}, { actor: 'asst_c01', meetId });
+  assert.equal(asstBoard.ok, true, asstBoard.message);
+  assert.equal(asstBoard.canManage, false);
+  assert.equal(asstBoard.canManageAssistants, false);
+  assert.equal(asstBoard.canProxy, false);
+
+  const adminBoard = await call(repo, 'listMeetCollegeEvents', { collegeId: 'c01' }, { actor: 'demo_muc_admin', meetId });
+  assert.equal(adminBoard.ok, true, adminBoard.message);
+  assert.equal(adminBoard.canManage, true);
+  assert.equal(adminBoard.canProxy, true);
 });

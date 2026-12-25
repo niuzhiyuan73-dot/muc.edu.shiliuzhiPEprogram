@@ -130,13 +130,11 @@ Page({
       const myLeadScopes = Array.isArray(board.myLeadScopes) ? board.myLeadScopes : [];
       const canProxy = Boolean(board.canProxy || board.byAdmin || canManage);
       const boardCollegeId = board.collegeId;
-      // 只有校级管理员或本院在任部长可以拉取授权名单；普通协管与纯总裁判不发无权请求
+      // 只有校级管理员或本院在任部长可以拉取授权名单；一律按当前学院过滤，避免全校超 100 条截断
       const leads = (canManage || canManageAssistants)
-        ? await this.client().listMeetCollegeLeads(
-          canManage ? {} : { collegeId: boardCollegeId },
-        ).catch(() => ({ items: [] }))
+        ? await this.client().listMeetCollegeLeads({ collegeId: boardCollegeId }).catch(() => ({ items: [] }))
         : { items: [] };
-      const myLeadInfo = (!canManage && canManageAssistants && typeof this.client().getMyMeetCollegeLead === 'function')
+      const myLeadInfo = (!canManage && typeof this.client().getMyMeetCollegeLead === 'function')
         ? await this.client().getMyMeetCollegeLead({}).catch(() => null)
         : null;
       const leadRows = (leads.items || []).map((row) => ({
@@ -155,7 +153,7 @@ Page({
         loading: false,
         needCollege: false,
         collegeId: boardCollegeId,
-        collegeName: this.nameOfCollege(boardCollegeId) || this.data.collegeName,
+        collegeName: board.collegeName || this.nameOfCollege(boardCollegeId) || this.data.collegeName,
         byAdmin: Boolean(board.byAdmin),
         canManage,
         canManageAssistants,
@@ -552,6 +550,50 @@ Page({
       return this.reload();
     } catch (err) {
       this.update({ busy: false, error: (err && err.message) || '撤回失败' });
+      return undefined;
+    }
+  },
+
+  async onAcceptTransfer() {
+    const tr = this.data.incomingTransfer;
+    if (!tr || this.data.busy) return undefined;
+    const confirmed = await this.confirmModal(
+      '确认接任学院体育部长',
+      `${tr.fromName || tr.fromUserId} 邀请你接任「${tr.collegeName || tr.collegeId}」学院体育部长。\n${DIRECTOR_TRANSFER_WARNING}`,
+    );
+    if (!confirmed || this.unloaded) return undefined;
+    this.update({ busy: true, error: '', notice: '' });
+    try {
+      await this.client().respondMeetCollegeDirectorTransfer({
+        collegeId: tr.collegeId,
+        decision: 'accept',
+        confirmed: true,
+      });
+      this.update({ busy: false, incomingTransfer: null, notice: '已接任学院体育部长' });
+      const app = typeof getApp === 'function' ? getApp() : null;
+      if (app && typeof app.refreshSession === 'function') {
+        await app.refreshSession().catch(() => {});
+      }
+      return this.reload();
+    } catch (err) {
+      this.update({ busy: false, error: (err && err.message) || '接任失败' });
+      return undefined;
+    }
+  },
+
+  async onRejectTransfer() {
+    const tr = this.data.incomingTransfer;
+    if (!tr || this.data.busy) return undefined;
+    this.update({ busy: true, error: '', notice: '' });
+    try {
+      await this.client().respondMeetCollegeDirectorTransfer({
+        collegeId: tr.collegeId,
+        decision: 'reject',
+      });
+      this.update({ busy: false, incomingTransfer: null, notice: '已拒绝接任邀请' });
+      return this.reload();
+    } catch (err) {
+      this.update({ busy: false, error: (err && err.message) || '操作失败' });
       return undefined;
     }
   },

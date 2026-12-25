@@ -642,7 +642,7 @@ async function listSchoolEventSignups(payload = {}, ctx) {
   const signups = rows.map(row => {
     const member = memberById.get(row.userId) || {};
     const college = collegeOf(row.userId);
-    const canSeeFullName = row.userId === ctx.actorId || canManageAssociationSpace(ctx);
+    const canSeeFullName = row.userId === ctx.actorId || canManageHostedEvent(ctx, doc);
     return {
       userId: row.userId,
       nickName: maskPublicNickName(member.nickName || row.userId, member.realName, { canSeeFull: canSeeFullName }),
@@ -1115,9 +1115,10 @@ async function finishSchoolEvent(payload = {}, ctx) {
     return ok(refused(snapshot.status !== EVENT_STATUS.ONGOING
       ? '只有进行中的赛事可以录入名次' : '只有协会负责人及以上可以录入名次'));
   }
+  const pointsApplicable = snapshot.pointsEnabled !== false && !isCollegeHostedEvent(snapshot);
   const [signups, emptyBeforeWrite, matches] = await Promise.all([
     scoped.eventSignups.listByEvent(payload.eventId),
-    proveEmptyPointsBeforeWrite(ctx),
+    pointsApplicable ? proveEmptyPointsBeforeWrite(ctx) : Promise.resolve(false),
     scoped.matches.listByEvent(payload.eventId),
   ]);
   const unfinishedCount = matches.filter(row => row.status !== MATCH_STATUS.ACTIVE).length;
@@ -1156,8 +1157,11 @@ async function finishSchoolEvent(payload = {}, ctx) {
     await tx.audit.append({ _id: eventAuditKey(doc._id, 'finishEvent', next.revision),
       action: 'finishEvent', schoolId: ctx.schoolId, association: ctx.association,
       actorId: ctx.actorId, eventId: doc._id, unfinishedCount, at: nowIso });
-    // 名次一落库，先尝试在同一事务内对获奖者做增量积分更新；未物化/超批时再回退事务外重算
-    const deltaRes = await applyEventFactDelta(tx, ctx, next, emptyBeforeWrite);
+    // 名次一落库，先尝试在同一事务内对获奖者做增量积分更新；不计分/院级赛事直接短路
+    const nextPointsApplicable = next.pointsEnabled !== false && !isCollegeHostedEvent(next);
+    const deltaRes = nextPointsApplicable
+      ? await applyEventFactDelta(tx, ctx, next, emptyBeforeWrite)
+      : { applied: false, needsRefresh: false, updated: 0 };
     return {
       ok: true,
       event: eventSummary(next),

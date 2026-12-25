@@ -22,7 +22,7 @@
     <view class="card meet-head">
       <view class="meet-name">{{meet.name}}</view>
       <view wx:if="{{canManage || !meet.isDraft}}" class="meet-status meet-status-{{meet.status}}">{{meet.statusLabel}}</view>
-      <view class="meet-meta">{{meet.level === 'college' ? ('院级 · ' + (meet.hostCollegeName || meet.hostCollegeId)) : '校级运动会'}}</view>
+      <view class="meet-meta">{{meet.level === 'college' ? ('院级 · ' + (meet.hostCollegeName || meet.hostCollegeId) + (meet.visibility === 'college_only' ? ' · 仅本院' : '')) : '校级运动会'}}</view>
       <view class="meet-meta">{{meet.startDate}} 至 {{meet.endDate}}</view>
       <view wx:if="{{meet.location}}" class="meet-meta">地点：{{meet.location}}</view>
       <view class="meet-meta">项目组别：{{meet.eventCount}} 项</view>
@@ -44,6 +44,16 @@
       </view>
     </view>
     <view wx:elif="{{isCollegeSelfReg && isRegistration && !canSelfRegister}}" class="meet-section-hint">仅主办学院成员可报名本院运动会</view>
+    <view wx:if="{{isCollegeSelfReg && isRegistration && canSelfRegister && hasMultiEvent}}" class="card meet-join-bar">
+      <input
+        class="meet-join-input"
+        maxlength="6"
+        placeholder="输入 6 位组队码加入多人项"
+        value="{{joinCodeInput}}"
+        bindinput="onJoinCodeInput"
+      />
+      <view class="meet-join-btn" bindtap="onLookupJoinCode">加入队伍</view>
+    </view>
     <view wx:if="{{!isDraft && (!meet || meet.status !== 'registration')}}" class="meet-section-hint">点项目查看该项目的成绩</view>
     <view wx:if="{{events.length === 0}}" class="empty-state">
       <view class="empty-state-icon">📋</view>
@@ -81,14 +91,32 @@
         <view class="meet-event-members" wx:elif="{{item.members > 1}}">每组 {{item.members}} 人</view>
         <button wx:if="{{canManage && !isDraft}}" class="btn btn-ghost meet-danger"
           data-event-key="{{item.eventKey}}" catchtap="onCancelEvent" disabled="{{busy}}">取消项目</button>
-        <!-- 学生报名：院级自助报名走 submitMeetSelfEntry / withdrawMeetSelfEntry；校级仍走意向 -->
+        <!-- 学生报名：院级自助报名走 submitMeetSelfEntry / 组队；校级仍走意向 -->
         <view
-          wx:if="{{item.myEntryStatus === 'approved' && item.myEntrySelfRegistered && isRegistration}}"
+          wx:if="{{item.myEntryStatus === 'forming' && isRegistration}}"
+          class="meet-event-btn"
+          data-event-key="{{item.eventKey}}"
+          catchtap="onOpenTeamSheet"
+        >组队中 {{item.myEntryMembers}}/{{item.myEntryExpected > 0 ? item.myEntryExpected : '不限'}} ›</view>
+        <view
+          wx:elif="{{item.myEntryStatus === 'approved' && item.myEntrySelfRegistered && item.entryForm !== 'single'}}"
+          class="meet-event-btn is-pending"
+          data-event-key="{{item.eventKey}}"
+          catchtap="onOpenTeamSheet"
+        >{{item.myEntryIsCaptain ? '已报名 · 管理 ›' : '已报名 · 队员 ›'}}</view>
+        <view
+          wx:elif="{{item.myEntryStatus === 'approved' && item.myEntrySelfRegistered && isRegistration}}"
           class="meet-event-btn is-pending"
           data-entry-key="{{item.myEntryKey}}"
           catchtap="onWithdrawSelfEntry"
         >已报名 · 撤回</view>
         <view wx:elif="{{item.myEntryStatus === 'approved'}}" class="meet-event-state">已在正式名单</view>
+        <view
+          wx:elif="{{item.myEntryStatus === 'pending_review' && item.myEntrySelfRegistered && item.entryForm !== 'single'}}"
+          class="meet-event-btn is-pending"
+          data-event-key="{{item.eventKey}}"
+          catchtap="onOpenTeamSheet"
+        >{{item.myEntryIsCaptain ? '待审核 · 管理 ›' : '待审核 · 队员 ›'}}</view>
         <view
           wx:elif="{{item.myEntryStatus === 'pending_review' && item.myEntrySelfRegistered && isRegistration}}"
           class="meet-event-btn is-pending"
@@ -100,9 +128,14 @@
         <block wx:elif="{{isRegistration}}">
           <block wx:if="{{isCollegeSelfReg}}">
             <view wx:if="{{item.drawn}}" class="meet-event-state">已抽签</view>
-            <view wx:elif="{{item.entryForm !== 'single'}}" class="meet-event-state">多人项由本院统一编报</view>
             <view
-              wx:elif="{{canSelfRegister}}"
+              wx:elif="{{item.entryForm !== 'single' && canSelfRegister}}"
+              class="meet-event-btn"
+              data-event-key="{{item.eventKey}}"
+              catchtap="onCreateTeam"
+            >发起组队</view>
+            <view
+              wx:elif="{{item.entryForm === 'single' && canSelfRegister}}"
               class="meet-event-btn"
               data-event-key="{{item.eventKey}}"
               catchtap="onSelfEntry"
@@ -166,7 +199,7 @@
     <block wx:if="{{!isDraft}}">
       <view wx:if="{{canManage}}" class="meet-college-link" bindtap="onOpenSchedule">赛程编排与裁判指派 ›</view>
       <view class="meet-college-link" bindtap="onOpenScore">裁判任务与成绩发布 ›</view>
-      <view class="meet-college-link" bindtap="onOpenStanding">学院总榜与我的荣誉 ›</view>
+      <view class="meet-college-link" bindtap="onOpenStanding">{{meet.level === 'college' ? '总榜与我的荣誉 ›' : '学院总榜与我的荣誉 ›'}}</view>
 
       <!-- 补报窗口（D27）：报名截止后临时放开一段时间，名单仍由学院部长提交 -->
       <block wx:if="{{canManage && meet.status !== 'finished'}}">
@@ -256,6 +289,52 @@
                 <view class="meet-sheet-row-points">{{row.points}} 分</view>
               </view>
             </view>
+          </view>
+        </block>
+      </scroll-view>
+    </view>
+  </view>
+  <!-- 组队弹层：发起 / 邀请转发 / 输入组队码加入 / 队长管理与撤回 -->
+  <view wx:if="{{teamSheet.visible}}" class="meet-sheet-mask" bindtap="onCloseTeamSheet">
+    <view class="meet-sheet" catchtap="onStopBubble">
+      <view class="meet-sheet-head">
+        <view class="meet-sheet-title">{{teamSheet.eventName || '自助组队'}}{{teamSheet.group ? (' · ' + (teamSheet.group === 'male' ? '男子' : teamSheet.group === 'female' ? '女子' : '混合')) : ''}}</view>
+        <view class="meet-sheet-close" bindtap="onCloseTeamSheet">关闭</view>
+      </view>
+      <scroll-view scroll-y class="meet-sheet-body">
+        <view wx:if="{{teamSheet.loading}}" class="meet-hint">正在加载组队信息…</view>
+        <view wx:elif="{{teamSheet.error}}" class="meet-error">{{teamSheet.error}}</view>
+        <block wx:else>
+          <view wx:if="{{teamSheet.unitName}}" class="meet-meta">参赛班级/分队：{{teamSheet.unitName}}</view>
+          <view class="meet-meta">人数进度：{{teamSheet.members.length}} / {{teamSheet.expectedMembers > 0 ? teamSheet.expectedMembers : '不限'}} 人</view>
+          <view wx:if="{{teamSheet.status === 'forming' && teamSheet.inviteCode}}" class="meet-code-box">
+            <view>
+              <view class="meet-code-label">组队码（发给队友输入或直接转发）</view>
+              <view class="meet-code-value">{{teamSheet.inviteCode}}</view>
+            </view>
+            <view class="meet-code-copy" bindtap="onCopyInviteCode">复制</view>
+          </view>
+          <view class="meet-section-title">当前成员</view>
+          <view wx:for="{{teamSheet.members}}" wx:key="userId" class="meet-sheet-row">
+            <view class="meet-sheet-row-name">{{item.name}}</view>
+            <text wx:if="{{item.isCaptain}}" class="meet-tag is-result">队长</text>
+          </view>
+          <view wx:if="{{teamSheet.status === 'forming' && teamSheet.expectedMembers > 0}}" class="meet-hint">凑齐 {{teamSheet.expectedMembers}} 人后将自动完成报名（无需队长再点提交）。</view>
+          <view wx:elif="{{teamSheet.status === 'forming' && teamSheet.expectedMembers === 0}}" class="meet-hint">不限人数项目：队友到齐后由队长点击「确认提交报名」。</view>
+          <view wx:elif="{{(teamSheet.status === 'approved' || teamSheet.status === 'pending_review') && !teamSheet.isCaptain}}" class="meet-hint">多人项目已正式提交，如需取消请联系队长撤回整支队伍。</view>
+
+          <view class="meet-team-actions">
+            <block wx:if="{{teamSheet.status === 'forming' && !teamSheet.joined && canSelfRegister && isRegistration}}">
+              <button class="btn btn-primary" bindtap="onJoinTeam" disabled="{{busy}}">确认加入队伍</button>
+            </block>
+            <block wx:elif="{{teamSheet.status === 'forming' && teamSheet.joined}}">
+              <button class="btn btn-primary" open-type="share">转发邀请队友</button>
+              <button wx:if="{{teamSheet.isCaptain && teamSheet.expectedMembers === 0 && isRegistration}}" class="btn btn-outline" bindtap="onConfirmTeam" disabled="{{busy}}">确认提交报名</button>
+              <button class="btn btn-ghost meet-danger" bindtap="onLeaveOrWithdrawTeam" disabled="{{busy}}">{{teamSheet.isCaptain ? '解散组队' : '退出组队'}}</button>
+            </block>
+            <block wx:elif="{{(teamSheet.status === 'approved' || teamSheet.status === 'pending_review') && teamSheet.isCaptain && isRegistration}}">
+              <button class="btn btn-ghost meet-danger" bindtap="onLeaveOrWithdrawTeam" disabled="{{busy}}">撤回整队报名</button>
+            </block>
           </view>
         </block>
       </scroll-view>

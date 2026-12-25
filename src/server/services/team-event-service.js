@@ -2674,12 +2674,14 @@ async function updateTeamMatchSchedule(payload = {}, ctx) {
       return refused('这场比赛刚被改过，请刷新后重试');
     }
 
-    // 只取本场两队的队名（返回体展示用），不再整表扫球队。
+    // 只取本场两队的队名（返回体展示用）与队长校验，不再整表扫球队。
     const teamA = await tx.teams.getById(match.teamA);
     const teamB = await tx.teams.getById(match.teamB);
     const teamName = new Map();
     if (teamA) teamName.set(teamA._id, teamA.name);
     if (teamB) teamName.set(teamB._id, teamB.name);
+    const adapter = getSportAdapterFor(fresh.associationConfig || fresh.association, event);
+    const useSchoolRoster = Boolean(adapter && adapter.meta.schedulePeopleSource === 'school');
 
     const has = key => Object.prototype.hasOwnProperty.call(payload, key);
     const patch = {};
@@ -2711,20 +2713,20 @@ async function updateTeamMatchSchedule(payload = {}, ctx) {
       }
       // users 是全局集合，不在「学校 + 协会」范围视图里，只能从事务根上点读
       const user = await root.users.getById(targetId);
-      if (!user || user.platformStatus !== PLATFORM_STATUS.ACTIVE) {
-        return refused('这位会员的账号已停用，不能指派');
+      if (!user || user.platformStatus !== PLATFORM_STATUS.ACTIVE || user.primarySchoolId !== fresh.schoolId) {
+        return refused('这位会员的账号已停用或已转校，不能指派');
       }
       const member = await tx.schoolMembers.getById(schoolMemberKey(targetId, fresh.schoolId));
       if (!member || member.status !== 'active') return refused('这位同学不在本校在册名单里');
-      const membership = await tx.memberships.getById(schoolMembershipKey(targetId, {
-        schoolId: fresh.schoolId, association: fresh.association,
-      }));
-      if (!membership || membership.status !== 'active') {
-        return refused('这位同学不是本协会会员，不能指派');
+      if (!useSchoolRoster) {
+        const membership = await tx.memberships.getById(schoolMembershipKey(targetId, {
+          schoolId: fresh.schoolId, association: fresh.association,
+        }));
+        if (!membership || membership.status !== 'active') {
+          return refused('这位同学不是本协会会员，不能指派');
+        }
       }
       if (role === 'referee') {
-        const teamA = await tx.teams.getById(match.teamA);
-        const teamB = await tx.teams.getById(match.teamB);
         if ((teamA && teamA.captainId === targetId) || (teamB && teamB.captainId === targetId)) {
           return refused('参赛队队长不能执法自己队的比赛');
         }

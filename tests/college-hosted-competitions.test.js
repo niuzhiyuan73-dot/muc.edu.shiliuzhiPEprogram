@@ -20,7 +20,7 @@ const teamHandlers = require('../src/server/services/team-service.js');
 const teamEventHandlers = require('../src/server/services/team-event-service.js');
 const { decideSettlement } = require('../src/server/services/school-rating-service.js');
 const { collectEventPointFacts } = require('../src/server/services/school-points-service.js');
-const { schoolMemberKey, schoolMembershipKey, collegeTeamKey } = require('../src/shared/utils/school.js');
+const { schoolMemberKey, schoolMembershipKey, collegeTeamKey, schoolAssociationKey } = require('../src/shared/utils/school.js');
 const {
   meetCollegeLeadKey, COLLEGE_LEAD_ROLE, COLLEGE_LEAD_SCOPE,
 } = require('../src/shared/utils/meet-scope.js');
@@ -857,4 +857,95 @@ test('P2-C 回归：listTeamEvents 无筛选路径恰好满页时 hasMore 为 fa
   assert.equal(page.total, 2);
   assert.equal(page.hasMore, false, '恰好满页且无更多数据时 hasMore 必须为 false');
   assert.equal(page.nextOffset, null);
+});
+
+test('批次 1 修复：排球(school名册)可指派普通在册学生为裁判/记录员，队长仍禁执法', async () => {
+  const repo = fixture();
+  const VB = { association: 'custom_vb' };
+  const vbAssocKey = schoolAssociationKey({ schoolId: 'muc', association: 'custom_vb' });
+  const vbScope = repo.forScope({ schoolId: 'muc', association: 'custom_vb' });
+  await repo.schoolAssociations.set(vbAssocKey, {
+    _id: vbAssocKey, schoolId: 'muc', association: 'custom_vb', status: 'active',
+    kind: 'association', engineType: 'generic_team', sportType: 'team',
+    name: '排球协会', shortName: '排球', sportName: '排球',
+    scoringMode: 'sets', bestOfSets: 3, teamMinSize: 6, teamMaxSize: 12,
+  });
+  await vbScope.teamEvents.set('vb_ev1', {
+    _id: 'vb_ev1', schoolId: 'muc', association: 'custom_vb', name: '排球院级赛',
+    format: 'single_elim', status: TEAM_EVENT_STATUS.ONGOING, revision: 1,
+    hostScope: EVENT_HOST_SCOPE.COLLEGE, hostCollegeId: 'c01',
+    visibility: EVENT_VISIBILITY.SCHOOL,
+  });
+  await vbScope.teams.set('vb_t1', {
+    _id: 'vb_t1', schoolId: 'muc', association: 'custom_vb', name: '排球A队',
+    type: TEAM_TYPE.COLLEGE_UNIT, collegeId: 'c01', status: TEAM_STATUS.ACTIVE, captainId: 'c01_p1',
+  });
+  await vbScope.teams.set('vb_t2', {
+    _id: 'vb_t2', schoolId: 'muc', association: 'custom_vb', name: '排球B队',
+    type: TEAM_TYPE.COLLEGE_UNIT, collegeId: 'c01', status: TEAM_STATUS.ACTIVE, captainId: 'c01_p2',
+  });
+  await vbScope.teamMatches.set('vb_m1', {
+    _id: 'vb_m1', schoolId: 'muc', association: 'custom_vb', eventId: 'vb_ev1',
+    round: 1, stage: 'main', teamA: 'vb_t1', teamB: 'vb_t2',
+    status: TEAM_MATCH_STATUS.SCHEDULED, revision: 1,
+  });
+
+  // c01_p3 没有 memberships 记录，但属于本校在册学生
+  const okAssign = await call(repo, teamEventHandlers, 'updateTeamMatchSchedule', {
+    matchId: 'vb_m1', refereeId: 'c01_p3', recorderId: 'c01_p4', expectRevision: 1,
+  }, { actor: 'dir_c01', ...VB });
+  assert.equal(okAssign.ok, true, okAssign.message);
+  assert.equal(okAssign.match.refereeId, 'c01_p3');
+  assert.equal(okAssign.match.recorderId, 'c01_p4');
+
+  // 参赛队队长仍不能执法自己队的比赛
+  const capRef = await call(repo, teamEventHandlers, 'updateTeamMatchSchedule', {
+    matchId: 'vb_m1', refereeId: 'c01_p1',
+  }, { actor: 'dir_c01', ...VB });
+  assert.equal(capRef.ok, false);
+  assert.match(capRef.message, /队长/);
+});
+
+test('批次 1 修复：院级个人赛主办方可见未脱敏实名；finishSchoolEvent 短路不写 seasons.version', async () => {
+  const repo = fixture();
+  const PKB = { association: 'pkb' };
+  const pkbScope = repo.forScope({ schoolId: 'muc', association: 'pkb' });
+  const c01User = await repo.users.getById('c01_p1');
+  await repo.users.set('c01_p1', { ...c01User, realName: '张三丰', nickName: '张三丰' });
+  const c01User2 = await repo.users.getById('c01_p2');
+  await repo.users.set('c01_p2', { ...c01User2, realName: '李四海', nickName: '李四海' });
+
+  const created = await call(repo, eventHandlers, 'publishSchoolEvent', {
+    requestId: 'batch1_realname_ev',
+    ...validPersonalEvent({ title: '计科实名签到与结算隔离赛' }),
+  }, { actor: 'dir_c01', ...PKB });
+  assert.equal(created.ok, true, created.message);
+  const eventId = created.event.eventId;
+
+  await call(repo, eventHandlers, 'signUpSchoolEvent', { eventId }, { actor: 'c01_p1', ...PKB });
+  await call(repo, eventHandlers, 'signUpSchoolEvent', { eventId }, { actor: 'c01_p2', ...PKB });
+
+  // 院级主办方可见实名，普通选手只看脱敏名
+  const hostList = await call(repo, eventHandlers, 'listSchoolEventSignups', { eventId }, { actor: 'dir_c01', ...PKB });
+  assert.equal(hostList.ok, true, hostList.message);
+  assert.equal(hostList.signups.find(r => r.userId === 'c01_p1').realName, '张三丰');
+  const peerList = await call(repo, eventHandlers, 'listSchoolEventSignups', { eventId }, { actor: 'c01_p2', ...PKB });
+  assert.notEqual(peerList.signups.find(r => r.userId === 'c01_p1').realName, '张三丰');
+
+  // 预置已物化赛季文档，校验 finishSchoolEvent 不推进 seasons.version
+  await pkbScope.seasons.set('muc:pkb', {
+    _id: 'muc:pkb', schoolId: 'muc', association: 'pkb',
+    version: 7, pointsSettledVersion: 7, pointsSchemaVersion: 2,
+    resetTime: '2026-09-01T00:00:00.000Z',
+  });
+  await call(repo, eventHandlers, 'drawSchoolEvent', { eventId }, { actor: 'dir_c01', ...PKB });
+  await call(repo, eventHandlers, 'startSchoolEvent', { eventId }, { actor: 'dir_c01', ...PKB });
+  const finished = await call(repo, eventHandlers, 'finishSchoolEvent', {
+    eventId, allowUnfinished: true,
+    results: [{ userId: 'c01_p1', placement: 1 }, { userId: 'c01_p2', placement: 2 }],
+  }, { actor: 'dir_c01', ...PKB });
+  assert.equal(finished.ok, true, finished.message);
+  const seasonAfter = await pkbScope.seasons.getById('muc:pkb');
+  assert.equal(seasonAfter.version, 7, '院级不计分赛事结束不应推进 seasons.version');
+  assert.equal(seasonAfter.pointsSettledVersion, 7);
 });

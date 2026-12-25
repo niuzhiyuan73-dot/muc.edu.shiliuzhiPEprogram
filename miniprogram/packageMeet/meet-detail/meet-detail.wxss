@@ -66,3 +66,13 @@
 .meet-time-part { padding: 8rpx 16rpx; border-radius: 8rpx; background: var(--color-bg); font-size: var(--font-sm); color: #222; }
 /* 「报名已截止」这种结论性提示要比普通 meta 重 */
 .meet-meta-strong { color: var(--color-primary); font-weight: 600; }
+
+/* 自助多人组队码输入与弹层 */
+.meet-join-bar { display: flex; align-items: center; gap: 16rpx; padding: 16rpx 24rpx; margin-bottom: 16rpx; }
+.meet-join-input { flex: 1; min-width: 0; font-size: var(--font-sm); color: var(--color-text-primary); }
+.meet-join-btn { flex-shrink: 0; padding: 10rpx 24rpx; border-radius: 999rpx; background: var(--color-primary); color: #fff; font-size: var(--font-xs); }
+.meet-code-box { display: flex; align-items: center; justify-content: space-between; margin: 16rpx 0; padding: 16rpx 20rpx; border-radius: 12rpx; background: var(--color-primary-light); }
+.meet-code-label { font-size: var(--font-2xs); color: var(--color-text-secondary); }
+.meet-code-value { margin-top: 4rpx; font-size: var(--font-lg); font-weight: 700; letter-spacing: 6rpx; color: var(--color-primary); }
+.meet-code-copy { padding: 8rpx 20rpx; border-radius: 999rpx; background: var(--color-primary); color: #fff; font-size: var(--font-xs); }
+.meet-team-actions { margin-top: 24rpx; display: flex; flex-direction: column; gap: 16rpx; }

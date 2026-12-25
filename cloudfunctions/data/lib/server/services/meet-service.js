@@ -847,18 +847,10 @@ async function updateMeetDraft(payload = {}, ctx) {
   const location = payload.location === undefined ? null : String(payload.location).trim();
   if (location && location.length > LOCATION_MAX) return refused(`地点不超过 ${LOCATION_MAX} 个字`);
 
-  // 事务内不允许整表读取：在事务外预读单位与项目清单，事务内用 meet.version 锚定并发变更。
-  const preMeet = ctx.meet || await ctx.repo.sportsMeets.getById(ctx.meetId);
-  const preMeetVersion = Number(preMeet && preMeet.version || 1);
-  const [preUnitList, preEventList] = await Promise.all([
-    payload.unitMode !== undefined
-      ? ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId }).sportsMeetColleges.list()
-      : Promise.resolve([]),
-    isCollegeMeet(preMeet)
-      ? listAliveEvents(ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId }).sportsMeetEvents)
-      : Promise.resolve([]),
-  ]);
-  const preHasMultiEvent = preEventList.some((event) => event.entryForm !== 'single');
+  // 事务内不允许整表读取：在事务外预读单位清单，事务内据此停用旧单位。
+  const preUnitList = payload.unitMode !== undefined
+    ? await ctx.repo.forMeet({ schoolId: ctx.schoolId, meetId: ctx.meetId }).sportsMeetColleges.list()
+    : [];
 
   return ctx.repo.transaction(async (tx) => {
     const fresh = await freshMeetContext(tx, ctx);
@@ -895,13 +887,6 @@ async function updateMeetDraft(payload = {}, ctx) {
       }
       if (nextRegMode === MEET_REGISTRATION_MODE.COLLEGE_LEAD && nextUnitMode === MEET_UNIT_MODE.CUSTOM) {
         return refused('统一选拔模式不支持自定义班级/分队，请改用学生自助报名或选择「无分队」');
-      }
-      if (nextRegMode !== MEET_REGISTRATION_MODE.COLLEGE_LEAD && nextUnitMode === MEET_UNIT_MODE.CUSTOM
-        && preHasMultiEvent) {
-        if (Number(doc.version || 1) !== preMeetVersion) {
-          return refused('运动会项目配置已变化，请刷新后重试');
-        }
-        return refused('当前已配置多人/接力项目，自助报名不支持自定义班级/分队，请改用「无分队」或先移除多人项目');
       }
       if (nextUnitMode === MEET_UNIT_MODE.NONE) {
         const hostKey = meetCollegeKey(fresh.meetId, doc.hostCollegeId);
@@ -1140,13 +1125,6 @@ async function configureMeetEvent(payload = {}, ctx) {
     const meet = fresh.meet;
     if (!isAlive(meet) || meet.schoolId !== fresh.schoolId) return refused('运动会不存在或已删除');
     if (meet.status !== MEET_STATUS.DRAFT) return refused('已发布报名，不能再改项目配置');
-    // 自助报名 + 自定义班级/分队下，多人/接力项目没有管理员代报入口（自助表单只支持本人单人报名），
-    // 在配置阶段就封死，避免建出无人能报的项目。
-    if (isCollegeMeet(meet)
-      && meetRegistrationModeOf(meet) !== MEET_REGISTRATION_MODE.COLLEGE_LEAD
-      && meetUnitModeOf(meet) === MEET_UNIT_MODE.CUSTOM && isMulti) {
-      return refused('自助报名 + 自定义班级/分队仅支持单人项目；多人/接力请改用「无分队」或统一选拔模式');
-    }
 
     const key = meetEventKey(fresh.meetId, template.id, group);
     const existing = await tx.sportsMeetEvents.getById(key);

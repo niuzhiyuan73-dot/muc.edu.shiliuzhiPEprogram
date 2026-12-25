@@ -116,14 +116,34 @@ const MEET_INTEREST_STATUS = Object.freeze({
   WITHDRAWN: 'withdrawn',
 });
 
-/** 正式报名状态（D21 审核、B5 驳回回退）。 */
+/** 正式报名状态（D21 审核、B5 驳回回退、自助多人组队 forming/submitted）。 */
 const MEET_ENTRY_STATUS = Object.freeze({
   DRAFT: 'draft',
+  FORMING: 'forming',
+  SUBMITTED: 'submitted',
   PENDING_REVIEW: 'pending_review',
   APPROVED: 'approved',
   REJECTED: 'rejected',
   WITHDRAWN: 'withdrawn',
 });
+
+/** 自助多人组队码字符表（32 字符，去除易混淆的 0/O/1/I）与长度 */
+const MEET_INVITE_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const MEET_INVITE_CODE_LENGTH = 6;
+const MEET_INVITE_CODE_RE = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/;
+
+/** 归一并校验 6 位组队码；非法返回空串。 */
+function normalizeMeetInviteCode(input) {
+  const code = String(input == null ? '' : input).trim().toUpperCase();
+  return MEET_INVITE_CODE_RE.test(code) ? code : '';
+}
+
+/** 院级运动会自助多人组队草稿主键（复用 sportsMeetEntries，1 次点读直达）。 */
+function meetSelfTeamKey(meetId, code) {
+  const normalized = normalizeMeetInviteCode(code);
+  if (!normalized) throw new Error('组队码格式无效');
+  return `mform:${part(meetId, '运动会')}:${normalized}`;
+}
 
 /**
  * 单条正式名单的人数上限（配置上限与提交校验共用同一个数字）。
@@ -483,6 +503,10 @@ module.exports = {
   MEET_STATUS,
   MEET_INTEREST_STATUS,
   MEET_ENTRY_STATUS,
+  MEET_INVITE_CODE_ALPHABET,
+  MEET_INVITE_CODE_LENGTH,
+  normalizeMeetInviteCode,
+  meetSelfTeamKey,
   MEET_COLLEGE_LEAD_STATUS,
   COLLEGE_LEAD_SCOPE,
   DEFAULT_COLLEGE_LEAD_SCOPES,

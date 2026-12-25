@@ -129,6 +129,8 @@ const SCHOOL_MEET_ACTIONS = Object.freeze([
   // 报名主链（B5）：学生意向 / 学院提交 / 校级审核 / 补报窗口
   'submitMeetInterest',          'withdrawMeetInterest',        'getMyMeetParticipation',
   'submitMeetSelfEntry',         'withdrawMeetSelfEntry',
+  'createMeetSelfTeam',          'getMeetSelfTeam',
+  'joinMeetSelfTeam',            'confirmMeetSelfTeam',
   'listMeetCollegeEvents',       'getMeetApplicantPool',
   'submitMeetCollegeEntry',          'withdrawMeetCollegeEntry',
   'reviewMeetEntry',             'openMeetLateWindow',          'listMeetEntries',

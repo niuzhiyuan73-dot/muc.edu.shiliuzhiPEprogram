@@ -98,7 +98,6 @@
       >{{item.label}}</view>
     </scroll-view>
 
-    <view wx:if="{{multiDisabled}}" class="meet-section-hint">自助报名 + 自定义班级/分队仅支持单人项目；多人/接力请改用「无分队」或统一选拔模式</view>
     <view wx:if="{{loading}}" class="loading">正在加载项目库…</view>
 
     <view wx:for="{{templates}}" wx:key="templateId" class="card meet-tpl">
@@ -111,7 +110,7 @@
           wx:for="{{item.groupOptions}}"
           wx:for-item="option"
           wx:key="group"
-          class="meet-group {{option.picked ? 'is-picked' : ''}} {{item.disabled ? 'is-disabled' : ''}}"
+          class="meet-group {{option.picked ? 'is-picked' : ''}}"
           data-template-id="{{item.templateId}}"
           data-group="{{option.group}}"
           bindtap="onToggleGroup"
@@ -160,7 +159,7 @@
 
       <!-- 每院上限：可直接输入，也可设为不限 -->
       <view class="meet-form-row">
-        <text class="meet-form-label">每院上限</text>
+        <text class="meet-form-label">{{level === 'college' ? '每班/组上限' : '每院上限'}}</text>
         <input
           class="meet-num"
           type="number"
@@ -179,7 +178,7 @@
       </view>
 
       <view class="meet-form-row">
-        <text class="meet-form-label">计入学院总分</text>
+        <text class="meet-form-label">{{level === 'college' ? '计入总分' : '计入学院总分'}}</text>
         <switch checked="{{item.scored}}" data-key="{{item.key}}" bindchange="onScoredChange" />
       </view>
       <view wx:if="{{item.scored}}" class="meet-form-row">

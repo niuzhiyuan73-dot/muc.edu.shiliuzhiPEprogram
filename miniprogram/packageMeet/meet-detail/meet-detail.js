@@ -12,6 +12,38 @@ const { withDetailExperience } = require('../../templates/detail-experience');
 const meet = require('../services/meet.js');
 const { updateMeetPage } = require('../utils/meet-ui.js');
 const session = require('../../services/school-session.js');
+const { normalizeMeetInviteCode } = require('../../shared/utils/meet-scope.js');
+
+function emptyTeamSheet() {
+  return {
+    visible: false,
+    loading: false,
+    error: '',
+    mode: '',
+    entryKey: '',
+    inviteCode: '',
+    eventKey: '',
+    eventName: '',
+    group: '',
+    entryForm: '',
+    expectedMembers: 0,
+    unitId: '',
+    unitName: '',
+    status: '',
+    captainId: '',
+    isCaptain: false,
+    joined: false,
+    members: [],
+  };
+}
+
+function entryStatusRank(status) {
+  if (status === 'approved') return 4;
+  if (status === 'pending_review') return 3;
+  if (status === 'forming') return 2;
+  if (status === 'rejected') return 1;
+  return 0;
+}
 
 Page(withDetailExperience({
   data: {
@@ -34,6 +66,8 @@ Page(withDetailExperience({
     /** 院级运动会自助报名 */
     isCollegeSelfReg: false,
     canSelfRegister: false,
+    hasMultiEvent: false,
+    joinCodeInput: '',
     units: [],
     unitIndex: 0,
     /** 补报窗口面板（D27）：管理员在报名截止后临时开一段时间 */
@@ -50,10 +84,12 @@ Page(withDetailExperience({
     // 成绩不再平铺在页面底部：点哪个项目取哪个项目，弹层里看
     resultsError: '',
     resultPopup: { visible: false, eventKey: '', title: '', loading: false, error: '', rounds: [] },
+    teamSheet: emptyTeamSheet(),
   },
 
   onLoad(options = {}) {
     this.unloaded = false;
+    this.pendingJoinCode = normalizeMeetInviteCode(options.joinCode || '');
     const meetId = String(options.meetId || '');
     this.update({
       schoolId: options.schoolId || session.getSchoolId() || 'muc',
@@ -114,6 +150,7 @@ Page(withDetailExperience({
       const registrationClosed = result.meet.status === 'registration' && !inWindow && !registrationUpcoming;
       const isCollegeSelfReg = Boolean(result.meet.level === 'college' && result.meet.registrationMode !== 'college_lead');
       const canSelfRegister = Boolean(result.permissions && result.permissions.canSelfRegister);
+      const hasMultiEvent = (result.events || []).some((row) => row.entryForm !== 'single');
       this.update({
         loading: false,
         meet: result.meet,
@@ -125,6 +162,7 @@ Page(withDetailExperience({
         canLeadCollege: Boolean(result.permissions && result.permissions.canLeadCollege),
         isCollegeSelfReg,
         canSelfRegister,
+        hasMultiEvent,
       });
       const pendingTasks = [];
       if (isCollegeSelfReg && result.meet.unitMode === 'custom') {
@@ -137,6 +175,11 @@ Page(withDetailExperience({
       }
       if (pendingTasks.length > 0) {
         await Promise.all(pendingTasks);
+      }
+      if (this.pendingJoinCode && isCollegeSelfReg && isRegistration && canSelfRegister) {
+        const joinCode = this.pendingJoinCode;
+        this.pendingJoinCode = '';
+        await this.openJoinByCode(joinCode);
       }
     } catch (err) {
       this.update({ loading: false, error: (err && err.message) || '加载失败' });
@@ -294,27 +337,31 @@ Page(withDetailExperience({
       const mine = await this.client().getMyMeetParticipation({});
       // 把「我在这个项目上的状态」贴到项目行上：WXML 不能查表，只能读字段
       const byEvent = new Map(mine.interests.map((row) => [row.eventKey, row.status]));
-      const entryByEvent = new Map();
-      const entryKeyByEvent = new Map();
-      const selfRegByEvent = new Map();
-      for (const entry of mine.entries) {
-        const previous = entryByEvent.get(entry.eventKey);
-        if (!previous || entry.status === 'approved' || (previous === 'rejected' && entry.status === 'pending_review')) {
-          entryByEvent.set(entry.eventKey, entry.status);
-          entryKeyByEvent.set(entry.eventKey, entry.entryKey || '');
-          selfRegByEvent.set(entry.eventKey, Boolean(entry.selfRegistered));
+      const bestByEvent = new Map();
+      for (const entry of mine.entries || []) {
+        const previous = bestByEvent.get(entry.eventKey);
+        if (!previous || entryStatusRank(entry.status) > entryStatusRank(previous.status)) {
+          bestByEvent.set(entry.eventKey, entry);
         }
       }
       this.update({
         interests: mine.interests,
         myEntries: mine.entries,
-        events: this.data.events.map((row) => ({
-          ...row,
-          myInterestStatus: byEvent.get(row.eventKey) || '',
-          myEntryStatus: entryByEvent.get(row.eventKey) || '',
-          myEntryKey: entryKeyByEvent.get(row.eventKey) || '',
-          myEntrySelfRegistered: Boolean(selfRegByEvent.get(row.eventKey)),
-        })),
+        events: this.data.events.map((row) => {
+          const best = bestByEvent.get(row.eventKey) || null;
+          return {
+            ...row,
+            myInterestStatus: byEvent.get(row.eventKey) || '',
+            myEntryStatus: best ? best.status : '',
+            myEntryKey: best ? (best.entryKey || '') : '',
+            myEntrySelfRegistered: Boolean(best && best.selfRegistered),
+            myEntryIsCaptain: Boolean(best && best.isCaptain),
+            myEntryInviteCode: best ? (best.inviteCode || '') : '',
+            myEntryMembers: best ? (Number(best.members) || 0) : 0,
+            myEntryExpected: best ? (Number(best.expectedMembers) || 0) : 0,
+            myEntryTeam: best,
+          };
+        }),
       });
     } catch (err) {
       // 未提交过意向也会走到这里（服务端返回空列表），失败不影响主信息
@@ -375,6 +422,253 @@ Page(withDetailExperience({
       this.update({ busy: false, error: (err && err.message) || '撤回失败' });
       return undefined;
     }
+  },
+
+  /** 学生在院级运动会发起多人/接力自助组队 */
+  async onCreateTeam(event) {
+    if (this.data.busy) return undefined;
+    const eventKey = event.currentTarget.dataset.eventKey;
+    if (!eventKey) return undefined;
+    const unit = this.data.meet && this.data.meet.unitMode === 'custom'
+      ? (this.data.units[this.data.unitIndex] || null)
+      : null;
+    if (this.data.meet && this.data.meet.unitMode === 'custom' && !unit) {
+      this.update({ error: '请先选择所属班级/分队' });
+      return undefined;
+    }
+    this.update({ busy: true, error: '', notice: '' });
+    try {
+      const res = await this.client().createMeetSelfTeam({
+        eventKey,
+        unitId: unit ? unit.unitId : '',
+      });
+      this.update({
+        busy: false,
+        notice: '已创建组队，转发给队友或分享组队码即可凑齐报名',
+        teamSheet: {
+          ...emptyTeamSheet(),
+          ...(res && res.team ? res.team : {}),
+          visible: true,
+          mode: 'manage',
+        },
+      });
+      return this.loadParticipation();
+    } catch (err) {
+      this.update({ busy: false, error: (err && err.message) || '发起组队失败' });
+      return undefined;
+    }
+  },
+
+  onJoinCodeInput(event) {
+    const raw = String((event.detail && event.detail.value) || '').toUpperCase().slice(0, 6);
+    this.update({ joinCodeInput: raw });
+  },
+
+  onLookupJoinCode() {
+    const code = normalizeMeetInviteCode(this.data.joinCodeInput);
+    if (!code) {
+      this.update({ error: '请输入有效的 6 位组队码' });
+      return undefined;
+    }
+    return this.openJoinByCode(code);
+  },
+
+  async openJoinByCode(inviteCode) {
+    const code = normalizeMeetInviteCode(inviteCode);
+    if (!code) return undefined;
+    const seq = this.teamSheetSeq = (this.teamSheetSeq || 0) + 1;
+    this.update({
+      teamSheet: {
+        ...emptyTeamSheet(),
+        visible: true,
+        loading: true,
+        mode: 'join',
+        inviteCode: code,
+      },
+    });
+    try {
+      const res = await this.client().getMeetSelfTeam({ inviteCode: code });
+      if (this.unloaded || seq !== this.teamSheetSeq) return undefined;
+      const team = res && res.team;
+      this.update({
+        teamSheet: {
+          ...emptyTeamSheet(),
+          ...(team || {}),
+          visible: true,
+          loading: false,
+          mode: team && team.joined ? 'manage' : 'join',
+        },
+      });
+    } catch (err) {
+      if (this.unloaded || seq !== this.teamSheetSeq) return undefined;
+      this.update({
+        teamSheet: {
+          ...this.data.teamSheet,
+          loading: false,
+          error: (err && err.message) || '组队信息加载失败',
+        },
+      });
+    }
+    return undefined;
+  },
+
+  async onOpenTeamSheet(event) {
+    const eventKey = event.currentTarget.dataset.eventKey;
+    const row = (this.data.events || []).find((item) => item.eventKey === eventKey);
+    const entry = row && row.myEntryTeam;
+    if (!entry) return undefined;
+    const members = (entry.userIds || []).map((uid, idx) => ({
+      userId: uid,
+      name: (entry.memberNames && entry.memberNames[idx]) || '同学',
+      isCaptain: uid === entry.captainId,
+    }));
+    const sheet = {
+      ...emptyTeamSheet(),
+      visible: true,
+      mode: 'manage',
+      entryKey: entry.entryKey || '',
+      inviteCode: entry.inviteCode || '',
+      eventKey: entry.eventKey || eventKey,
+      eventName: entry.name || row.name || '',
+      group: entry.group || row.group || '',
+      entryForm: entry.entryForm || row.entryForm || 'group',
+      expectedMembers: Number(entry.expectedMembers !== undefined ? entry.expectedMembers : row.members) || 0,
+      unitId: entry.unitId || '',
+      unitName: entry.unitName || '',
+      status: entry.status || '',
+      captainId: entry.captainId || '',
+      isCaptain: Boolean(entry.isCaptain),
+      joined: true,
+      members,
+    };
+    this.update({ teamSheet: sheet });
+    if (sheet.status === 'forming' && sheet.inviteCode) {
+      const seq = this.teamSheetSeq = (this.teamSheetSeq || 0) + 1;
+      try {
+        const res = await this.client().getMeetSelfTeam({ inviteCode: sheet.inviteCode });
+        if (this.unloaded || seq !== this.teamSheetSeq) return undefined;
+        if (res && res.team) {
+          this.update({
+            teamSheet: { ...emptyTeamSheet(), ...res.team, visible: true, mode: 'manage' },
+          });
+        }
+      } catch (_err) {
+        // 已有本地快照，静默忽略后台刷新失败
+      }
+    }
+    return undefined;
+  },
+
+  onCloseTeamSheet() {
+    this.teamSheetSeq = (this.teamSheetSeq || 0) + 1;
+    this.update({ teamSheet: emptyTeamSheet() });
+  },
+
+  onCopyInviteCode() {
+    const code = this.data.teamSheet && this.data.teamSheet.inviteCode;
+    if (!code) return undefined;
+    if (typeof wx !== 'undefined' && wx.setClipboardData) {
+      wx.setClipboardData({
+        data: code,
+        success: () => {
+          if (wx.showToast) wx.showToast({ title: '组队码已复制', icon: 'success' });
+        },
+      });
+    }
+    return undefined;
+  },
+
+  async onJoinTeam() {
+    const sheet = this.data.teamSheet;
+    if (this.data.busy || !sheet || !sheet.inviteCode) return undefined;
+    this.update({ busy: true, error: '', notice: '' });
+    try {
+      const res = await this.client().joinMeetSelfTeam({ inviteCode: sheet.inviteCode });
+      if (res && res.finalized) {
+        this.update({
+          busy: false,
+          joinCodeInput: '',
+          teamSheet: emptyTeamSheet(),
+          notice: res.directApproved ? '人数已齐，报名成功' : '人数已齐，已提交待审核',
+        });
+        return this.loadParticipation();
+      }
+      this.update({ busy: false, joinCodeInput: '', notice: '已加入队伍' });
+      await this.loadParticipation();
+      return this.openJoinByCode(sheet.inviteCode);
+    } catch (err) {
+      this.update({
+        busy: false,
+        teamSheet: { ...this.data.teamSheet, error: (err && err.message) || '加入失败' },
+      });
+      return undefined;
+    }
+  },
+
+  async onConfirmTeam() {
+    const sheet = this.data.teamSheet;
+    if (this.data.busy || !sheet || !sheet.inviteCode) return undefined;
+    this.update({ busy: true, error: '', notice: '' });
+    try {
+      const res = await this.client().confirmMeetSelfTeam({ inviteCode: sheet.inviteCode });
+      this.update({
+        busy: false,
+        teamSheet: emptyTeamSheet(),
+        notice: res && res.directApproved ? '队伍报名成功' : '队伍已提交，等待主办方审核',
+      });
+      return this.loadParticipation();
+    } catch (err) {
+      this.update({
+        busy: false,
+        teamSheet: { ...this.data.teamSheet, error: (err && err.message) || '提交失败' },
+      });
+      return undefined;
+    }
+  },
+
+  async onLeaveOrWithdrawTeam() {
+    const sheet = this.data.teamSheet;
+    if (this.data.busy || !sheet || !sheet.entryKey) return undefined;
+    const isForming = sheet.status === 'forming';
+    const title = isForming
+      ? (sheet.isCaptain ? '解散组队' : '退出组队')
+      : '撤回整队报名';
+    const content = isForming
+      ? (sheet.isCaptain ? '解散后队友需重新组队，确定解散？' : '退出后不占用任何名额，确定退出？')
+      : '撤回后整支队伍将取消报名，确定继续？';
+    const confirmed = await this.confirmRemoval(title, content);
+    if (!confirmed) return undefined;
+    this.update({ busy: true, error: '', notice: '' });
+    try {
+      await this.client().withdrawMeetSelfEntry({ entryKey: sheet.entryKey });
+      this.update({
+        busy: false,
+        teamSheet: emptyTeamSheet(),
+        notice: isForming ? (sheet.isCaptain ? '已解散组队' : '已退出组队') : '已撤回整队报名',
+      });
+      return this.loadParticipation();
+    } catch (err) {
+      this.update({
+        busy: false,
+        teamSheet: { ...this.data.teamSheet, error: (err && err.message) || '操作失败' },
+      });
+      return undefined;
+    }
+  },
+
+  onShareAppMessage() {
+    const sheet = this.data.teamSheet;
+    const basePath = `/packageMeet/meet-detail/meet-detail?meetId=${encodeURIComponent(this.data.meetId)}&schoolId=${encodeURIComponent(this.data.schoolId)}`;
+    if (sheet && sheet.visible && sheet.inviteCode && sheet.status === 'forming') {
+      return {
+        title: `邀请你加入「${sheet.eventName}」组队（码：${sheet.inviteCode}）`,
+        path: `${basePath}&joinCode=${encodeURIComponent(sheet.inviteCode)}`,
+      };
+    }
+    return {
+      title: (this.data.meet && this.data.meet.name) || '运动会详情',
+      path: basePath,
+    };
   },
 
   /** 学生提交参赛意向（不占正式名额，D10） */
